@@ -123,6 +123,7 @@ jobs:
           native/tools/extract/costab.sh "$RUNNER_TEMP/cache" "$jdk" "$RUNNER_TEMP/regenerate/bundle/files/blocks.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          compression-level: 0
           name: minecraft-data
           path: ${{ runner.temp }}/regenerate/bundle/minecraft-data-1.21.10.tar.zst
           if-no-files-found: error
@@ -178,7 +179,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-15, target: aarch64-apple-darwin, arch: aarch64 }
+          - { runner: macos-26, target: aarch64-apple-darwin, arch: aarch64 }
           - { runner: macos-15-intel, target: x86_64-apple-darwin, arch: x86_64 }
     runs-on: ${{ matrix.runner }}
     steps:
@@ -188,19 +189,47 @@ jobs:
           name: minecraft-data
           path: ${{ runner.temp }}/data
       - run: rustup toolchain install 1.99.1 --profile minimal
+      # A main-branch rehearsal seeds dependencies for later tags. Cargo
+      # always rebuilds our crates, including the version and embedded data.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.runner }}-${{ matrix.target }}-${{ hashFiles('native/packaging/build/pgo/aarch64-apple-darwin.profdata', 'native/packaging/build/macos.sh') }}
+          workspaces: |
+            native -> ../tmp/target
+            native/build-child -> ../../tmp/target-build-child
+          cache-bin: false
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: native/packaging/build/macos.sh . ${{ matrix.target }} "$RUNNER_TEMP/out"
         env:
           MCBENCH_DATA_BUNDLE: ${{ runner.temp }}/data/minecraft-data-1.21.10.tar.zst
           MCBENCH_UPDATE_KEY_FILE: ${{ github.workspace }}/native/packaging/update-key.pub
-          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+          CARGO_TARGET_DIR: ${{ github.workspace }}/tmp/target
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          compression-level: 0
           name: assets-macos-${{ matrix.arch }}
           path: ${{ runner.temp }}/out/mcbench-lite-macos-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
+  # SwiftShader is independent of the Minecraft data and all Rust targets.
+  # linux.sh verifies the driver again when copying it into the x86_64 payload.
+  swiftshader:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          mkdir "$RUNNER_TEMP/driver"
+          CARGO_BUILD_JOBS=$(nproc) native/packaging/build/swiftshader.sh "$RUNNER_TEMP/build" "$RUNNER_TEMP/driver"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: swiftshader-x86_64
+          path: ${{ runner.temp }}/driver
+          if-no-files-found: error
+
   build-linux:
-    needs: [version, data]
+    needs: [version, data, swiftshader]
     strategy:
       fail-fast: false
       matrix:
@@ -212,6 +241,11 @@ jobs:
         with:
           name: minecraft-data
           path: ${{ runner.temp }}/data
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arch == 'x86_64'
+        with:
+          name: swiftshader-x86_64
+          path: ${{ runner.temp }}/swiftshader/floor
       # The container gets as many CPUs as the runner has (two on a private
       # repository's standard runner, four on a public one's) and the
       # runner's memory less 1 GiB. A target with no pinned profile (ARM)
@@ -220,6 +254,7 @@ jobs:
       # mcbench-lite rustc peaked at 4.5 GiB on x86_64 (linux-host, 2026-11-20).
       - run: |
           mem=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024 / 1024 - 1 ))
+          export MCBENCH_SWIFTSHADER_CACHE="$RUNNER_TEMP/swiftshader"
           CARGO_BUILD_JOBS=$(nproc) MCBENCH_BUILD_MEMORY=${mem}g native/packaging/build/linux.sh . ${{ matrix.arch }} "$RUNNER_TEMP/payload"
         env:
           MCBENCH_DATA_BUNDLE: ${{ runner.temp }}/data/minecraft-data-1.21.10.tar.zst
@@ -231,10 +266,9 @@ jobs:
           path: ${{ runner.temp }}/linux-payload-${{ matrix.arch }}.tar
           if-no-files-found: error
 
-  # The Windows payload also holds the Linux x86_64 build child, which runs
-  # in the app's WSL distro.
+  # MSVC needs only the data. The WSL child joins the executable at packaging.
   build-windows:
-    needs: [data, build-linux]
+    needs: data
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -242,30 +276,25 @@ jobs:
         with:
           name: minecraft-data
           path: ${{ runner.temp }}/data
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: linux-payload-x86_64
-          path: ${{ runner.temp }}/linux-payload
-      # Windows' own tar: Git's reads D:\a\... as a host, or with
-      # --force-local cannot open it as -C.
-      - name: The Linux build child of the payload
-        shell: powershell
-        run: |
-          New-Item -ItemType Directory "$env:RUNNER_TEMP\linux" | Out-Null
-          & "$env:SystemRoot\System32\tar.exe" -xf "$env:RUNNER_TEMP\linux-payload\linux-payload-x86_64.tar" -C "$env:RUNNER_TEMP\linux" ./mcbench-build-child
-          if ($LASTEXITCODE) { exit 1 }
       - run: rustup toolchain install 1.99.1 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: x86_64-pc-windows-msvc-${{ hashFiles('native/packaging/build/pgo/x86_64-pc-windows-msvc.profdata', 'native/packaging/build/windows.ps1') }}
+          workspaces: native -> ../tmp/target
+          cache-bin: false
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - shell: powershell
         # mcbench-lite.exe is built with the engine's pinned profile
         # (native/packaging/build/pgo/x86_64-pc-windows-msvc.profdata; native/packaging/build/pgo.md).
-        run: .\native\packaging\build\windows.ps1 -Repository $PWD -LinuxFiles "$env:RUNNER_TEMP\linux" -Out "$env:RUNNER_TEMP\payload"
+        run: .\native\packaging\build\windows.ps1 -Repository $PWD -AppOnly -Out "$env:RUNNER_TEMP\payload"
         env:
           MCBENCH_DATA_BUNDLE: ${{ runner.temp }}\data\minecraft-data-1.21.10.tar.zst
           MCBENCH_UPDATE_KEY_FILE: ${{ github.workspace }}\native\packaging\update-key.pub
-          CARGO_TARGET_DIR: ${{ runner.temp }}\target
+          CARGO_TARGET_DIR: ${{ github.workspace }}\tmp\target
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-payload-x64
+          name: windows-app-x64
           path: ${{ runner.temp }}/payload
           if-no-files-found: error
 
@@ -297,11 +326,10 @@ jobs:
           unset REPO_GPG_KEY
           export MCBENCH_LITE_SIGNING_KEY="$key"
           version=${{ needs.version.outputs.version }}
-          for step in archive deb rpm appimage; do
-            native/packaging/linux/$step.sh "$RUNNER_TEMP/payload" "$version" ${{ matrix.arch }} "$RUNNER_TEMP/out"
-          done
+          native/packaging/linux/packages.sh "$RUNNER_TEMP/payload" "$version" ${{ matrix.arch }} "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          compression-level: 0
           name: assets-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/out
           if-no-files-found: error
@@ -309,24 +337,39 @@ jobs:
   # The NSIS installer (made on Linux by installer.sh, in its pinned
   # container) and the updater's archive of the Windows x64 payload.
   package-windows:
-    needs: [version, build-windows, feed]
+    needs: [version, build-windows, build-linux, feed]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: windows-app-x64
+          path: ${{ runner.temp }}/payload
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-payload-x86_64
+          path: ${{ runner.temp }}/linux-payload
+      - name: Complete the Windows payload with the WSL build child
+        run: |
+          tar -xf "$RUNNER_TEMP/linux-payload/linux-payload-x86_64.tar" -C "$RUNNER_TEMP/payload" ./mcbench-build-child
+          test -s "$RUNNER_TEMP/payload/mcbench-build-child"
+          chmod 755 "$RUNNER_TEMP/payload/mcbench-lite.exe" "$RUNNER_TEMP/payload/mcbench-build-child"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
           name: windows-payload-x64
           path: ${{ runner.temp }}/payload
+          if-no-files-found: error
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mcbench-feed
           path: ${{ runner.temp }}/bin
       - run: |
-          chmod 755 "$RUNNER_TEMP/bin/mcbench-feed" "$RUNNER_TEMP/payload/mcbench-lite.exe" "$RUNNER_TEMP/payload/mcbench-build-child"
+          chmod 755 "$RUNNER_TEMP/bin/mcbench-feed"
           native/packaging/windows/installer.sh "$RUNNER_TEMP/payload" ${{ needs.version.outputs.version }} "$RUNNER_TEMP/out"
           "$RUNNER_TEMP/bin/mcbench-feed" pack "$RUNNER_TEMP/payload" "$RUNNER_TEMP/out/mcbench-lite-windows-x86_64.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          compression-level: 0
           name: assets-windows-x64
           path: ${{ runner.temp }}/out
           if-no-files-found: error
@@ -380,6 +423,7 @@ jobs:
       - run: tar -cf "$RUNNER_TEMP/release.tar" -C "$RUNNER_TEMP/out" release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          compression-level: 0
           name: release
           path: ${{ runner.temp }}/release.tar
           if-no-files-found: error

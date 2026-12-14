@@ -32,7 +32,7 @@ work=$staging/work-v$version
 [ ! -e "$work" ] || { echo "$work exists: stage each version once" >&2; exit 1; }
 mkdir -p "$work/inputs"
 
-for step in archive deb rpm appimage; do "$packaging/linux/$step.sh" "$payload" "$version" "$arch" "$work/inputs"; done
+"$packaging/linux/packages.sh" "$payload" "$version" "$arch" "$work/inputs"
 "$packaging/release.sh" "$work/inputs" "$version" "$work/out" --base "${STAGING_RELEASES%/releases/latest/download}" \
   --site "$STAGING_SITE" --only "linux-$arch"
 

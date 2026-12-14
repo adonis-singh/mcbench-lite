@@ -1,4 +1,8 @@
-# windows.ps1 -Repository <path> -LinuxFiles <folder> -Out <folder> [-NoProfile]
+# windows.ps1 -Repository <path> (-AppOnly | -LinuxFiles <folder>) -Out <folder> [-NoProfile]
+#
+# CI builds the executable and version with -AppOnly while Linux builds
+# the WSL child. The packaging job then adds that same run's x86_64 child.
+# Local VM builds supply -LinuxFiles to assemble the whole payload here.
 #
 # The release build of the Windows x64 payload folder, with MSVC, on an x64
 # Windows machine (a GitHub windows-2025 runner,
@@ -56,7 +60,8 @@
 # sentence and exits 1.
 param(
   [Parameter(Mandatory)][string]$Repository,
-  [Parameter(Mandatory)][string]$LinuxFiles,
+  [Parameter(Mandatory, ParameterSetName='Payload')][string]$LinuxFiles,
+  [Parameter(Mandatory, ParameterSetName='App')][switch]$AppOnly,
   [Parameter(Mandatory)][string]$Out,
   [switch]$NoProfile
 )
@@ -73,9 +78,11 @@ trap { Fail $_.Exception.Message }
 # build below; 'linux' is a file of -LinuxFiles; 'version' is written here).
 $Payload = @(
   @{ Name = 'mcbench-lite.exe'; From = 'app' },
-  @{ Name = 'mcbench-build-child'; From = 'linux' },
   @{ Name = 'version'; From = 'version' }
 )
+if ($PSCmdlet.ParameterSetName -eq 'Payload') {
+  $Payload += @{ Name = 'mcbench-build-child'; From = 'linux' }
+}
 $triple = 'x86_64-pc-windows-msvc'
 
 # Runs a native program, its stdout and stderr shown as text (Windows
