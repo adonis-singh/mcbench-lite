@@ -1228,7 +1228,7 @@ fn a_revealed_row_names_its_model_short_with_the_default_effort_and_a_halted_mod
 }
 
 #[gpui::test]
-fn a_stop_on_its_way_waits_and_the_also_run_items_stay_at_eight_models(cx: &mut TestAppContext) {
+fn a_pending_stop_waits_and_a_full_bench_only_offers_effort_changes(cx: &mut TestAppContext) {
     let (shell, _core, vcx) =
         open_bench(cx, "bench-stop-wait", castle(), &[BenchPlay::MembersWait]);
     settle(&shell, vcx);
@@ -1242,7 +1242,7 @@ fn a_stop_on_its_way_waits_and_the_also_run_items_stay_at_eight_models(cx: &mut 
         .find(|n| n.label().is_some_and(|l| l.starts_with("Stop ")))
         .map(|n| n.is_disabled());
     assert_eq!(stop, Some(true), "the Stop waits for its answer");
-    // The new bench at eight models still offers `Also run` in the menu.
+    // A full bench has no room for more runs.
     vcx.update(|window, cx| {
         shell
             .entity
@@ -1270,13 +1270,8 @@ fn a_stop_on_its_way_waits_and_the_also_run_items_stay_at_eight_models(cx: &mut 
         .collect::<Vec<_>>();
     assert_eq!(menus.len(), 1, "{menus:?}");
     press(&shell, vcx, Role::Button, &menus[0]);
-    let items = labels(vcx, Role::MenuItemRadio);
-    assert!(
-        items
-            .iter()
-            .any(|i| i.starts_with("Also run claude-opus-5-5 at ")),
-        "{items:?}"
-    );
+    assert!(!labels(vcx, Role::MenuItemRadio).is_empty());
+    assert!(labels(vcx, Role::MenuItem).is_empty());
 }
 
 #[gpui::test]
@@ -1384,6 +1379,19 @@ fn the_new_bench_asks_for_two_models_and_a_chip_s_effort_menu_sets_its_effort(
         .find(|b| b.starts_with("claude-opus-5-5 reasoning effort"))
         .expect("the chip's effort");
     assert_eq!(menu, "claude-opus-5-5 reasoning effort: high");
+    settle(&shell, vcx);
+    press(&shell, vcx, Role::Button, &menu);
+    let actions = labels(vcx, Role::MenuItem);
+    assert!(
+        actions.contains(&"Also run at medium".into()),
+        "{actions:?}"
+    );
+    assert!(!actions.contains(&"Also run at high".into()));
+    press(&shell, vcx, Role::MenuItem, "Also run at medium");
+    settle(&shell, vcx);
+    let chips = labels(vcx, Role::Button);
+    assert!(chips.contains(&menu));
+    assert!(chips.contains(&"claude-opus-5-5 reasoning effort: medium".into()));
 }
 
 #[gpui::test]

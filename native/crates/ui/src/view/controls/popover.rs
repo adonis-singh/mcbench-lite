@@ -329,14 +329,13 @@ pub fn panel(
 pub struct MenuItem {
     /// Its text, which is its name.
     pub label: SharedString,
-    /// The chosen one (a check, and checked to assistive technology).
-    pub selected: bool,
+    /// Radio choice with its checked state, or an action (`None`).
+    pub selected: Option<bool>,
     /// What choosing it does (the menu then closes).
     pub on_choose: super::super::Press,
 }
 
-/// A menu (`.tag-menu`, the effort menu): `role="menu"` with
-/// `menuitemradio` items, one checked.
+/// A menu of radio choices followed by optional actions.
 pub struct Menu {
     state: Entity<PopoverState>,
     label: SharedString,
@@ -362,7 +361,21 @@ impl Menu {
     ) -> Self {
         self.items.push(MenuItem {
             label: label.into(),
-            selected,
+            selected: Some(selected),
+            on_choose: Rc::new(on_choose),
+        });
+        self
+    }
+
+    /// Adds a command below the radio choices.
+    pub fn action(
+        mut self,
+        label: impl Into<SharedString>,
+        on_choose: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.items.push(MenuItem {
+            label: label.into(),
+            selected: None,
             on_choose: Rc::new(on_choose),
         });
         self
@@ -410,7 +423,12 @@ impl Menu {
                 _ => list.on_action(move |_: &MoveLast, w, cx| mover(w, cx)),
             };
         }
+        let actions = self.items.iter().position(|item| item.selected.is_none());
         for (index, item) in self.items.into_iter().enumerate() {
+            if actions == Some(index) && index != 0 {
+                list = list.child(div().flex_none().my(px(4.)).h(px(1.)).bg(colour::line()));
+            }
+            let selected = item.selected == Some(true);
             let focus = self.state.update(cx, |s, cx| s.item(index, cx));
             let choose = item.on_choose.clone();
             let choose_key = item.on_choose.clone();
@@ -419,12 +437,18 @@ impl Menu {
             let row = ring(
                 div()
                     .id(("menu-item", index))
-                    .role(Role::MenuItemRadio)
-                    .aria_label(item.label.clone())
-                    .aria_toggled(if item.selected {
-                        accesskit::Toggled::True
+                    .role(if item.selected.is_some() {
+                        Role::MenuItemRadio
                     } else {
-                        accesskit::Toggled::False
+                        Role::MenuItem
+                    })
+                    .aria_label(item.label.clone())
+                    .when_some(item.selected, |d, checked| {
+                        d.aria_toggled(if checked {
+                            accesskit::Toggled::True
+                        } else {
+                            accesskit::Toggled::False
+                        })
                     })
                     .aria_position_in_set(index)
                     .aria_size_of_set(count)
@@ -448,9 +472,15 @@ impl Menu {
             .gap(px(9.))
             .cursor_pointer()
             .hover(|s| s.bg(colour::raised()).text_color(colour::bone()))
-            .when(item.selected, |d| d.text_color(colour::bone()))
-            .child(div().flex_1().min_w_0().truncate().child(item.label))
-            .when(item.selected, |d| {
+            .when(selected, |d| d.text_color(colour::bone()))
+            .child(div().flex_1().min_w_0().child(item.label))
+            .when(item.selected.is_none(), |d| {
+                d.child(super::super::icons::icon(
+                    super::super::icons::Icon::Plus,
+                    14.,
+                ))
+            })
+            .when(selected, |d| {
                 d.child(super::super::icons::icon(
                     super::super::icons::Icon::Check,
                     14.,
@@ -458,7 +488,7 @@ impl Menu {
             });
             list = list.child(
                 theme::text(row, TextKind::MenuItem, &fonts)
-                    .when(item.selected, |d| d.text_color(colour::bone())),
+                    .when(selected, |d| d.text_color(colour::bone())),
             );
         }
         list.into_any_element()

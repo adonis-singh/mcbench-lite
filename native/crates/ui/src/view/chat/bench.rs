@@ -3,7 +3,7 @@
 //! round (the new bench) and its next rounds (a comparison). On the new
 //! bench the transcript's place holds the line-up: `What should they
 //! build?`, one chip per chosen model (`Remove <name>`, its effort menu
-//! with `Also run <name> at <effort>`), the `Bench models` picker in
+//! with `Also run at <effort>`), the `Bench models` picker in
 //! multi-select (2 to 8 models), and the hints; the footer holds `Blind`
 //! and `Run on <n> models`. On a comparison the transcript's place holds
 //! the comparison (`view::bench`), the footer the bench's resolution (read
@@ -545,20 +545,16 @@ impl ChatPane {
                         let _ = pane.update(cx, |p, cx| p.member_effort(index, value, cx));
                     });
                 }
-                // Offered at any count, as the page's are; a copy at eight
-                // models changes nothing (`rules::copy`).
-                for effort in facts.efforts.iter().filter(|e| !taken.contains(e)) {
-                    let pane = cx.entity().downgrade();
-                    let (value, current) = (effort.clone(), shown.clone());
-                    menu = menu.item(
-                        format!("Also run {name} at {effort}"),
-                        false,
-                        move |_, cx| {
-                            let (value, current) = (value.clone(), current.clone());
-                            let _ =
-                                pane.update(cx, |p, cx| p.copy_member(index, value, current, cx));
-                        },
-                    );
+                if self.bench.line.len() < rules::MAX_MODELS {
+                    for effort in facts.efforts.iter().filter(|e| !taken.contains(e)) {
+                        let pane = cx.entity().downgrade();
+                        let (value, current) = (effort.clone(), shown.clone());
+                        menu = menu.action(format!("Also run at {effort}"), move |_, cx| {
+                            let _ = pane.update(cx, |p, cx| {
+                                p.copy_member(index, value.clone(), current.clone(), cx)
+                            });
+                        });
+                    }
                 }
                 let toggler = state.clone();
                 let trigger = popover::trigger(

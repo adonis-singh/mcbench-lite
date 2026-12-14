@@ -1208,6 +1208,31 @@ fn set_favorites_ends_in_the_favourites_as_kept() {
 /// update on success.
 #[cfg(unix)]
 #[test]
+fn rapid_window_saves_keep_the_last_snapshot_even_on_immediate_quit() {
+    let app = App::new("preferences-burst");
+    app.attach();
+    for index in 0..128 {
+        let snapshot = Preferences {
+            place: Some(format!("/chat/{index}")),
+            ..Preferences::default()
+        };
+        mcbench_ui::Core::send(&app.core, Command::SavePreferences(snapshot));
+    }
+    app.core.shutdown();
+    let updates = app.updates();
+    assert!(
+        !updates.iter().any(|u| matches!(u, Update::Error(_))),
+        "{:?}",
+        kinds(&updates)
+    );
+    let text = std::fs::read_to_string(app.data.join("preferences.json")).unwrap();
+    assert_eq!(
+        Preferences::from_text(&text).unwrap().place.as_deref(),
+        Some("/chat/127")
+    );
+}
+
+#[test]
 fn the_preferences_are_read_once_and_saved_whole() {
     let data = folder("preferences");
     let app = App::on_folder(data.clone(), |_| {});

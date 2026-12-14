@@ -233,7 +233,7 @@ In process: `tests/bench.rs` and `tests/bench_standin.rs`; on Linux: `verify/lin
 | New bench | `Region` | panel | `New bench` | | |
 | Line-up | `Group` | panel | `Bench models` | | |
 | A chosen model | `Button` | button | `Remove <name>`, described `Remove` | | click (removes it), focus |
-| A chosen model's effort | `Button` with expanded and its `Menu` | button, menu, radio menu item | `<name> reasoning effort: <effort>`; the menu `<name> reasoning effort`, its items the efforts and `Also run <name> at <effort>` | expanded or collapsed; the effort checked | click, expand, collapse, focus; Up, Down, Home, End, Enter in the menu |
+| A chosen model's effort | `Button` with expanded and its `Menu` | button, menu, radio menu item, menu item | `<name> reasoning effort: <effort>` opens `<name> reasoning effort` with radio choices and separate `Also run at <effort>` actions | expanded or collapsed; the effort checked | click, expand, collapse, focus; Up, Down, Home, End, Enter in the menu |
 | Bench models picker | the model picker (pickers' rows) in multi-select | button, dialog, list box, list item | trigger `Models` or `Add`; dialog and list `Bench models` | each option selected and checked while chosen; choosing keeps it open | as the model picker |
 | Blind | `Button`, a toggle | toggle button | `Blind`, described with the page's two titles | pressed while on | click, focus |
 | Run on n models, Send to every model | `Button` | button | `Run on <n> models` or `Send to every model` | disabled with nothing to send, under two models, while files are read, while a send waits | click, focus |
@@ -354,4 +354,3 @@ With a CLI's model chosen in a Build chat, a `/word` at the caret lists that CLI
 | No row matches | `Status` | `No matching command.` | | |
 | A failed read | `Alert` | the core's sentence | | |
 | A chosen skill | the text box's atomic inline token | part of the entry's text | `$<name>` (its text and label); the message sends it as typed and the core reads it per CLI | Backspace removes it whole |
-

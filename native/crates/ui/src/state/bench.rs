@@ -193,7 +193,7 @@ pub fn toggle(members: &[BenchChoice], provider: &str, model: &str) -> Vec<Bench
     members
 }
 
-/// `Also run <name> at <effort>` (`onCopy`): while fewer than 8, the chip at
+/// `Also run at <effort>` (`onCopy`): while fewer than 8, the chip at
 /// `index` becomes two, the first at `shown` (its effort as shown), the
 /// second at `value`.
 pub fn copy(members: &[BenchChoice], index: usize, value: &str, shown: &str) -> Vec<BenchChoice> {

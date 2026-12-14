@@ -161,6 +161,8 @@ pub(crate) struct Inner {
     /// Held while a list is read and published, and while a turn's end is
     /// published (`turns.rs`).
     list_order: Mutex<()>,
+    /// Tail of the window's ordered saves, drained before releasing the data folder.
+    preference_save: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The benches whose details are published on change, with the
     /// details last published (`bench.rs`).
     benches_shown: Mutex<bench::Shown>,
@@ -393,6 +395,7 @@ impl Core {
             archive_read: AtomicBool::new(false),
             turn_views: Mutex::new(turns::TurnViews::default()),
             list_order: Mutex::new(()),
+            preference_save: Mutex::new(None),
             benches_shown: Mutex::default(),
             generating: Mutex::default(),
             prompt_ended: tokio::sync::watch::channel(()).0,
@@ -698,6 +701,15 @@ impl Core {
     async fn stop_everything(&self) {
         self.0.stopping.cancel();
         self.0.sign_ins.shutdown();
+        let last_save = self
+            .0
+            .preference_save
+            .lock()
+            .expect("preference saves")
+            .take();
+        if let Some(save) = last_save {
+            save.await.expect("saving preferences");
+        }
         tokio::join!(
             self.prompt_requests_ended(),
             self.0.sharing.ended(),
@@ -765,6 +777,23 @@ impl mcbench_ui::Core for Core {
 
     fn send(&self, command: Command) {
         if self.stopped() {
+            return;
+        }
+        // Reserve the order on the sending thread. A lock inside the spawned
+        // tasks would still let an older snapshot overwrite a newer one.
+        if matches!(command, Command::SavePreferences(_)) {
+            let mut tail = self.0.preference_save.lock().expect("preference saves");
+            if self.stopped() {
+                return;
+            }
+            let previous = tail.take();
+            let core = self.clone();
+            *tail = Some(self.0.handle.spawn(async move {
+                if let Some(save) = previous {
+                    save.await.expect("saving preferences");
+                }
+                core.command(command).await;
+            }));
             return;
         }
         // A prompt request's token exists from the moment it is sent, so a
