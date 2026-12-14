@@ -200,11 +200,6 @@ enum Move {
         from: Manager,
         target_distance: f64,
     },
-    // BlueMap:src/js/BlueMapApp.js:533-567
-    Free {
-        from: Manager,
-        target_y: f64,
-    },
     // BlueMap:src/js/BlueMapApp.js:799-821
     Zoom {
         from: Manager,
@@ -522,7 +517,10 @@ impl Camera {
                 self.m.position[2] = z;
             }
             CameraInput::Mode(mode) => self.set_mode(mode, now, terrain),
-            CameraInput::Look { yaw, pitch } => self.look = Some((yaw, pitch)),
+            CameraInput::Look { yaw, pitch } => {
+                self.look = Some((yaw, pitch));
+                self.set_look(yaw, pitch);
+            }
             CameraInput::LockedLook { dx, dy } => {
                 // BlueMap:src/js/controls/freeflight/mouse/MouseRotateControls.js and
                 // MouseAngleControls.js:112-113: under the pointer lock the
@@ -618,6 +616,14 @@ impl Camera {
         self.mouse_zoom = 0.0;
         self.touch_rotate = 0.0;
         self.touch_zoom = 1.0;
+        self.key_move = [0.0; 2];
+        self.key_rotate = 0.0;
+        self.key_angle = 0.0;
+        self.key_zoom = 0.0;
+        self.free_move = [0.0; 2];
+        self.free_height = 0.0;
+        self.free_rotate = 0.0;
+        self.free_angle = 0.0;
     }
 
     fn set_mode(&mut self, mode: CameraMode, now: f64, terrain: Terrain) {
@@ -689,32 +695,21 @@ impl Camera {
                     holds: true,
                 });
             }
-            CameraMode::Spectator => {
-                // setFreeFlight(500) (web/bluemap-bridge.js:639-647)
-                let from = self.m;
-                // BlueMap:src/js/BlueMapApp.js:543-544
-                let target_y = terrain(from.position[0], from.position[2])
-                    .map(|h| h + 3.0)
-                    .unwrap_or(from.position[1]);
-                self.animation = Some(Animation {
-                    kind: Move::Free { from, target_y },
-                    start: now,
-                    ms: 500.0,
-                    holds: true,
+            CameraMode::Spectator | CameraMode::Player => {
+                // Both first-person controls start at the current eye, even
+                // halfway through a fly. Only an explicit map view goes back.
+                self.saved = (mode == CameraMode::Player && !from_free).then_some(Saved {
+                    manager: self.m,
+                    mode: self.mode,
                 });
-            }
-            CameraMode::Player => {
-                // web/bluemap-bridge.js:600-613: the map's view saved, no move;
-                // the camera keeps it until the player stands.
-                if matches!(self.mode, CameraMode::Perspective | CameraMode::Flat) {
-                    self.saved = Some(Saved {
-                        manager: self.m,
-                        mode: self.mode,
-                    });
-                }
+                self.m.position = self.lens(self.aspect()).eye;
+                self.m.distance = 0.0;
+                self.m.ortho = 0.0;
+                self.m.tilt = 0.0;
                 self.animation = None;
                 self.eye = None;
                 self.look = None;
+                self.clear_deltas();
             }
         }
         self.mode = mode;
@@ -912,14 +907,6 @@ impl Camera {
                 m.rotation = lerp(from.rotation, 0.0, ep);
                 m.angle = lerp(from.angle, 0.0, ep);
                 m.ortho = lerp(from.ortho, 1.0, p);
-                m.tilt = lerp(from.tilt, 0.0, ep);
-            }
-            Move::Free { from, target_y } => {
-                // BlueMap:src/js/BlueMapApp.js:552-558
-                m.position[1] = lerp(from.position[1], target_y, ep);
-                m.distance = lerp(from.distance, 0.0, ep);
-                m.angle = lerp(from.angle, FRAC_PI_2, ep);
-                m.ortho = lerp(from.ortho, 0.0, (p * 2.0).min(1.0));
                 m.tilt = lerp(from.tilt, 0.0, ep);
             }
             Move::Zoom {
@@ -1235,6 +1222,11 @@ impl Camera {
             lerp(v.old_pos[2], v.pos[2], t),
         ];
         let (yaw, pitch) = self.look.unwrap_or((v.y_rot, v.x_rot));
+        self.set_look(yaw, pitch);
+    }
+
+    // Mouse motion also turns the eye while the first player tick is pending.
+    fn set_look(&mut self, yaw: f32, pitch: f32) {
         self.m.rotation = (yaw as f64 + 180.0) * PI / 180.0;
         self.m.angle = (90.0 - pitch as f64) * PI / 180.0;
         self.m.tilt = 0.0;
@@ -1312,6 +1304,13 @@ impl Camera {
         }
         let x = normalize(x);
         let y = cross(z, x);
+        // At zero orbit distance the tiny look-at offset above only defines
+        // the basis. Applying it to the eye would move every repeated spawn.
+        let eye = if self.m.distance == 0.0 {
+            self.m.position
+        } else {
+            eye
+        };
         // The camera's world matrix, column-major.
         let mut world: Mat4 = [
             x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, eye[0], eye[1],
@@ -1605,14 +1604,8 @@ mod tests {
             None,
             &|_, _| None,
         );
-        // The switch is BlueMap's 500 ms transition (setFreeFlight(500)), which
-        // holds the controls until it ends.
-        let mut t = 0.0;
-        while c.held() {
-            t += 16.666;
-            c.update(t, &|_, _| None);
-            assert!(t < 2_000.0, "the transition ends");
-        }
+        assert!(!c.held(), "spectator accepts input immediately");
+        let t = 0.0;
         c.input(
             &CameraInput::LockedLook {
                 dx: 30.0,
@@ -1643,17 +1636,61 @@ mod tests {
     }
 
     #[test]
+    fn switching_modes_stops_a_fly_and_does_not_resume_old_inertia() {
+        let mut c = Camera::new();
+        c.resize([900, 600]);
+        let terrain = |_: f64, _: f64| Some(67.);
+        c.fly([-4, 70, -5], [12, 75, 4], 700., 0.);
+        c.update(350., &terrain);
+        let before = c.state(1.5);
+        c.set_mode(CameraMode::Spectator, 350., &terrain);
+        c.update(900., &terrain);
+        let after = c.state(1.5);
+        assert_eq!(
+            (after.eye, after.rotation, after.angle),
+            (before.eye, before.rotation, before.angle)
+        );
+        c.input(
+            &CameraInput::Keys(keys::UP | keys::FORWARD),
+            910.,
+            None,
+            &terrain,
+        );
+        c.input(
+            &CameraInput::LockedLook { dx: 21., dy: -45. },
+            910.,
+            None,
+            &terrain,
+        );
+        c.update(925., &terrain);
+        c.input(&CameraInput::Keys(0), 925., None, &terrain);
+        let flown = c.state(1.5);
+        assert_ne!(flown.eye, after.eye);
+        assert_ne!(flown.angle, after.angle);
+        for n in 1..=20 {
+            let time = 925. + 100. * f64::from(n);
+            c.set_mode(CameraMode::Player, time, &terrain);
+            c.update(time, &terrain);
+            assert_eq!(c.state(1.5).eye, flown.eye);
+            c.set_mode(CameraMode::Spectator, time + 50., &terrain);
+            c.update(time + 50., &terrain);
+            assert_eq!(c.state(1.5), flown);
+        }
+        assert!(!c.moving(3000.));
+    }
+
+    #[test]
     fn player_mode_gives_back_the_map_view() {
         let mut c = Camera::new();
         c.m.rotation = 0.7;
         c.m.distance = 80.0;
+        let saved = c.m;
         c.input(
             &CameraInput::Mode(CameraMode::Player),
             0.0,
             None,
             &|_, _| None,
         );
-        let saved = c.m;
         c.m.distance = 3.0;
         c.input(
             &CameraInput::Mode(CameraMode::Perspective),

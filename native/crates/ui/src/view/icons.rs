@@ -101,6 +101,8 @@ pub enum Icon {
     Hammer,
     /// `refresh`.
     Refresh,
+    /// An upward arrow in a circle.
+    Update,
     /// `up`.
     Up,
     /// `down`.
@@ -144,7 +146,7 @@ pub enum Icon {
 impl Icon {
     /// Every icon, in the order `web/app.js` defines them, followed by
     /// native-only work-log and export icons.
-    pub const ALL: [Icon; 52] = [
+    pub const ALL: [Icon; 53] = [
         Icon::Send,
         Icon::Eye,
         Icon::EyeOff,
@@ -178,6 +180,7 @@ impl Icon {
         Icon::Terminal,
         Icon::Hammer,
         Icon::Refresh,
+        Icon::Update,
         Icon::Up,
         Icon::Down,
         Icon::Prompts,
@@ -235,6 +238,7 @@ impl Icon {
             Icon::Terminal => "terminal",
             Icon::Hammer => "hammer",
             Icon::Refresh => "refresh",
+            Icon::Update => "update",
             Icon::Up => "up",
             Icon::Down => "down",
             Icon::Prompts => "prompts",
@@ -327,6 +331,9 @@ impl Icon {
             Icon::Terminal => r#"<path d="m5 7 4.5 5L5 17" /><path d="M12 17h7" />"#,
             Icon::Hammer => {
                 r#"<path d="m14 5 5 5" /><path d="m12 7 4-4 5 5-4 4" /><path d="M14.5 9.5 6 18l-2 2" />"#
+            }
+            Icon::Update => {
+                r#"<circle cx="12" cy="12" r="9.25"/><path d="M12 16.25v-8.5m-3.75 3.75L12 7.75l3.75 3.75"/>"#
             }
             Icon::Refresh => {
                 r#"<path d="M20 11a8 8 0 0 0-14.6-4.5L4 8" /><path d="M4 3v5h5" /><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16" /><path d="M20 21v-5h-5" />"#

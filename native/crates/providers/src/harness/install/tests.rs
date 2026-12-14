@@ -43,7 +43,7 @@ fn fake_installer(
                 if let Some(fail) = fail {
                     return Err(fail.to_owned());
                 }
-                let (folder, program) = pin.installed(&tools, &platform());
+                let (folder, program) = pin.installed(&tools, &platform_of(&pin.name, &platform()));
                 std::fs::create_dir_all(program.parent().unwrap()).unwrap();
                 std::fs::write(&program, "#!/bin/sh\necho 9.9.9\n").unwrap();
                 assert!(folder.exists());
@@ -131,6 +131,50 @@ async fn a_cli_that_is_not_found_is_installed_into_the_tools_folder_and_the_app_
         "installed in the tools folder already"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn each_managed_cli_updates_once_without_switching_before_completion() {
+    for name in ["codex", "claude", "agy"] {
+        let root = scratch(&format!("upgrade-{name}"));
+        let tools = root.join("tools");
+        let target = platform_of(name, &platform());
+        let release = pin(name);
+        let Some(asset) = release.asset(&target) else {
+            continue;
+        };
+        let lookup = nothing_on_path(&root.join("bin"));
+        let (installer, gate, calls) = fake_installer(tools.clone(), None);
+        let cli = CliInstaller::with_installer(
+            tools.clone(),
+            platform(),
+            lookup.clone(),
+            installer,
+            Arc::new(|_| {}),
+        );
+        assert!(!cli.can_update(name));
+        for v in ["0.9.0", "0.10.0", "0.11.0.123.partial"] {
+            let path = tools.join(format!("{name}-{v}")).join(&asset.bin);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "old").unwrap();
+        }
+        let prior = tools.join(format!("{name}-0.10.0")).join(&asset.bin);
+        assert!(cli.can_update(name));
+        assert_eq!(cli.start(name).unwrap().state, "running");
+        assert_eq!(cli.start(name).unwrap().state, "running");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cli_program(&release, &tools, &platform(), &lookup), prior);
+        gate.notify_one();
+        ended(&cli, name).await;
+        assert_eq!(cli.state(name).unwrap().unwrap().state, "done");
+        assert_eq!(
+            cli_program(&release, &tools, &platform(), &lookup),
+            release.installed(&tools, &target).1
+        );
+        assert_eq!(std::fs::read(prior).unwrap(), b"old");
+        assert!(!cli.can_update(name));
+        assert_eq!(cli.start(name).unwrap_err().status, 409);
+    }
 }
 
 #[tokio::test]
@@ -258,12 +302,12 @@ fn the_pins_are_todays() {
             claude.version.as_str(),
             claude.unpack
         ),
-        ("Claude Code 2.1.311", "2.1.311", Unpack::File)
+        ("Claude Code 2.1.346", "2.1.346", Unpack::File)
     );
     let codex = pin("codex");
     assert_eq!(
         (codex.title.as_str(), codex.version.as_str(), codex.unpack),
-        ("Codex CLI 0.169.0", "0.169.0", Unpack::Tar)
+        ("Codex CLI 0.177.4", "0.177.4", Unpack::Tar)
     );
     let tools = include_str!("../../../../../../server/tools.js");
     // Claude Code's Windows build is pinned here and not in tools.js: the
@@ -272,8 +316,8 @@ fn the_pins_are_todays() {
         claude.asset("win32-x64"),
         Some(&asset(
             format!("{CLAUDE_CODE}/win32-x64/claude.exe"),
-            "966f4b2ce962298f5dee6a942e8c47c8f97392e69e728e622319a98b259c0680",
-            298870432,
+            "04bb534359956e47bd24441143fa86687b55054b6fc4ed7951ae7428589a655a",
+            309195424,
             "claude.exe"
         ))
     );
@@ -307,11 +351,11 @@ fn the_pins_are_todays() {
     assert_eq!(
         (folder, program),
         (
-            PathBuf::from("/t/codex-0.169.0"),
-            PathBuf::from("/t/codex-0.169.0/bin/codex")
+            PathBuf::from("/t/codex-0.177.4"),
+            PathBuf::from("/t/codex-0.177.4/bin/codex")
         )
     );
-    assert_eq!(claude.download_mb("linux-x64"), 294);
+    assert_eq!(claude.download_mb("linux-x64"), 305);
 }
 
 /// A file server on a free port of 127.0.0.1, and its origin: `/file`, `/tar`,
@@ -388,7 +432,7 @@ fn package() -> Vec<u8> {
             "{\"entrypoint\":\"bin/codex\"}",
             0o644,
         ),
-        ("bin/codex", "#!/bin/sh\necho codex-cli 0.169.0\n", 0o755),
+        ("bin/codex", "#!/bin/sh\necho codex-cli 0.177.4\n", 0o755),
     ] {
         let mut header = tar::Header::new_gnu();
         header.set_size(text.len() as u64);
@@ -411,7 +455,7 @@ async fn a_download_is_kept_only_with_its_pinned_sha512_too_and_a_boxed_cli_runs
     let root = scratch("sha512");
     // The install the app makes: on macOS the VM's Linux build.
     let target = platform_of("agy", &platform());
-    let body = b"#!/bin/sh\necho 1.5.17\n".to_vec();
+    let body = b"#!/bin/sh\necho 1.5.30\n".to_vec();
     let (server, origin) = serve(vec![("/file", body.clone())], Default::default()).await;
     let long: String = sha2::Sha512::digest(&body)
         .iter()
@@ -490,7 +534,7 @@ async fn the_pinned_download_is_checked_unpacked_into_its_version_folder_and_ret
  {
     let root = scratch("download");
     let tools = root.join("tools");
-    let program = b"#!/bin/sh\necho 2.1.311\n".to_vec();
+    let program = b"#!/bin/sh\necho 2.1.346\n".to_vec();
     let tarball = package();
     let broken = Arc::new(AtomicUsize::new(0));
     let (server, origin) = serve(
@@ -839,7 +883,7 @@ mod execute_only {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // The real pinned Codex 0.169.0, installed by `install` from the
+    // The real pinned Codex 0.177.4, installed by `install` from the
     // package `MCBENCH_CODEX_PACKAGE` names (served locally, checked
     // against the pin's sha256): every program its ELF headers name is
     // 0111 and the rest keep their modes; `codex exec --json
@@ -929,7 +973,7 @@ mod execute_only {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // The real pinned Antigravity CLI 1.5.17, installed by `install` from the
+    // The real pinned Antigravity CLI 1.5.30, installed by `install` from the
     // package `MCBENCH_AGY_PACKAGE` names (served locally, checked against
     // the pin's sha512 and sha256): its program, a Go program of one file,
     // is 0111; `antigravity acp` with a fresh profile (no sign-in; telemetry
@@ -955,7 +999,7 @@ mod execute_only {
             .await
             .unwrap();
         server.abort();
-        assert_eq!(installed, root.join("tools/agy-1.5.17/antigravity"));
+        assert_eq!(installed, root.join("tools/agy-1.5.30/antigravity"));
         assert_eq!(mode(&installed), 0o111, "installed execute-only");
         let home = root.join("profile");
         std::fs::create_dir_all(root.join("tmp")).unwrap();
@@ -997,7 +1041,7 @@ mod execute_only {
             .expect("agy ends with its stdin")
             .unwrap();
         println!("agy acp exited {status}");
-        assert!(answer.contains("\"version\":\"1.5.17\""), "{answer}");
+        assert!(answer.contains("\"version\":\"1.5.30\""), "{answer}");
         assert_eq!(owner, 0, "agy is not dumpable");
         assert!(opened.contains("Permission denied"), "{opened}");
         let _ = std::fs::remove_dir_all(&root);
@@ -1010,12 +1054,12 @@ mod execute_only {
     const AFTER: &str = "hello from the box\n";
 
     // apply_patch from the execute-only install, in Codex's box: the real
-    // pinned Codex 0.169.0 installed through the pin, run as its arg0
+    // pinned Codex 0.177.4 installed through the pin, run as its arg0
     // dispatch runs apply_patch (`codex-rs/arg0/src/lib.rs`: argv[1]
     // `--codex-run-as-apply-patch`, the `CODEX_CORE_APPLY_PATCH_ARG1` of
     // `codex-rs/apply-patch/src/lib.rs`, argv[2] the patch, applied against
     // the working folder), which is what the `apply_patch` alias Codex puts
-    // on PATH and Windows' `.bat` alias run. Codex 0.169.0 applies the
+    // on PATH and Windows' `.bat` alias run. Codex 0.177.4 applies the
     // model's apply_patch call in its own process when no sandbox is asked
     // for (`core/src/tools/runtimes/apply_patch.rs`, the unsandboxed
     // `LocalFileSystem`), as the box's `danger-full-access` has it. The

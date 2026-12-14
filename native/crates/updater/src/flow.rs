@@ -952,7 +952,12 @@ impl Updater {
     /// the thread goes on. Does nothing for an [`Updater`] that checks
     /// nothing. The [`Updater`] itself holds the install and is kept by the
     /// caller for the life of the process.
-    pub fn check_in_background(&self, client: reqwest::Client) {
+    /// Notify the window after each check has published its final state.
+    pub fn check_in_background(
+        &self,
+        client: reqwest::Client,
+        changed: impl Fn() + Send + 'static,
+    ) {
         let Some(active) = self.active.clone() else {
             return;
         };
@@ -997,6 +1002,7 @@ impl Updater {
                             )
                     });
                     set(state);
+                    changed();
                     // A day on the wall clock, in short sleeps: a computer
                     // that slept does not wait a day of awake time.
                     let next = SystemTime::now() + DAY;

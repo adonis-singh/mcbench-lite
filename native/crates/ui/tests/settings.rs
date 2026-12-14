@@ -303,6 +303,39 @@ fn a_claude_code_sign_in_installs_first_then_waits_for_the_pasted_code(cx: &mut 
 }
 
 #[gpui::test]
+fn updating_a_signed_in_cli_keeps_the_account_and_shows_progress(cx: &mut TestAppContext) {
+    let (shell, core, vcx) = with_plays(cx, "settings-update", &[]);
+    open(&shell, vcx, Some(Pane::Providers(Some("codex-cli".into()))));
+    press(vcx, Role::Button, "Update");
+    settle(&shell, vcx);
+    assert!(has_text(vcx, "Updating…"));
+    for _ in 0..5 {
+        core.settings_tick();
+        settle(&shell, vcx);
+    }
+    assert!(tab_selected(vcx, "Codex CLI v0.177.4, Signed in"));
+    let snapshot = tree(vcx);
+    assert!(!has(&nodes(&snapshot), Role::Button, "Update"));
+    named(&nodes(&snapshot), Role::Button, "Sign out");
+}
+
+#[gpui::test]
+fn a_failed_update_can_be_retried_without_signing_out(cx: &mut TestAppContext) {
+    let (shell, core, vcx) = with_plays(cx, "settings-update-error", &[Play::InstallFails]);
+    open(&shell, vcx, Some(Pane::Providers(Some("codex-cli".into()))));
+    press(vcx, Role::Button, "Update");
+    for _ in 0..3 {
+        core.settings_tick();
+        settle(&shell, vcx);
+    }
+    assert!(has_text(vcx, mcbench_ui::dev::standin::INSTALL_FAILED));
+    assert!(tab_selected(vcx, "Codex CLI v0.169.0, Signed in"));
+    press(vcx, Role::Button, "Update");
+    settle(&shell, vcx);
+    assert!(has_text(vcx, "Updating…"));
+}
+
+#[gpui::test]
 fn a_chatgpt_sign_in_shows_its_one_time_code_and_can_be_cancelled(cx: &mut TestAppContext) {
     let (shell, core, vcx) = with_plays(cx, "settings-chatgpt", &[Play::ChatgptSignIn]);
     open(&shell, vcx, Some(Pane::Providers(None)));

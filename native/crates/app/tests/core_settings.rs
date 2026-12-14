@@ -966,7 +966,11 @@ fn an_install_publishes_each_change_once_in_order_and_ends_in_fresh_settings() {
                 let (_, program) =
                     pin.installed(&folder, &mcbench_providers::harness::install::platform());
                 std::fs::create_dir_all(program.parent().unwrap()).unwrap();
-                std::fs::write(&program, "#!/bin/sh\necho codex-cli 0.169.0\n").unwrap();
+                std::fs::write(
+                    &program,
+                    format!("#!/bin/sh\necho codex-cli {}\n", pin.version),
+                )
+                .unwrap();
                 std::fs::set_permissions(
                     &program,
                     std::os::unix::fs::PermissionsExt::from_mode(0o755),
@@ -1040,7 +1044,7 @@ fn an_install_publishes_each_change_once_in_order_and_ends_in_fresh_settings() {
     );
     let view = settings_of(&updates);
     let codex = provider(&view, "codex-cli");
-    assert_eq!(codex.version.as_deref(), Some("0.169.0"));
+    assert_eq!(codex.version.as_deref(), Some("0.177.4"));
     assert!(codex.sign_in.as_ref().unwrap().installed);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(app.since(from).len(), 7, "{:?}", kinds(&app.since(from)));
@@ -1053,5 +1057,62 @@ fn an_install_publishes_each_change_once_in_order_and_ends_in_fresh_settings() {
             "install codex: done",
             "settings"
         ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn updating_codex_replaces_the_cached_runtime_and_preserves_the_old_install() {
+    use std::os::unix::fs::PermissionsExt;
+    let tools: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let target = tools.clone();
+    let installer: Installer = Arc::new(move |pin, _| {
+        let folder = target.lock().unwrap().clone().unwrap();
+        Box::pin(async move {
+            let (_, program) =
+                pin.installed(&folder, &mcbench_providers::harness::install::platform());
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\necho codex-cli {}\n", pin.version),
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Ok(program)
+        })
+    });
+    let app = App::with_installer("codex-update", Some(installer));
+    let folder = app.data.join("tools");
+    *tools.lock().unwrap() = Some(folder.clone());
+    let old = folder.join("codex-0.169.0/bin/codex");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, "#!/bin/sh\necho codex-cli 0.169.0\n").unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let before = settings_of(&app.command(Command::ReadSettings { refresh: true }));
+    let old_cli = app.core.providers().codex();
+    let codex = provider(&before, "codex-cli");
+    assert_eq!(codex.version.as_deref(), Some("0.169.0"));
+    assert!(codex.sign_in.as_ref().unwrap().can_update);
+    assert!(app.window.all().iter().any(|u| matches!(
+        u, Update::Updates(available) if available.clis.iter().any(|item|
+            item.program == "codex" && item.current == "0.169.0" && item.available == "0.177.4")
+    )));
+    let from = app.len();
+    app.command(Command::InstallCli {
+        program: "codex".into(),
+    });
+    let changes = app.wait_until_last(from, "settings", "the CLI update");
+    assert!(changes.iter().any(|u| matches!(
+        u, Update::Updates(available) if available.clis.is_empty()
+    )));
+    let after = settings_of(&changes);
+    let codex = provider(&after, "codex-cli");
+    assert_eq!(codex.version.as_deref(), Some("0.177.4"));
+    assert!(!codex.sign_in.as_ref().unwrap().can_update);
+    assert_eq!(old_cli.config().binary, old.as_os_str());
+    assert!(old.is_file());
+    assert_eq!(
+        app.core.providers().codex().config().binary,
+        folder.join("codex-0.177.4/bin/codex").as_os_str()
     );
 }

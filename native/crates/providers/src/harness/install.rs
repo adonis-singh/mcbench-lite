@@ -6,7 +6,8 @@
 //! whole (a rename), so a folder that exists is a finished install. A CLI
 //! that is on PATH, or named by `MCBENCH_CLAUDE_BINARY` or
 //! `MCBENCH_CODEX_BINARY`, is the one the app runs, and is not installed;
-//! neither is one the tools folder has. The Antigravity CLI runs only from
+//! an older managed install stays active until its update is complete.
+//! The Antigravity CLI runs only from
 //! the tools folder's install ([`Pin::boxed`]). `mcbench-setup` calls
 //! [`install`] and [`CliInstaller`].
 
@@ -71,8 +72,8 @@ pub struct Pin {
     pub boxed: bool,
 }
 
-const CLAUDE_CODE: &str = "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.311";
-const CODEX: &str = "https://github.com/openai/codex/releases/download/rust-v0.169.0";
+const CLAUDE_CODE: &str = "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.346";
+const CODEX: &str = "https://github.com/openai/codex/releases/download/rust-v0.177.4";
 
 fn asset(url: String, sha256: &str, bytes: u64, bin: &str) -> Asset {
     Asset {
@@ -84,12 +85,12 @@ fn asset(url: String, sha256: &str, bytes: u64, bin: &str) -> Asset {
     }
 }
 
-/// The pins of today's `tools.js`: Claude Code 2.1.311 and Codex CLI 0.169.0
+/// The pins of today's `tools.js`: Claude Code 2.1.346 and Codex CLI 0.177.4
 /// for darwin-arm64, darwin-x64, linux-arm64 and linux-x64, and Claude
 /// Code's win32-x64 build, which `tools.js` does not pin (its sha256 and size
 /// are the release's own `manifest.json`'s). Codex has no Windows pin: on
 /// Windows it runs in the app's WSL distro, so its install there is the
-/// Linux one ([`platform_of`]). Then the Antigravity CLI 1.5.17 for
+/// Linux one ([`platform_of`]). Then the Antigravity CLI 1.5.30 for
 /// linux-x64 and linux-arm64 (the macOS VM's, [`platform_of`]), as Google's
 /// manifest for it names them: each address (checked against the form of
 /// Google's releases, [`super::antigravity::release_url`]), its size and
@@ -98,16 +99,16 @@ pub fn pins() -> Vec<Pin> {
     vec![
         Pin {
             name: "claude".to_owned(),
-            title: "Claude Code 2.1.311".to_owned(),
-            version: "2.1.311".to_owned(),
+            title: "Claude Code 2.1.346".to_owned(),
+            version: "2.1.346".to_owned(),
             unpack: Unpack::File,
             platforms: vec![
                 (
                     "darwin-arm64".to_owned(),
                     asset(
                         format!("{CLAUDE_CODE}/darwin-arm64/claude"),
-                        "85d8c08707fcfd1e78ffa0204eefbc6ec9e4fe22f375fb2767ef85d957ed3161",
-                        276185504,
+                        "65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136",
+                        319535184,
                         "claude",
                     ),
                 ),
@@ -115,8 +116,8 @@ pub fn pins() -> Vec<Pin> {
                     "darwin-x64".to_owned(),
                     asset(
                         format!("{CLAUDE_CODE}/darwin-x64/claude"),
-                        "d34e1cb82015b050471a97574aa6ea6f698ecf3a97a61c980961f43ad9f838f5",
-                        287420928,
+                        "f82a20200d901a49b42fcfba618eabcce33c6f51858f96220ab3c6634bc63fba",
+                        298533872,
                         "claude",
                     ),
                 ),
@@ -124,8 +125,8 @@ pub fn pins() -> Vec<Pin> {
                     "linux-arm64".to_owned(),
                     asset(
                         format!("{CLAUDE_CODE}/linux-arm64/claude"),
-                        "2e2496c9a8065df93acb0fca2d341f59a6b8777649b2e025ab8c9bcd5eef61f3",
-                        293658808,
+                        "da5e5a2b886c5d1322ceaeb7f187007f7fb43bed5420e570d8de7f136d2f9efb",
+                        327739136,
                         "claude",
                     ),
                 ),
@@ -133,8 +134,8 @@ pub fn pins() -> Vec<Pin> {
                     "linux-x64".to_owned(),
                     asset(
                         format!("{CLAUDE_CODE}/linux-x64/claude"),
-                        "86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada",
-                        293776752,
+                        "b76dfbed1b73751a5485bb8d44ea15325854909ac82010a77143b6210c220d06",
+                        305488744,
                         "claude",
                     ),
                 ),
@@ -142,8 +143,8 @@ pub fn pins() -> Vec<Pin> {
                     "win32-x64".to_owned(),
                     asset(
                         format!("{CLAUDE_CODE}/win32-x64/claude.exe"),
-                        "966f4b2ce962298f5dee6a942e8c47c8f97392e69e728e622319a98b259c0680",
-                        298870432,
+                        "04bb534359956e47bd24441143fa86687b55054b6fc4ed7951ae7428589a655a",
+                        309195424,
                         "claude.exe",
                     ),
                 ),
@@ -152,16 +153,16 @@ pub fn pins() -> Vec<Pin> {
         },
         Pin {
             name: "codex".to_owned(),
-            title: "Codex CLI 0.169.0".to_owned(),
-            version: "0.169.0".to_owned(),
+            title: "Codex CLI 0.177.4".to_owned(),
+            version: "0.177.4".to_owned(),
             unpack: Unpack::Tar,
             platforms: vec![
                 (
                     "darwin-arm64".to_owned(),
                     asset(
                         format!("{CODEX}/codex-package-aarch64-apple-darwin.tar.gz"),
-                        "8a232260df7a12c5e83e0b4b7659e1c8d9259b41942517bc0068d8ab55c36461",
-                        172466618,
+                        "3bde8796924a26ba7a424aca76c739634bad495517d605b712dbf0a1c565c32c",
+                        170807262,
                         "bin/codex",
                     ),
                 ),
@@ -169,8 +170,8 @@ pub fn pins() -> Vec<Pin> {
                     "darwin-x64".to_owned(),
                     asset(
                         format!("{CODEX}/codex-package-x86_64-apple-darwin.tar.gz"),
-                        "0a3c392235b4712409495ced02bbe0662ce7a038232766d1c1c34af74e905c2f",
-                        187188284,
+                        "2e2ab7331ff23b58c2cb3a16d9e8b63ffdafe67f206b81b8f82702b06551f18b",
+                        184641345,
                         "bin/codex",
                     ),
                 ),
@@ -178,8 +179,8 @@ pub fn pins() -> Vec<Pin> {
                     "linux-arm64".to_owned(),
                     asset(
                         format!("{CODEX}/codex-package-aarch64-unknown-linux-musl.tar.gz"),
-                        "c8d0b4ab2a97c595b70b10412d36d0d5464dcef1e1d3246b073d48017cdf5a4f",
-                        194441793,
+                        "708fa553af00bb0ced3695b4d461517a27274aa95bb0d4431061e71f962c0f94",
+                        193796687,
                         "bin/codex",
                     ),
                 ),
@@ -187,8 +188,8 @@ pub fn pins() -> Vec<Pin> {
                     "linux-x64".to_owned(),
                     asset(
                         format!("{CODEX}/codex-package-x86_64-unknown-linux-musl.tar.gz"),
-                        "3b8ed091149cc63a59046b9f094bcfa21cdb4dda15ede441ce369bcee4a71ba0",
-                        192339692,
+                        "5723c51c71532ed4b14f842a1378b1662ec893164613f639aa61a6bdb13248e9",
+                        191915980,
                         "bin/codex",
                     ),
                 ),
@@ -206,10 +207,10 @@ pub fn pins() -> Vec<Pin> {
                     Asset {
                         url: super::antigravity::release_url(AGY_VERSION, AGY_BUILD, "linux-arm64")
                             .expect("Google publishes the Antigravity CLI for linux-arm64"),
-                        sha256: "d6d2b88493e6e02854da478b215cd1dd98fd8cf985b6be37829dacadea4ffc07"
+                        sha256: "7e03cd5ba796e4ee2c961e3085a1fe6561e7bb554e5f27f4c7535171c33ed192"
                             .to_owned(),
-                        sha512: Some("e4f086d0730b325cfd438ea90396ee78eb23a3110ef7f792824c8817b8d0432462b7b5f91b3d933fc1932a6f4ba73de505e2e96f44448c9fb2427292ead716f7".to_owned()),
-                        bytes: 93662528,
+                        sha512: Some("9d8cd240217558b6bfd78d1128f61972266e2da8461f1c0a099e211042847863c50bc9873232f3927b123901585faa8513375b614cd4318817452b41562f0e83".to_owned()),
+                        bytes: 110842222,
                         bin: "antigravity".to_owned(),
                     },
                 ),
@@ -218,10 +219,10 @@ pub fn pins() -> Vec<Pin> {
                     Asset {
                         url: super::antigravity::release_url(AGY_VERSION, AGY_BUILD, "linux-x64")
                             .expect("Google publishes the Antigravity CLI for linux-x64"),
-                        sha256: "6304b4f592ae97e59231cfb1b365ee29c155750c9a881f0cc8efe5f5281077cf"
+                        sha256: "716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060"
                             .to_owned(),
-                        sha512: Some("71a967aa16e0ab5d87196bcd6772130bdab55b2fd768cd24d21b1da401ff9f60280b976cad3dc14a2d646233b0eaf8caf87c490eed73044d54550cbb3d8d67d2".to_owned()),
-                        bytes: 102886235,
+                        sha512: Some("de52a594377781005cf96e28736e15f9e198abec6c473a366ada3c96072798d37a6327c8af4e6297e9bada5f3a1419c686588d85d09ac59a38335525d99dc868".to_owned()),
+                        bytes: 121189949,
                         bin: "antigravity".to_owned(),
                     },
                 ),
@@ -233,9 +234,9 @@ pub fn pins() -> Vec<Pin> {
 
 /// The pinned Antigravity CLI and its build number, as Google's manifest
 /// for it names them (its `version`, and the number in its `url`).
-pub const AGY_VERSION: &str = "1.5.17";
+pub const AGY_VERSION: &str = "1.5.30";
 /// The build of [`AGY_VERSION`] in Google's address for it.
-pub const AGY_BUILD: &str = "4823843970351104";
+pub const AGY_BUILD: &str = "6546581994995712";
 
 /// This platform's name as the pins key it (`process.platform-process.arch`).
 pub fn platform() -> String {
@@ -267,6 +268,42 @@ pub fn platform_of(name: &str, platform: &str) -> String {
 }
 
 impl Pin {
+    /// The newest completed install up to this app's tested version. Staging
+    /// directories have a pid and a .partial suffix and are never selected.
+    pub fn managed_version(&self, tools: &Path, target: &str) -> Option<String> {
+        let bin = &self.asset(target)?.bin;
+        if self.installed(tools, target).1.is_file() {
+            return Some(self.version.clone());
+        }
+        let prefix = format!("{}-", self.name);
+        let ceiling = semver::Version::parse(&self.version).expect("a release pin");
+        std::fs::read_dir(tools)
+            .ok()?
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name();
+                let version = semver::Version::parse(name.to_str()?.strip_prefix(&prefix)?).ok()?;
+                (version.pre.is_empty()
+                    && version.build.is_empty()
+                    && version < ceiling
+                    && entry.file_type().ok()?.is_dir()
+                    && entry.path().join(bin).is_file())
+                .then_some(version)
+            })
+            .max()
+            .map(|version| version.to_string())
+    }
+
+    /// The folder used by a running CLI, or the destination of a first install.
+    pub fn active_folder(&self, tools: &Path, target: &str) -> PathBuf {
+        let version = self.managed_version(tools, target);
+        tools.join(format!(
+            "{}-{}",
+            self.name,
+            version.as_ref().unwrap_or(&self.version)
+        ))
+    }
+
     /// This platform's download, if pinned.
     pub fn asset(&self, platform: &str) -> Option<&Asset> {
         self.platforms
@@ -678,17 +715,14 @@ fn executable(file: &Path) -> bool {
 /// names one: the one on PATH, else the tools folder's.
 pub fn cli_program(pin: &Pin, tools_dir: &Path, platform: &str, lookup: &Lookup) -> PathBuf {
     let target = platform_of(&pin.name, platform);
-    if pin.boxed {
-        return pin.installed(tools_dir, &target).1;
-    }
-    if target != platform {
-        // Run in the WSL distro: only the tools folder's Linux install.
-        return pin.installed(tools_dir, &target).1;
-    }
-    if lookup.on_path(&pin.name) {
+    if !pin.boxed && target == platform && lookup.on_path(&pin.name) {
         PathBuf::from(&pin.name)
     } else {
-        pin.installed(tools_dir, platform).1
+        let folder = pin.active_folder(tools_dir, &target);
+        match pin.asset(&target) {
+            Some(asset) => folder.join(&asset.bin),
+            None => folder,
+        }
     }
 }
 
@@ -697,14 +731,17 @@ pub fn cli_program(pin: &Pin, tools_dir: &Path, platform: &str, lookup: &Lookup)
 /// command on PATH), else one on PATH, else the tools folder's.
 pub fn cli_installed(pin: &Pin, tools_dir: &Path, platform: &str, lookup: &Lookup) -> bool {
     let target = platform_of(&pin.name, platform);
-    if pin.boxed || target != platform {
-        return pin.installed(tools_dir, &target).1.exists();
+    if !pin.boxed && target == platform {
+        match lookup.named(&pin.name) {
+            Some(named) if named.contains(std::path::is_separator) => {
+                return Path::new(named).exists();
+            }
+            Some(named) => return lookup.on_path(named),
+            None if lookup.on_path(&pin.name) => return true,
+            None => {}
+        }
     }
-    match lookup.named(&pin.name) {
-        Some(named) if named.contains(std::path::is_separator) => Path::new(named).exists(),
-        Some(named) => lookup.on_path(named),
-        None => lookup.on_path(&pin.name) || pin.installed(tools_dir, platform).1.exists(),
-    }
+    pin.managed_version(tools_dir, &target).is_some()
 }
 
 /// The variable that names each CLI's program (`PROGRAMS`).
@@ -814,15 +851,43 @@ impl CliInstaller {
             })
     }
 
-    /// `start`: begins installing `name`, or answers the install under way.
+    /// Only manage the app's copy. In particular a host CLI is unrelated
+    /// to the Linux CLI used in WSL or the macOS VM.
+    fn external(&self, pin: &Pin) -> bool {
+        !pin.boxed
+            && platform_of(&pin.name, &self.platform) == self.platform
+            && (self.lookup.named(&pin.name).is_some() || self.lookup.on_path(&pin.name))
+    }
+
+    /// Settings uses the same ownership and version rules as installation.
+    pub fn can_update(&self, name: &str) -> bool {
+        let Ok(pin) = Self::pin(name) else {
+            return false;
+        };
+        self.update_from(&pin).is_some()
+    }
+
+    /// The installed version that this release can upgrade, if any.
+    pub fn update_from(&self, pin: &Pin) -> Option<String> {
+        if self.external(pin) {
+            return None;
+        }
+        pin.managed_version(&self.tools_dir, &platform_of(&pin.name, &self.platform))
+            .filter(|version| *version != pin.version)
+    }
+
+    /// Begins a first install or an update, or answers the install under way.
     pub fn start(&self, name: &str) -> Result<InstallView, InstallRefused> {
         let pin = Self::pin(name)?;
         let mut installs = self.installs.lock().unwrap();
         if let Some(running) = installs.get(name).filter(|i| i.state == "running") {
             return Ok(running.clone());
         }
-        if self.lookup.named(name).is_some()
-            || cli_installed(&pin, &self.tools_dir, &self.platform, &self.lookup)
+        if self.external(&pin)
+            || pin
+                .installed(&self.tools_dir, &platform_of(name, &self.platform))
+                .1
+                .is_file()
         {
             return Err(InstallRefused {
                 status: 409,

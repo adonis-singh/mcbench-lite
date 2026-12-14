@@ -28,6 +28,7 @@ pub mod lists;
 pub mod panes;
 // quit-ask: the question before a quit while builds run.
 mod quit;
+mod updates;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -131,6 +132,7 @@ pub struct Shell {
     // narrow agent: the narrow window (980 px and below) and its drawer.
     narrow: Narrow,
     // quit-ask: the quit question, while it is up, and its focus stops.
+    updates: updates::Updates,
     asking: Option<quit::Asking>,
     quit_focus: quit::QuitFocus,
     _subscriptions: Vec<Subscription>,
@@ -500,6 +502,7 @@ impl Shell {
         // quit-ask: the window's close request asks while builds run.
         Self::ask_on_close(window, cx);
         Shell {
+            updates: updates::Updates::default(),
             asking: None,
             quit_focus: quit::QuitFocus::new(cx),
             bench_pane,
@@ -1020,6 +1023,7 @@ impl Shell {
             self.open_start(window, cx);
         }
         match update {
+            Update::Updates(updates) => self.available_updates(updates, window, cx),
             Update::Conversations(published) => {
                 // sidebar agent: the benches before this list.
                 let known_benches: Vec<String> = self
@@ -1274,6 +1278,13 @@ impl Shell {
             | Update::Install { .. }
             | Update::Shares(_)
             | Update::ShareRemoved { .. }) => {
+                if let Update::Install { program, state } = &update {
+                    if state.state == "done" {
+                        super::pickers::catalog::Catalog::installed(cx)
+                            .update(cx, |c, _| c.cli_installed(program));
+                    }
+                    self.cli_progress(program, state, window, cx);
+                }
                 self.settings
                     .update(cx, |s, cx| s.apply(update, window, cx));
             }
@@ -1698,6 +1709,7 @@ impl Render for Shell {
             // sidebar agent: search everything, over everything.
             .child(self.sidebar.read(cx).palette())
             // quit-ask: the quit question, over everything.
+            .children(self.updates_layer(window, cx))
             .children(self.quit_layer(window, cx))
             .child(self.announcer.clone())
             .into_any_element()

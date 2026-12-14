@@ -488,6 +488,36 @@ fn a_chosen_model_no_listed_row_has_leaves_and_comes_back(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn both_modes_keep_the_archive_above_settings(cx: &mut TestAppContext) {
+    let (shell, _core, vcx) = open_standin(cx, "archive-placement", gate_fixture(), None);
+    let mut positions = Vec::new();
+    for mode in ["1", "2"] {
+        vcx.simulate_keystrokes(&mod_key(mode));
+        settle(&shell, vcx);
+        let snapshot = tree(vcx);
+        let items = nodes(&snapshot);
+        let archive = named(&items, Role::Button, "Show archived")
+            .bounding_box()
+            .unwrap();
+        let settings = named(&items, Role::Button, "Settings")
+            .bounding_box()
+            .unwrap();
+        assert!(archive.y1 <= settings.y0 && settings.y0 - archive.y1 < 40.);
+        positions.push(archive.y0);
+        if mode == "2" {
+            assert!(
+                named(&items, Role::List, "Prompts")
+                    .bounding_box()
+                    .unwrap()
+                    .y1
+                    <= archive.y0
+            );
+        }
+    }
+    assert!((positions[0] - positions[1]).abs() < 1.);
+}
+
+#[gpui::test]
 fn bench_lists_folds_its_models_and_its_prompts(cx: &mut TestAppContext) {
     let (shell, core, vcx) = open_standin(cx, "bench", gate_fixture(), None);
     // The other mode's mark: a model finished unseen.

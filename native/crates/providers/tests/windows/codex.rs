@@ -50,7 +50,7 @@ fn wsl_box(data: &Path, tools: &Path, login: &Path, sha256: String) -> (WslBox, 
         windows(&harness),
         format!("{uid}:{gid}"),
     ]);
-    let folder = format!("{TOOLS}/codex-0.169.0");
+    let folder = format!("{TOOLS}/codex-0.177.4");
     let mut prefix = agent.clone();
     prefix.extend(["cli".to_owned(), format!("{folder}/bin/codex")]);
     let wsl = WslBox {
@@ -114,7 +114,7 @@ async fn complete(
 
 /// The fake Codex as the tools folder's Linux install.
 fn fake_install(tools: &Path, script: &Value) {
-    let install = tools.join("codex-0.169.0");
+    let install = tools.join("codex-0.177.4");
     let bin = install.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(
@@ -256,7 +256,7 @@ pub async fn windows_wsl_codex_turns_in_linuxs_box_reach_mcbench_and_only_the_lo
 /// installed through the pin into the tools folder, whose programs the
 /// agent makes execute-only for the box (drvfs metadata), runs its
 /// apply_patch entry point (`--codex-run-as-apply-patch <patch>`, Codex
-/// 0.169.0's `codex-rs/arg0/src/lib.rs`) against a file of the chat's
+/// 0.177.4's `codex-rs/arg0/src/lib.rs`) against a file of the chat's
 /// workspace; the file's new contents are read on Windows. The patch is
 /// read from a file in the box (`$(cat ...)`), so its line ends never cross
 /// wsl.exe's command line; `exec` makes Codex the shell's own process.
@@ -499,7 +499,7 @@ pub async fn windows_wsl_codex_the_pinned_package_installs_and_runs_from_the_too
         .unwrap();
     assert_eq!(
         program,
-        tools.join("codex-0.169.0").join("bin").join("codex")
+        tools.join("codex-0.177.4").join("bin").join("codex")
     );
     for file in [
         "codex-package.json",
@@ -508,13 +508,13 @@ pub async fn windows_wsl_codex_the_pinned_package_installs_and_runs_from_the_too
         "codex-path/rg",
         "codex-resources/bwrap",
     ] {
-        assert!(tools.join("codex-0.169.0").join(file).is_file(), "{file}");
+        assert!(tools.join("codex-0.177.4").join(file).is_file(), "{file}");
     }
     let (wsl, prefix) = wsl_box(&scratch.join("data"), &tools, &login, "ab".to_owned());
     let codex = provider(&scratch.join("data"), &login, wsl.clone(), prefix.clone());
     let version = codex.version().await.unwrap_or_else(|e| panic!("{e}"));
     println!("  codex --version through cli: {version}");
-    assert_eq!(version, "codex-cli 0.169.0");
+    assert_eq!(version, "codex-cli 0.177.4");
     let status = std::process::Command::new(&wsl.program)
         .args(&prefix)
         .args(["login", "status"])

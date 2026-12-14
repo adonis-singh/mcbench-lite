@@ -11,7 +11,7 @@
 //! The fake agy's events, permission answers and tool steps, stop, resume
 //! and sign-in (`agy_tests` on [`On::Vm`]); a turn that probes the box (the
 //! tool bridge, the allow-list proxy, the mounts, the variables);
-//! `codex_proc`'s /proc check in the box; and the real agy 1.5.17 for Linux
+//! `codex_proc`'s /proc check in the box; and the real agy 1.5.30 for Linux
 //! arm64 (`MCBENCH_AGY_PACKAGE`, installed through its pin) started in its
 //! box with no sign-in.
 
@@ -411,11 +411,11 @@ echo "fd-owner $(stat -c %u /proc/$agy/fd)" >&2
 echo "fd-list $(ls /proc/$agy/fd 2>&1 >/dev/null)" >&2
 wait $agy"#;
 
-/// The real agy 1.5.17 for Linux arm64, installed through its pin from the
+/// The real agy 1.5.30 for Linux arm64, installed through its pin from the
 /// package `MCBENCH_AGY_PACKAGE` names (served locally, checked by its
 /// sha512 and sha256; on the Mac its modes kept), started in its box in the
 /// VM as a turn starts it (the VM's copy of the install execute-only), with
-/// no sign-in: it answers `initialize` as 1.5.17 (taking an appended system
+/// no sign-in: it answers `initialize` as 1.5.30 (taking an appended system
 /// prompt), is not dumpable as a command in its box sees it, refuses
 /// `session/new` with -32000 "Authentication required", and exits when its
 /// stdin ends; the provider's model list fails with that answer. Its log
@@ -479,7 +479,7 @@ pub async fn the_real_agy_starts_in_its_vm_box_undumpable_answers_initialize_and
         rootfs: vm_cli::rootfs(&var("MCBENCH_SANDBOX_ROOTFS_SHA256")).into(),
         image_env: Vec::new(),
         relay: vm_cli::AGENT.into(),
-        install: format!("{}/agy-1.5.17", vm_cli::TOOLS).into(),
+        install: format!("{}/agy-1.5.30", vm_cli::TOOLS).into(),
         profile: vm_cli::PROFILE.into(),
         config: in_harness("config"),
         workspace: in_harness("workspace"),
@@ -534,7 +534,7 @@ pub async fn the_real_agy_starts_in_its_vm_box_undumpable_answers_initialize_and
     )
     .unwrap();
     println!("  initialize: {answer}");
-    assert_eq!(answer["result"]["agentInfo"]["version"], "1.5.17");
+    assert_eq!(answer["result"]["agentInfo"]["version"], "1.5.30");
     assert_eq!(
         answer["result"]["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]["append"],
         true

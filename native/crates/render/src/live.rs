@@ -225,7 +225,7 @@ pub enum CameraInput {
         /// z.
         z: f64,
     },
-    /// Change the mode; leaving `Player` restores the map view it left.
+    /// Spectator and Player keep the current eye and look. Explicit map views restore their framing.
     Mode(CameraMode),
     /// Player mode's look, at once, in degrees (Minecraft's yaw and pitch).
     Look {

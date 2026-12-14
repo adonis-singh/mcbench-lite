@@ -43,6 +43,8 @@ On Windows, the model's `bash` shell and `build` sandbox run inside a dedicated 
 
 Installations from `install.sh`, `install.ps1`, the Windows `.exe` installer, and the AppImage check for updates in the background, verify the minisign signature, and apply the new version on the next launch. Package manager installs (`apt`, `dnf`) update through your system package manager.
 
+When a verified app release is ready or a managed CLI has an update, a circled arrow appears opposite **Settings**. Click it to compare installed and available versions. **Update** installs the listed CLIs first, then restarts mcbench-lite if the app itself is updating. A restart stops running builds and keeps their progress in the chats. Closing the dialog during a download lets the CLIs finish and leaves the app update for the next launch.
+
 ## First start and Minecraft data
 
 On first start, the app unpacks its bundled Minecraft 1.21.10 block, item, loot, and geometry tables, downloads Minecraft block textures from Mojang's client jar (about 1 MB fetched via range requests), and downloads the pinned Linux root filesystem (about 83 MB, plus a 15 to 16 MB guest base on macOS and Windows) for the model's `bash` sandbox. Setup takes a few seconds and runs once.
@@ -61,14 +63,16 @@ Data folders by platform:
 
 Open **Settings → Providers → Add provider**, then pick a model in the composer.
 
+When this release includes a newer version of an app-managed CLI, choose **Update** next to its version in **Settings → Providers**. The app verifies the download and refreshes the model list. If you installed Claude Code or Codex separately and the app uses that copy, update it with its own installer and click **Checked** to refresh.
+
 **Claude Code can read and write files and run commands on your computer without asking for approval.** This applies to existing connections too. To keep model commands in the app’s sandbox, use the built-in agent with an API key.
 
 | Provider | How to connect |
 |---|---|
 | OpenRouter, OpenAI, Anthropic, Groq, Google, QwenCloud | Paste an API key in Settings, or set `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GROQ_API_KEY`, `GOOGLE_API_KEY`, or `QWENCLOUD_API_KEY` in your environment |
-| Claude Code (Claude subscription or Anthropic Console) | Sign in from Settings; uses your existing `claude` binary or installs pinned Claude Code 2.1.311 (276 to 294 MB) into the app's tools folder |
-| Codex CLI (ChatGPT subscription, Codex agent) | Sign in from Settings; uses your existing `codex` binary or installs pinned Codex CLI 0.169.0 (172 to 194 MB) into the app's tools folder |
-| Antigravity CLI (Linux and macOS) | Install the CLI and sign in with Google from Settings |
+| Claude Code (Claude subscription or Anthropic Console) | Sign in from Settings; uses your existing `claude` binary or installs pinned Claude Code 2.1.346 (299 to 328 MB) into the app's tools folder |
+| Codex CLI (ChatGPT subscription, Codex agent) | Sign in from Settings; uses your existing `codex` binary or installs pinned Codex CLI 0.177.4 (171 to 194 MB) into the app's tools folder |
+| Antigravity CLI (Linux and macOS) | Sign in with Google from Settings. The app installs Antigravity CLI 1.5.30 (111 to 121 MB) in its Linux sandbox. |
 
 API keys are stored in `settings.json` inside the data folder and are billed by your provider. Claude Code and Codex sign-ins use your existing subscription and stay in `~/.claude` and `~/.codex`.
 

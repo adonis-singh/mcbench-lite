@@ -2,7 +2,7 @@
 //! bubblewrap on the sandbox's root filesystem, the relay as pid 1, the
 //! tool bridge the static agent, the allow-list proxy its only network.
 //! The fake agy (`fakes/fake_agy.py`) runs a turn there and probes the box,
-//! the `/proc` check of `codex_proc` runs against it, and the real agy 1.5.17
+//! the `/proc` check of `codex_proc` runs against it, and the real agy 1.5.30
 //! (installed from `MCBENCH_AGY_PACKAGE` through its pin, execute-only)
 //! starts there with no sign-in. Needs the sandbox's files
 //! (`MCBENCH_SANDBOX_ROOTFS`, `MCBENCH_SANDBOX_ROOTFS_SHA256`,
@@ -361,10 +361,10 @@ async fn through_proc_of(name: &str, script: Value) {
     crate::codex_proc::check(&first, &second, Some((before, after)));
 }
 
-/// The real agy 1.5.17, installed through its pin from the package
+/// The real agy 1.5.30, installed through its pin from the package
 /// `MCBENCH_AGY_PACKAGE` names (served locally, checked by its sha512 and
 /// sha256), execute-only, started in its box as a turn starts it, with no
-/// sign-in: it answers `initialize` as 1.5.17 (taking an appended system
+/// sign-in: it answers `initialize` as 1.5.30 (taking an appended system
 /// prompt), is not dumpable (its `/proc/<pid>/fd` is root's), refuses
 /// `session/new` with -32000 "Authentication required", and exits when its
 /// stdin ends; the provider's model list fails with that answer. Its log
@@ -483,7 +483,7 @@ async fn real_agy() {
     )
     .unwrap();
     println!("  initialize: {answer}");
-    assert_eq!(answer["result"]["agentInfo"]["version"], "1.5.17");
+    assert_eq!(answer["result"]["agentInfo"]["version"], "1.5.30");
     assert_eq!(
         answer["result"]["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]["append"],
         true

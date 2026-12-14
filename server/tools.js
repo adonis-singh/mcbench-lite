@@ -38,8 +38,8 @@ const TEMURIN = 'https://github.com/adoptium/temurin25-binaries/releases/downloa
 const RUSTUP_ARCHIVE = 'https://static.rust-lang.org/rustup/archive/1.29.3';
 const CHROME_FOR_TESTING = 'https://cdn.playwright.dev/builds/cft';
 const PLAYWRIGHT_BUILDS = 'https://cdn.playwright.dev/dbazure/download/playwright/builds/chromium';
-const CODEX = 'https://github.com/openai/codex/releases/download/rust-v0.169.0';
-const CLAUDE_CODE = 'https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.311';
+const CODEX = 'https://github.com/openai/codex/releases/download/rust-v0.177.4';
+const CLAUDE_CODE = 'https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.346';
 
 // The Rust engine (core/) and see_build's renderer (native/draw), each built
 // from its sources for each platform (and the engine once as WebAssembly) by
@@ -136,27 +136,27 @@ const PINS = {
     platforms: Object.fromEntries(PLATFORMS.map((platform) => [platform, releaseAsset(DRAW_RELEASE, DRAW_RELEASE.assets[platform], 'mcbench-draw')])),
   },
   claude: {
-    title: 'Claude Code 2.1.311',
-    version: '2.1.311',
+    title: 'Claude Code 2.1.346',
+    version: '2.1.346',
     unpack: 'file',
     platforms: {
-      'darwin-arm64': { url: `${CLAUDE_CODE}/darwin-arm64/claude`, sha256: '85d8c08707fcfd1e78ffa0204eefbc6ec9e4fe22f375fb2767ef85d957ed3161', bytes: 276185504, bin: 'claude' },
-      'darwin-x64': { url: `${CLAUDE_CODE}/darwin-x64/claude`, sha256: 'd34e1cb82015b050471a97574aa6ea6f698ecf3a97a61c980961f43ad9f838f5', bytes: 287420928, bin: 'claude' },
-      'linux-arm64': { url: `${CLAUDE_CODE}/linux-arm64/claude`, sha256: '2e2496c9a8065df93acb0fca2d341f59a6b8777649b2e025ab8c9bcd5eef61f3', bytes: 293658808, bin: 'claude' },
-      'linux-x64': { url: `${CLAUDE_CODE}/linux-x64/claude`, sha256: '86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada', bytes: 293776752, bin: 'claude' },
+      'darwin-arm64': { url: `${CLAUDE_CODE}/darwin-arm64/claude`, sha256: '65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136', bytes: 319535184, bin: 'claude' },
+      'darwin-x64': { url: `${CLAUDE_CODE}/darwin-x64/claude`, sha256: 'f82a20200d901a49b42fcfba618eabcce33c6f51858f96220ab3c6634bc63fba', bytes: 298533872, bin: 'claude' },
+      'linux-arm64': { url: `${CLAUDE_CODE}/linux-arm64/claude`, sha256: 'da5e5a2b886c5d1322ceaeb7f187007f7fb43bed5420e570d8de7f136d2f9efb', bytes: 327739136, bin: 'claude' },
+      'linux-x64': { url: `${CLAUDE_CODE}/linux-x64/claude`, sha256: 'b76dfbed1b73751a5485bb8d44ea15325854909ac82010a77143b6210c220d06', bytes: 305488744, bin: 'claude' },
     },
   },
   // Codex's release package keeps the program at bin/codex, the layout
   // codex-cli.js mounts into its container on Linux as /opt/codex.
   codex: {
-    title: 'Codex CLI 0.169.0',
-    version: '0.169.0',
+    title: 'Codex CLI 0.177.4',
+    version: '0.177.4',
     unpack: 'tar',
     platforms: {
-      'darwin-arm64': { url: `${CODEX}/codex-package-aarch64-apple-darwin.tar.gz`, sha256: '8a232260df7a12c5e83e0b4b7659e1c8d9259b41942517bc0068d8ab55c36461', bytes: 172466618, bin: 'bin/codex' },
-      'darwin-x64': { url: `${CODEX}/codex-package-x86_64-apple-darwin.tar.gz`, sha256: '0a3c392235b4712409495ced02bbe0662ce7a038232766d1c1c34af74e905c2f', bytes: 187188284, bin: 'bin/codex' },
-      'linux-arm64': { url: `${CODEX}/codex-package-aarch64-unknown-linux-musl.tar.gz`, sha256: 'c8d0b4ab2a97c595b70b10412d36d0d5464dcef1e1d3246b073d48017cdf5a4f', bytes: 194441793, bin: 'bin/codex' },
-      'linux-x64': { url: `${CODEX}/codex-package-x86_64-unknown-linux-musl.tar.gz`, sha256: '3b8ed091149cc63a59046b9f094bcfa21cdb4dda15ede441ce369bcee4a71ba0', bytes: 192339692, bin: 'bin/codex' },
+      'darwin-arm64': { url: `${CODEX}/codex-package-aarch64-apple-darwin.tar.gz`, sha256: '3bde8796924a26ba7a424aca76c739634bad495517d605b712dbf0a1c565c32c', bytes: 170807262, bin: 'bin/codex' },
+      'darwin-x64': { url: `${CODEX}/codex-package-x86_64-apple-darwin.tar.gz`, sha256: '2e2ab7331ff23b58c2cb3a16d9e8b63ffdafe67f206b81b8f82702b06551f18b', bytes: 184641345, bin: 'bin/codex' },
+      'linux-arm64': { url: `${CODEX}/codex-package-aarch64-unknown-linux-musl.tar.gz`, sha256: '708fa553af00bb0ced3695b4d461517a27274aa95bb0d4431061e71f962c0f94', bytes: 193796687, bin: 'bin/codex' },
+      'linux-x64': { url: `${CODEX}/codex-package-x86_64-unknown-linux-musl.tar.gz`, sha256: '5723c51c71532ed4b14f842a1378b1662ec893164613f639aa61a6bdb13248e9', bytes: 191915980, bin: 'bin/codex' },
     },
   },
 };

@@ -75,9 +75,6 @@ pub const FELL_OUT: &str = "Fell out of the world";
 /// `shownEngine`).
 pub const NO_WORLD: &str = "There is no live world on show";
 
-/// A standing player's eye height (`Avatar.POSES`, standing: 1.62f).
-const EYE_HEIGHT: f64 = 1.62f32 as f64;
-
 /// Starts the renderer from setup's assets: the app's drawing crate.
 pub type RendererStart = Box<dyn FnOnce(&mcbench_render::Assets) -> Started + Send>;
 
@@ -399,43 +396,6 @@ pub(crate) fn render_text(error: RenderError) -> String {
 /// `Math.round`.
 fn js_round(value: f64) -> f64 {
     (value + 0.5).floor()
-}
-
-/// `besideBuild({ min, max }, target, rotation)`: where player mode starts
-/// the player (`near`, feet) and what it looks at (`look`).
-pub fn beside_build(
-    min: [i32; 3],
-    max: [i32; 3],
-    target: [f64; 3],
-    rotation: f64,
-) -> ([f64; 3], [f64; 3]) {
-    let heading = [rotation.sin(), -rotation.cos()];
-    let low = [min[0] as f64, min[2] as f64];
-    let high = [(max[0] + 1) as f64, (max[2] + 1) as f64];
-    let seen: [f64; 2] = [0, 1].map(|axis| target[axis * 2].max(low[axis]).min(high[axis]));
-    let exit = |direction: [f64; 2]| {
-        [0, 1]
-            .map(|axis| {
-                if direction[axis] > 0.0 {
-                    (high[axis] - seen[axis]) / direction[axis]
-                } else if direction[axis] < 0.0 {
-                    (low[axis] - seen[axis]) / direction[axis]
-                } else {
-                    f64::INFINITY
-                }
-            })
-            .into_iter()
-            .fold(f64::INFINITY, f64::min)
-    };
-    let back = exit(heading.map(|value| -value));
-    let ahead = exit(heading);
-    let along = |distance: f64| [0, 1].map(|axis| seen[axis] + heading[axis] * distance);
-    let edge = along(-back - 0.5);
-    let middle = along((ahead - back) / 2.0);
-    (
-        [edge[0], min[1] as f64, edge[1]],
-        [middle[0], (min[1] + max[1] + 1) as f64 / 2.0, middle[1]],
-    )
 }
 
 /// What the player holds: the keys, the taps since the last tick, the look.
@@ -1301,42 +1261,6 @@ impl Actor {
             ViewerInput::Click {
                 view, block, yaw, ..
             } => self.click(view, block, yaw).await,
-            ViewerInput::EnterPlayer {
-                view,
-                target,
-                rotation,
-                ..
-            } => {
-                if !self.player_view_on_show(&view) {
-                    return;
-                }
-                let [min, max] = raised(
-                    bounds_of(self.view.descriptor.as_ref().expect("on show"))
-                        .expect("a world with blocks has bounds"),
-                    self.y_offset,
-                );
-                let (near, look) = beside_build(min, max, target, rotation);
-                self.begin_spawn();
-                let spot = match self.engine_world() {
-                    Ok(world) => match world.standing_spot(min, max, near).await {
-                        Ok(spot) => Ok(spot),
-                        Err(error) => Err(self.failed(error).await),
-                    },
-                    Err(error) => Err(error),
-                };
-                let spawned = match spot {
-                    Ok(spot) => {
-                        let [x, y, z] = spot.unwrap_or(near);
-                        let (dx, dy, dz) = (look[0] - x, look[1] - (y + EYE_HEIGHT), look[2] - z);
-                        let yaw = (-dx).atan2(dz) * 180.0 / std::f64::consts::PI;
-                        let pitch = -dy.atan2(dx.hypot(dz)) * 180.0 / std::f64::consts::PI;
-                        self.spawn([x, y, z], yaw as f32, pitch as f32, spot.is_none())
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
-                self.end_spawn(spawned);
-            }
             ViewerInput::SpawnPlayer {
                 view,
                 at,

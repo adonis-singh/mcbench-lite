@@ -873,10 +873,10 @@ live_test!(player_mode_enters_walks_falls_out_and_leaves, {
     let app = App::new("player");
     let chat = app.lever_chat();
     app.shown_paused(&chat);
-    let entered = app.viewer(ViewerInput::EnterPlayer {
+    let entered = app.viewer(ViewerInput::SpawnPlayer {
         view: view(&chat),
-        target: [2.5, 65.0, 2.5],
-        rotation: 0.0,
+        at: [2.5, 65.0, 2.5],
+        flying: false,
         yaw: 0.0,
         pitch: 0.0,
     });
@@ -937,10 +937,10 @@ live_test!(player_mode_enters_walks_falls_out_and_leaves, {
     app.live(LiveCommand::Step);
     assert!(app.renderer.patches().pop().unwrap().player.is_none());
     // Player mode on a view not on show is a note.
-    let refused = app.viewer(ViewerInput::EnterPlayer {
+    let refused = app.viewer(ViewerInput::SpawnPlayer {
         view: view("another-chat"),
-        target: [0.0; 3],
-        rotation: 0.0,
+        at: [0.0; 3],
+        flying: true,
         yaw: 0.0,
         pitch: 0.0,
     });

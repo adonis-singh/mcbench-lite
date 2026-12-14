@@ -59,6 +59,8 @@ pub struct Catalog {
     providers_arrived: bool,
     catalogues: HashMap<String, Catalogue>,
     asked: HashSet<String>,
+    /// Reads started before a CLI was replaced. Discard their replies.
+    superseded: HashSet<String>,
     facts: HashMap<(String, String), Result<ModelFacts, String>>,
     facts_asked: HashSet<(String, String)>,
     favorites: Favorites,
@@ -82,6 +84,7 @@ impl Catalog {
             providers_arrived: false,
             catalogues: HashMap::new(),
             asked: HashSet::new(),
+            superseded: HashSet::new(),
             facts: HashMap::new(),
             facts_asked: HashSet::new(),
             favorites: Favorites::default(),
@@ -135,6 +138,10 @@ impl Catalog {
             }
             Update::Models { provider, models } => {
                 self.asked.remove(&provider);
+                if self.superseded.remove(&provider) {
+                    self.ask_models_again(&provider);
+                    return;
+                }
                 match models {
                     Ok(models) => {
                         for model in &models {
@@ -172,6 +179,22 @@ impl Catalog {
             other => panic!("the catalogue takes providers, models and favourites, not {other:?}"),
         }
         cx.notify();
+    }
+
+    /// The next Providers publication loads the new program's catalogue,
+    /// even if Settings has closed or is showing a different provider.
+    pub fn cli_installed(&mut self, program: &str) {
+        let provider = match program {
+            "codex" => "codex-cli",
+            "claude" => "claude-code",
+            "agy" => "antigravity",
+            _ => unreachable!("unknown CLI {program}"),
+        };
+        self.catalogues.remove(provider);
+        self.facts.retain(|(id, _), _| id != provider);
+        if self.asked.contains(provider) {
+            self.superseded.insert(provider.to_owned());
+        }
     }
 
     /// The providers, in the core's order (none before they arrive).

@@ -511,7 +511,7 @@ fn the_software_floor_is_said_once_in_the_bar(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
-fn player_mode_stands_beside_the_build_and_sends_its_keys(cx: &mut gpui::TestAppContext) {
+fn player_mode_starts_at_the_camera_and_sends_its_keys(cx: &mut gpui::TestAppContext) {
     let mut o = open(
         cx,
         "pane-player",
@@ -773,7 +773,7 @@ fn before_setup_a_selection_says_the_data_is_not_ready(cx: &mut gpui::TestAppCon
 }
 
 #[gpui::test]
-fn the_player_looks_where_the_core_stood_it(cx: &mut gpui::TestAppContext) {
+fn the_player_keeps_the_camera_look(cx: &mut gpui::TestAppContext) {
     let mut o = open(
         cx,
         "pane-player-look",
@@ -1705,6 +1705,55 @@ fn locked_motion(o: &mut Open, dx: f32, dy: f32) {
 fn into_mode(o: &mut Open, label: &str, mode: mcbench_ui::CameraMode) {
     o.press(Role::Button, label);
     o.until(label, |o| o.pane.camera_now().mode == mode);
+}
+
+#[gpui::test]
+fn switching_between_spectator_and_player_keeps_the_moved_eye_and_look(
+    cx: &mut gpui::TestAppContext,
+) {
+    use mcbench_ui::CameraMode;
+    let mut o = open(
+        cx,
+        "pane-eye-player",
+        Behaviour::default(),
+        LiveFailures::default(),
+    );
+    o.painted();
+    let map = o.pane.camera_now();
+    into_mode(&mut o, live::SPECTATOR, CameraMode::Spectator);
+    assert_eq!(o.pane.camera_now().eye, map.eye);
+    click_world(&mut o);
+    locked_motion(&mut o, 36., -11.);
+    o.focus_pane();
+    o.vcx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("w").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    o.until("flying forward", |o| o.pane.camera_now().eye != map.eye);
+    o.vcx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("w").unwrap(),
+    });
+    o.until("stopped flying", |o| o.pane.held() == 0);
+    o.vcx.simulate_keystrokes("escape");
+    o.settle();
+    let eye = o.pane.camera_now();
+    assert_ne!(eye.rotation, map.rotation);
+    for _ in 0..3 {
+        for (button, mode) in [
+            (live::PLAYER, CameraMode::Player),
+            (live::SPECTATOR, CameraMode::Spectator),
+        ] {
+            into_mode(&mut o, button, mode);
+            let next = o.pane.camera_now();
+            for (a, b) in eye.eye.into_iter().zip(next.eye) {
+                assert!((a - b).abs() < 1e-8, "{eye:?} -> {next:?}");
+            }
+            assert!((next.rotation - eye.rotation).abs() < 1e-6);
+            assert!((next.angle - eye.angle).abs() < 1e-6);
+        }
+    }
+    o.pane.stop();
 }
 
 #[gpui::test]

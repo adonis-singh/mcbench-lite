@@ -195,6 +195,7 @@ pub fn kind(update: &crate::Update) -> &'static str {
         Update::Archive(..) => "Archive",
         Update::Found { .. } => "Found",
         Update::Providers(..) => "Providers",
+        Update::Updates(..) => "Updates",
         Update::Models { .. } => "Models",
         Update::ModelInfo { .. } => "ModelInfo",
         Update::Favorites(..) => "Favorites",

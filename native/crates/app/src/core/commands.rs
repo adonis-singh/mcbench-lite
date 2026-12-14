@@ -492,6 +492,7 @@ impl Core {
             error.message
         });
         self.publish(Update::Providers(list));
+        self.publish_updates();
     }
 
     /// `GET /api/config`'s `providers`, typed, in `PROVIDERS`' order, Cursor

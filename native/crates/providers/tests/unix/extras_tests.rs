@@ -925,7 +925,7 @@ fn user_texts(log: &Path) -> Vec<Vec<String>> {
 }
 
 /// The guard on the real pinned Claude Code (`MCBENCH_CLAUDE_PROGRAM`, the
-/// pinned 2.1.311 program), started by the app's own harness with its own
+/// pinned 2.1.346 program), started by the app's own harness with its own
 /// arguments (stream-json, `--setting-sources ""`, the same `--settings`,
 /// `--tools ""` but the chat's task tools, mcbench's MCP bridge) and
 /// environment, against a fake Anthropic API on this machine's loopback
@@ -1046,9 +1046,16 @@ pub async fn the_pinned_claude_code_sends_a_guarded_slash_to_the_model_as_text()
     let (_, outcome, asked) = &seen[2];
     assert_eq!(*outcome, Ok("Done".to_owned()));
     assert_eq!(asked.len(), 1, "/dataviz: the model was not asked once");
+    // 2.1.346 prepends an attribution reminder. Check the command block
+    // itself, including its arguments, and that there was exactly one.
+    let commands: Vec<_> = asked[0]
+        .iter()
+        .filter(|text| text.starts_with("<command-message>"))
+        .map(String::as_str)
+        .collect();
     assert_eq!(
-        asked[0][0],
-        "<command-message>dataviz</command-message>\n<command-name>/dataviz</command-name>\n<command-args>a chart</command-args>\n"
+        commands,
+        ["<command-message>dataviz</command-message>\n<command-name>/dataviz</command-name>\n<command-args>a chart</command-args>\n"]
     );
     assert!(!asked[0].iter().any(|b| b.starts_with('\u{200b}')));
     let _ = std::fs::remove_dir_all(chat_cwd().join(".claude"));

@@ -333,9 +333,13 @@ impl SettingsLayer {
     ) -> AnyElement {
         let fonts = fonts(cx);
         let entry = draft.provider(id).entry.clone();
+        let update = entry.sign_in.as_ref().filter(|offer| offer.can_update);
+        let install = self.logins.get(id).and_then(|login| login.install.as_ref());
+        let failure = update.and(install).and_then(|i| i.error.clone());
         let detail_head = div()
             .id("provider-detail-head")
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(10.))
             .pb(px(4.))
@@ -361,6 +365,35 @@ impl SettingsLayer {
                         .text_size(px(11.5))
                         .text_color(colour::dim())
                         .child(format!("v{v}")),
+                )
+            })
+            .when_some(update, |d, offer| {
+                let program = offer.program.name.clone();
+                let this = cx.entity().downgrade();
+                let busy = install.is_some_and(|i| i.state == "running" || i.state == "done");
+                let label = if busy {
+                    install.and_then(|i| i.progress).map_or_else(
+                        || "Updating…".to_string(),
+                        |p| crate::state::setup::megabytes(p.done, p.total),
+                    )
+                } else {
+                    "Update".to_string()
+                };
+                d.child(
+                    Button::new("update-cli", label)
+                        .tip(format!(
+                            "Update to {} ({})",
+                            offer.program.title,
+                            crate::state::setup::download_size(offer.program.bytes)
+                        ))
+                        .disabled(busy)
+                        .on_press(move |_, cx| {
+                            let _ = this.update(cx, |s, _| {
+                                s.core.send(Command::InstallCli {
+                                    program: program.clone(),
+                                });
+                            });
+                        }),
                 )
             })
             .child(
@@ -402,6 +435,13 @@ impl SettingsLayer {
                     .flex_col()
                     .gap(px(22.))
                     .child(detail_head)
+                    .when_some(failure.filter(|_| entry.connected), |d, error| {
+                        d.child(
+                            super::parts::text_label("cli-update-error", error)
+                                .role(Role::Alert)
+                                .text_color(colour::err()),
+                        )
+                    })
                     .child(account)
                     .child(models)
                     .child(runtime),

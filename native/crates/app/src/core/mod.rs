@@ -145,6 +145,7 @@ pub(crate) struct Inner {
     pub(crate) sign_ins: mcbench_providers::login::SignIns,
     pub(crate) installs: mcbench_providers::harness::install::CliInstaller,
     pub(crate) versions: settings::Versions,
+    available: Mutex<mcbench_ui::AvailableUpdates>,
     /// How many changes of each login's sign-in were published: a command
     /// whose call published none publishes the state itself (`logins.rs`).
     pub(crate) sign_ins_told: Mutex<std::collections::HashMap<Login, u64>>,
@@ -344,11 +345,12 @@ impl Core {
                 }
             }),
         ));
-        let sign_ins = mcbench_providers::login::SignIns::new(Arc::new(providers.logins()));
+        let sign_ins = mcbench_providers::login::SignIns::new(providers.clone());
         let versions_cleared: Arc<OnceLock<Weak<Inner>>> = Arc::new(OnceLock::new());
         let on_installed = Arc::clone(&versions_cleared);
-        let on_installed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |_| {
+        let on_installed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |name| {
             if let Some(inner) = on_installed.get().and_then(Weak::upgrade) {
+                inner.providers.cli_installed_now(name);
                 inner.versions.clear();
             }
         });
@@ -387,6 +389,7 @@ impl Core {
             sign_ins,
             installs,
             versions: settings::Versions::default(),
+            available: Mutex::default(),
             sign_ins_told: Mutex::default(),
             installs_told: Mutex::default(),
             list_changed,
@@ -434,6 +437,32 @@ impl Core {
     /// The tools a turn dispatches to (each waits for setup).
     pub fn tools(&self) -> Tools {
         self.0.backend.tools()
+    }
+
+    /// Recompute from the installer and the signed app feed. No login,
+    /// model probe or network request is needed for the sidebar.
+    pub fn publish_updates(&self) {
+        use mcbench_ui::{AvailableUpdates, CliUpdate};
+        let mut last = self.0.available.lock().expect("available updates");
+        let app = match mcbench_updater::state() {
+            mcbench_updater::UpdateState::Ready(version) => Some(version),
+            _ => None,
+        };
+        let clis = mcbench_providers::harness::install::pins()
+            .into_iter()
+            .filter_map(|pin| {
+                Some(CliUpdate {
+                    current: self.0.installs.update_from(&pin)?,
+                    program: pin.name,
+                    available: pin.version,
+                })
+            })
+            .collect();
+        let updates = AvailableUpdates { app, clis };
+        if *last != updates {
+            *last = updates.clone();
+            self.publish(Update::Updates(updates));
+        }
     }
 
     /// The providers.

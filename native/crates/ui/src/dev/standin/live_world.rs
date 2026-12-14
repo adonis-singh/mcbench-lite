@@ -34,7 +34,7 @@ pub const STOPPED: &str = "The live world stopped: the engine ran out of memory 
 pub const CLICK_FAILED: &str =
     "The click could not be run: the world is being placed (a fixture error)";
 /// A spawn that fails.
-pub const SPAWN_FAILED: &str = "There is no room to stand beside this build (a fixture error)";
+pub const SPAWN_FAILED: &str = "The player could not spawn (a fixture error)";
 /// The player fell out (the page's sentence).
 pub const FELL_OUT: &str = "Fell out of the world";
 /// An export that fails.
@@ -687,12 +687,12 @@ impl StandIn {
                     input: input.map(str::to_string),
                 });
             }
-            ViewerInput::EnterPlayer {
+            ViewerInput::SpawnPlayer {
                 view,
-                target,
+                at,
                 yaw,
                 pitch,
-                ..
+                flying,
             } => {
                 if live.view.as_ref() != Some(&view) {
                     drop(live);
@@ -712,33 +712,7 @@ impl StandIn {
                         .publish(Update::PlayerNote(SPAWN_FAILED.into()));
                     return self.publish_live();
                 }
-                // The core takes the look from the spot beside the build
-                // (`besideBuild`), not from the window: it faces the build's
-                // middle; the window's yaw and pitch are not used.
-                let _ = (yaw, pitch);
-                let bounds = live.world.as_ref().map(|w| w.bounds).expect("shown");
-                let at = [bounds[0][0] as f64 - 2.0, target[1].max(64.0), target[2]];
-                let middle = [0, 1, 2].map(|a| (bounds[0][a] + bounds[1][a] + 1) as f64 / 2.0);
-                let (dx, dz) = (middle[0] - at[0], middle[2] - at[2]);
-                let face = (-dx).atan2(dz).to_degrees() as f32;
-                live.standing = Some(player_view(at, face, 0.0, false));
-                live.player = Some(PlayerState::Standing);
-                live.input = (0, 0, face, 0.0);
-                drop(live);
-                self.tick_once_paused_patch();
-                self.publish_live();
-            }
-            ViewerInput::SpawnPlayer {
-                at,
-                yaw,
-                pitch,
-                flying,
-                ..
-            } => {
-                live.player = Some(PlayerState::Spawning);
-                drop(live);
-                self.publish_live();
-                let mut live = self.live_world.lock().expect("lock");
+                live.input = (0, 0, yaw, pitch);
                 live.standing = Some(player_view(at, yaw, pitch, flying));
                 live.player = Some(PlayerState::Standing);
                 drop(live);
@@ -1076,10 +1050,10 @@ mod tests {
     fn player_mode_spawns_stands_and_leaves_and_input_ends_in_nothing() {
         let (core, inbox, pane) = core(LiveFailures::default());
         shown(&core, &inbox);
-        core.send(Command::Viewer(ViewerInput::EnterPlayer {
+        core.send(Command::Viewer(ViewerInput::SpawnPlayer {
             view: ViewKey(CHAT.into()),
-            target: [12.0, 64.0, 12.0],
-            rotation: 0.0,
+            at: [12.0, 64.0, 12.0],
+            flying: true,
             yaw: 0.0,
             pitch: 0.0,
         }));
@@ -1101,10 +1075,10 @@ mod tests {
             spawn: true,
             ..LiveFailures::default()
         });
-        core.send(Command::Viewer(ViewerInput::EnterPlayer {
+        core.send(Command::Viewer(ViewerInput::SpawnPlayer {
             view: ViewKey(CHAT.into()),
-            target: [12.0, 64.0, 12.0],
-            rotation: 0.0,
+            at: [12.0, 64.0, 12.0],
+            flying: true,
             yaw: 0.0,
             pitch: 0.0,
         }));

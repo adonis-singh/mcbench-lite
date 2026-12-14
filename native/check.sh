@@ -482,25 +482,25 @@ cache_bound() {
 # pins it; its tests install it through the pin, which checks the sha256
 # again), fetched once into $CHECK_HOME/codex-package.
 codex_package() {
-  local sha=3b8ed091149cc63a59046b9f094bcfa21cdb4dda15ede441ce369bcee4a71ba0
-  CODEX_PACKAGE="$CHECK_HOME/codex-package/codex-package-x86_64-unknown-linux-musl-0.169.0.tar.gz"
+  local sha=5723c51c71532ed4b14f842a1378b1662ec893164613f639aa61a6bdb13248e9
+  CODEX_PACKAGE="$CHECK_HOME/codex-package/codex-package-x86_64-unknown-linux-musl-0.177.4.tar.gz"
   [ -f "$CODEX_PACKAGE" ] && return 0
   mkdir -p "$CHECK_HOME/codex-package"
-  curl -fsSL -o "$CODEX_PACKAGE.part" https://github.com/openai/codex/releases/download/rust-v0.169.0/codex-package-x86_64-unknown-linux-musl.tar.gz || return 1
+  curl -fsSL -o "$CODEX_PACKAGE.part" https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-package-x86_64-unknown-linux-musl.tar.gz || return 1
   [ "$(sha256_of "$CODEX_PACKAGE.part")" = "$sha" ] || { echo "native/check.sh: the Codex package's sha256 is not the pinned $sha (crates/providers/src/harness/install.rs pins it)" >&2; return 1; }
   mv "$CODEX_PACKAGE.part" "$CODEX_PACKAGE"
 }
 
 # The pinned Linux x86_64 Claude Code program (mcbench-providers' install.rs
-# pins it, 2.1.311), fetched once into
-# $CHECK_HOME/claude-code-2.1.311-linux-x64/claude, execute-only, its sha256
+# pins it, 2.1.346), fetched once into
+# $CHECK_HOME/claude-code-2.1.346-linux-x64/claude, execute-only, its sha256
 # checked again at every run before it is started.
 claude_program() {
-  local sha=86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada
-  CLAUDE_PROGRAM="$CHECK_HOME/claude-code-2.1.311-linux-x64/claude"
+  local sha=b76dfbed1b73751a5485bb8d44ea15325854909ac82010a77143b6210c220d06
+  CLAUDE_PROGRAM="$CHECK_HOME/claude-code-2.1.346-linux-x64/claude"
   if [ ! -f "$CLAUDE_PROGRAM" ]; then
     mkdir -p "$(dirname "$CLAUDE_PROGRAM")"
-    curl -fsSL -o "$CLAUDE_PROGRAM.part" https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.311/linux-x64/claude || return 1
+    curl -fsSL -o "$CLAUDE_PROGRAM.part" https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.346/linux-x64/claude || return 1
     chmod 0555 "$CLAUDE_PROGRAM.part"
     mv "$CLAUDE_PROGRAM.part" "$CLAUDE_PROGRAM"
   fi
@@ -521,11 +521,11 @@ pinned_claude_tests() {
 # it through the pin, which checks both again), fetched once into
 # $CHECK_HOME/agy-package.
 agy_package() {
-  local sha=6304b4f592ae97e59231cfb1b365ee29c155750c9a881f0cc8efe5f5281077cf
-  AGY_PACKAGE="$CHECK_HOME/agy-package/cli_linux_x64-1.5.17.tar.gz"
+  local sha=716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060
+  AGY_PACKAGE="$CHECK_HOME/agy-package/cli_linux_x64-1.5.30.tar.gz"
   [ -f "$AGY_PACKAGE" ] && return 0
   mkdir -p "$CHECK_HOME/agy-package"
-  curl -fsSL -o "$AGY_PACKAGE.part" https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.17-4823843970351104/linux-x64/cli_linux_x64.tar.gz || return 1
+  curl -fsSL -o "$AGY_PACKAGE.part" https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64/cli_linux_x64.tar.gz || return 1
   [ "$(sha256_of "$AGY_PACKAGE.part")" = "$sha" ] || { echo "native/check.sh: the Antigravity CLI package's sha256 is not the pinned $sha (crates/providers/src/harness/install.rs pins it)" >&2; return 1; }
   mv "$AGY_PACKAGE.part" "$AGY_PACKAGE"
 }

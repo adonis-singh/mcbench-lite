@@ -18,7 +18,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use mcbench_providers::api::{self, Api, Endpoints};
 use mcbench_providers::harness::antigravity::{self, AgyConfig};
@@ -323,9 +323,9 @@ pub struct Providers {
     shell: RootfsSlot,
     sandbox: ShellSandbox,
     api: Arc<Api>,
-    claude: OnceLock<Arc<ClaudeCode>>,
-    codex: OnceLock<Arc<CodexCli>>,
-    antigravity: OnceLock<Arc<antigravity::AgyCli>>,
+    claude: Mutex<Option<Arc<ClaudeCode>>>,
+    codex: Mutex<Option<Arc<CodexCli>>>,
+    antigravity: Mutex<Option<Arc<antigravity::AgyCli>>>,
 }
 
 impl Providers {
@@ -350,9 +350,9 @@ impl Providers {
             shell,
             sandbox: Arc::new(watch::channel(None).0),
             api: Api::new(Endpoints::today()),
-            claude: OnceLock::new(),
-            codex: OnceLock::new(),
-            antigravity: OnceLock::new(),
+            claude: Mutex::default(),
+            codex: Mutex::default(),
+            antigravity: Mutex::default(),
         }
     }
 
@@ -471,7 +471,13 @@ impl Providers {
             .asset(&install::platform_of("codex", &install::platform()))
             .map(|a| a.bin.clone())
             .expect("Codex is pinned for this platform's box");
-        let folder = format!("{}/{}-{}", wsl_codex::TOOLS, pin.name, pin.version);
+        let version = pin
+            .managed_version(
+                &self.tools_dir,
+                &install::platform_of("codex", &install::platform()),
+            )
+            .unwrap_or(pin.version);
+        let folder = format!("{}/{}-{}", wsl_codex::TOOLS, pin.name, version);
         let wsl = codex_wsl(
             &self.data,
             &self.tools_dir,
@@ -488,7 +494,7 @@ impl Providers {
     /// box in the model's shell's VM on macOS (`agy_vm`); Windows has it
     /// not yet.
     pub fn antigravity_config(&self) -> AgyConfig {
-        let (install, _) = Self::pin("agy").installed(
+        let install = Self::pin("agy").active_folder(
             &self.tools_dir,
             &install::platform_of("agy", &install::platform()),
         );
@@ -626,23 +632,38 @@ impl Providers {
         })
     }
 
+    fn cached_claude(&self) -> Option<Arc<ClaudeCode>> {
+        self.claude.lock().unwrap().clone()
+    }
+
+    /// New turns use the newly installed program. A turn in progress keeps
+    /// its own Arc and the versioned folder it started from.
+    pub fn cli_installed_now(&self, name: &str) {
+        match name {
+            "claude" => *self.claude.lock().unwrap() = None,
+            "codex" => *self.codex.lock().unwrap() = None,
+            "agy" => *self.antigravity.lock().unwrap() = None,
+            _ => unreachable!("unknown CLI {name}"),
+        }
+    }
+
     /// The process's Claude Code provider.
     pub fn claude(&self) -> Result<Arc<ClaudeCode>, String> {
-        Ok(Arc::clone(self.claude.get_or_init(|| {
-            Arc::new(ClaudeCode::new(self.claude_config()))
-        })))
+        Ok(Arc::clone(self.claude.lock().unwrap().get_or_insert_with(
+            || Arc::new(ClaudeCode::new(self.claude_config())),
+        )))
     }
 
     /// Clears Claude Code's cached model list so the next read re-probes the CLI.
     pub fn forget_claude_models(&self) {
-        if let Some(claude) = self.claude.get() {
+        if let Some(claude) = self.cached_claude() {
             claude.forget_models();
         }
     }
 
     /// Clears Antigravity's cached model list so the next read re-probes the CLI.
     pub fn forget_antigravity_models(&self) {
-        if let Some(agy) = self.antigravity.get() {
+        if let Some(agy) = self.antigravity.lock().unwrap().as_ref() {
             agy.forget_models();
         }
     }
@@ -659,14 +680,15 @@ impl Providers {
     /// The process's Antigravity CLI provider.
     pub fn antigravity(&self) -> Arc<antigravity::AgyCli> {
         Arc::clone(
-            self.antigravity
-                .get_or_init(|| Arc::new(antigravity::AgyCli::new(self.antigravity_config()))),
+            self.antigravity.lock().unwrap().get_or_insert_with(|| {
+                Arc::new(antigravity::AgyCli::new(self.antigravity_config()))
+            }),
         )
     }
 
     /// The process's Codex CLI provider.
     pub fn codex(&self) -> Arc<CodexCli> {
-        Arc::clone(self.codex.get_or_init(|| {
+        Arc::clone(self.codex.lock().unwrap().get_or_insert_with(|| {
             Arc::new(CodexCli::new(
                 self.codex_config(),
                 Arc::clone(&self.api.catalog.codex),
@@ -776,7 +798,7 @@ impl Providers {
     /// `harness.shutdownHarnesses()`: every CLI process ends.
     pub async fn shutdown(&self) {
         // A Codex run lives only within its turn, and the turns have ended.
-        if let Some(claude) = self.claude.get() {
+        if let Some(claude) = self.cached_claude() {
             claude.shutdown().await;
         }
         self.api.catalog.stop();
@@ -785,12 +807,39 @@ impl Providers {
     /// `harness.destroy(id)`: a chat removed for good leaves no CLI process,
     /// session record or `harness/<id>` folder.
     pub async fn chat_removed(&self, id: &str) {
-        if let Some(claude) = self.claude.get()
+        if let Some(claude) = self.cached_claude()
             && let Err(error) = claude.destroy(id).await
         {
             eprintln!("[harness] {error}");
         }
         self.codex().destroy(id);
+    }
+}
+
+// Resolve the program at sign-in time too, including after an in-app update.
+#[async_trait::async_trait]
+impl mcbench_providers::login::LoginPrograms for Providers {
+    async fn login(
+        &self,
+        login: mcbench_providers::login::Login,
+        method: Option<&str>,
+        end: &tokio_util::sync::CancellationToken,
+    ) -> Result<
+        (
+            mcbench_providers::login::Command,
+            mcbench_providers::login::Release,
+        ),
+        String,
+    > {
+        self.logins().login(login, method, end).await
+    }
+
+    fn logout(&self, login: mcbench_providers::login::Login) -> mcbench_providers::login::Logout {
+        self.logins().logout(login)
+    }
+
+    fn stored(&self, login: mcbench_providers::login::Login) -> Result<bool, String> {
+        self.logins().stored(login)
     }
 }
 

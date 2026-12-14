@@ -316,6 +316,7 @@ mod tests {
                 bytes: 236_000_000,
             },
             installed,
+            can_update: false,
             current: None,
             install: None,
         });

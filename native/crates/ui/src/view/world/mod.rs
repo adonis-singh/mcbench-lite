@@ -222,12 +222,6 @@ struct SelectDrag {
 #[derive(Default)]
 struct Player {
     standing: bool,
-    /// The look is taken from the first frame of the player's eye (the
-    /// core stands it facing the build, not where the window asked).
-    look_pending: bool,
-    /// The eye when player mode began: frames of that eye are the map's
-    /// view the renderer holds until the player stands.
-    map_eye: [f64; 3],
     yaw: f32,
     pitch: f32,
     keys: u32,
@@ -642,13 +636,9 @@ impl Pane {
                 }
                 if state.player == PlayerState::Standing
                     && let Some(p) = &mut self.player
-                    && !p.standing
                 {
                     p.standing = true;
-                    p.look_pending = true;
                 }
-                // The eye's frame may already be painted.
-                self.adopt_look();
                 self.state = Some(state);
                 self.sync_overlays(cx);
             }
@@ -727,7 +717,6 @@ impl Pane {
         let anchors_changed = shown.anchors != self.last_anchors;
         let new_anchors = anchors_changed.then(|| shown.anchors.clone());
         drop(store);
-        self.adopt_look();
         if let Some(anchors) = new_anchors {
             self.last_anchors = anchors;
         }
@@ -741,23 +730,6 @@ impl Pane {
         } else if anchors_changed && (!self.members.is_empty() || self.drafts_shown()) {
             // Labels move only when projected anchors changed.
             cx.notify();
-        }
-    }
-
-    /// Takes the player's look from the newest painted frame of its eye,
-    /// once the core stood it (its look is the spot's, not the window's);
-    /// a frame of the map's view held until then gives none.
-    fn adopt_look(&mut self) {
-        let camera = match &self.store.borrow().shown {
-            Some(shown) => shown.camera,
-            None => return,
-        };
-        if let Some(p) = &mut self.player
-            && p.look_pending
-            && let Some(look) = live::stood_look(&camera, p.map_eye)
-        {
-            (p.yaw, p.pitch) = look;
-            p.look_pending = false;
         }
     }
 
@@ -1193,22 +1165,21 @@ impl Pane {
         self.sync_overlays(cx);
         let camera = pane.camera_state();
         let (yaw, pitch) = live::start_look(camera.rotation, camera.angle);
-        self.core.send(Command::Viewer(ViewerInput::EnterPlayer {
+        self.release_keys();
+        pane.camera(CameraInput::Mode(CameraMode::Player));
+        self.core.send(Command::Viewer(ViewerInput::SpawnPlayer {
             view,
-            target: camera.target,
-            rotation: camera.rotation,
+            at: live::feet_at_eye(camera.eye),
             yaw,
             pitch,
+            flying: true,
         }));
-        pane.camera(CameraInput::Mode(CameraMode::Player));
         self.mode = CameraMode::Player;
         self.player = Some(Player {
             yaw,
             pitch,
-            map_eye: camera.eye,
             ..Player::default()
         });
-        self.release_keys();
         window.focus(&self.focus, cx);
         self.log("player", serde_json::json!({ "on": true }));
         cx.notify();

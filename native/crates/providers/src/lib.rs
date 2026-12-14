@@ -46,7 +46,7 @@
 //! | agent | [`CompletionRequest`] in; [`Delta`]s while it streams; [`AssistantMessage`] or [`ProviderError`] out; [`ModelInfo`] for the turn's tools | `mcbench-agent`'s turn loop calls [`Provider::complete`] (through [`retry::complete_with_retry`] for an API provider) and [`Provider::model_info`] | the async runtime; a CLI provider's session is a child process kept across the calls of one turn |
 //! | the bridge | MCP JSON-RPC 2.0, newline-delimited (`initialize`, `ping`, `tools/list`, `tools/call`, `notifications/cancelled`), as `server/mcp.js` serves it | the CLI starts `mcbench-lite tool-bridge`, which relays bytes to [`bridge::serve`] in the main process, which calls a [`bridge::BridgeHost`] | a child process per CLI session; the relay is a socket or pipe |
 //! | store | provider keys and sign-ins (`mcbench-store`'s `Settings` JSON), resolved by the core | the core passes them in [`ProviderConfig`] | the async runtime |
-//! | setup | the CLIs' pinned downloads (`server/tools.js` pins Claude Code 2.1.311 and Codex 0.169.0 today) | `mcbench-setup` installs, this crate runs | setup tasks |
+//! | setup | the CLIs' pinned downloads (`server/tools.js` pins Claude Code 2.1.346 and Codex 0.177.4 today) | `mcbench-setup` installs, this crate runs | setup tasks |
 //! | interface | a sign-in's [`login::SignInView`] and an install's [`harness::install::InstallView`], each change of either pushed to the watcher of [`changes::Changes`] | the core calls [`login::SignIns`] and [`harness::install::CliInstaller`], watches them (`watch`) and shows each view; the window opens the address only on the person's click | the async runtime; the watcher is called on the thread that made the change |
 //!
 //! ## Behaviour defined by

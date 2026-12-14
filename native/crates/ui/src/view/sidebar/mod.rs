@@ -118,6 +118,7 @@ pub struct Sidebar {
     // par-chat: the providers' read failed (`config.phase === 'failed'`),
     // and its `Try again`'s focus.
     pub(crate) models_failed: bool,
+    pub(super) updates_available: bool,
     pub(crate) models_retry: Option<FocusHandle>,
     pub(crate) dots: DotHistory,
     pub(crate) announcer: Option<Entity<Announcer>>,
@@ -174,6 +175,7 @@ impl Sidebar {
             offer_gen: 0,
             offer_cache: None,
             models_failed: false,
+            updates_available: false,
             models_retry: None,
             dots: DotHistory::default(),
             announcer: None,
@@ -637,7 +639,7 @@ impl Render for Sidebar {
         };
         let brand = self.brand(look.clone(), cx);
         if look.narrow && !look.drawer {
-            return self.bar(brand, cx);
+            return self.bar(brand);
         }
         let cached_offer = self.offer_cached(cx);
         let (offer, labels) = (&cached_offer.0, &cached_offer.1);
@@ -649,29 +651,15 @@ impl Render for Sidebar {
         match self.mode {
             Mode::Build => {
                 sections.push(self.chat_list(&shown, narrowed, window, cx));
-                sections.extend(self.archived_section(Mode::Build, cx));
             }
             Mode::Bench => {
                 sections.extend(self.bench_list(&shown, narrowed, window, cx));
-                sections.extend(self.archived_section(Mode::Bench, cx));
                 sections.extend(self.prompts_section(window, cx));
-                // par-chat: under the prompts, before the space.
-                sections.extend(self.models_failed_line(cx));
-                // The space under Bench's sections.
                 sections.push(div().flex_1().into_any_element());
             }
         }
-        // par-chat: in Build after the archived section (the page's order).
-        if self.mode == Mode::Build {
-            sections.extend(self.models_failed_line(cx));
-        }
-        let shell = self.shell.clone();
-        let settings =
-            Button::icon("settings", Icon::Settings, "Settings").on_press(move |window, cx| {
-                if let Some(shell) = shell.upgrade() {
-                    shell.update(cx, |s, cx| s.open_settings(window, cx));
-                }
-            });
+        sections.extend(self.models_failed_line(cx));
+        sections.extend(self.archived_section(self.mode, cx));
         div()
             .size_full()
             .flex()
@@ -688,14 +676,11 @@ impl Render for Sidebar {
             .children(chips)
             .children(sections)
             .child(
-                div()
+                self.settings_actions()
                     .mt_auto()
-                    .flex()
-                    .justify_start()
-                    // narrow agent: in the drawer `margin: auto 0 0`.
+                    .justify_between()
                     .when(!look.drawer, |d| d.pt(px(6.)))
-                    .pl(px(2.))
-                    .child(settings),
+                    .px(px(2.)),
             )
             .into_any_element()
     }
@@ -716,10 +701,7 @@ struct SidebarLook {
 }
 
 impl Sidebar {
-    /// The bar (`.layout > .sidebar` at 980 px and below): the brand and
-    /// Settings in one row, `gap: 6px`, padding `6px 10px`, a line under
-    /// it; the list is in the drawer.
-    fn bar(&self, brand: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    fn settings_actions(&self) -> Div {
         let shell = self.shell.clone();
         let settings =
             Button::icon("settings", Icon::Settings, "Settings").on_press(move |window, cx| {
@@ -727,7 +709,26 @@ impl Sidebar {
                     shell.update(cx, |s, cx| s.open_settings(window, cx));
                 }
             });
-        let _ = cx;
+        div()
+            .flex()
+            .child(settings)
+            .when(self.updates_available, |d| {
+                let shell = self.shell.clone();
+                d.child(
+                    Button::icon("updates", Icon::Update, "Updates available")
+                        .with_icon(Icon::Update, 20.)
+                        .tip("View available updates")
+                        .on_press(move |window, cx| {
+                            let _ = shell.update(cx, |s, cx| s.open_updates(window, cx));
+                        }),
+                )
+            })
+    }
+
+    /// The bar (`.layout > .sidebar` at 980 px and below): the brand and
+    /// Settings in one row, `gap: 6px`, padding `6px 10px`, a line under
+    /// it; the list is in the drawer.
+    fn bar(&self, brand: AnyElement) -> AnyElement {
         div()
             .size_full()
             .flex()
@@ -739,7 +740,7 @@ impl Sidebar {
             .border_b_1()
             .border_color(colour::line())
             .child(brand)
-            .child(div().ml_auto().flex().child(settings))
+            .child(self.settings_actions().ml_auto())
             .into_any_element()
     }
 }

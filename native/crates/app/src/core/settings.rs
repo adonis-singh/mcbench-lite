@@ -99,9 +99,14 @@ impl Versions {
             "codex" => providers.codex().version().await.ok(),
             // Never run on the host: the pinned install's version, when it
             // is there.
-            "agy" => providers
-                .cli_installed("agy")
-                .then(|| mcbench_providers::harness::install::AGY_VERSION.to_owned()),
+            "agy" => {
+                use mcbench_providers::harness::install;
+                let target = install::platform_of("agy", &install::platform());
+                install::pins()
+                    .into_iter()
+                    .find(|p| p.name == "agy")?
+                    .managed_version(providers.tools_dir(), &target)
+            }
             _ => None,
         };
         // `/(\d+\.\d+\.\d+)/`'s first match.
@@ -175,7 +180,9 @@ fn describe(id: &str, sign_ins: &SignIns) -> Result<Option<Json>, String> {
         .find(|p| p.name == program)
         .expect("a pin for every login's CLI");
     let platform = mcbench_providers::harness::install::platform();
-    let program = match pin.asset(&platform) {
+    let program = match pin.asset(&mcbench_providers::harness::install::platform_of(
+        &pin.name, &platform,
+    )) {
         Some(asset) => mcbench_store::object! {
             "name" => pin.name.as_str(), "title" => pin.title.as_str(), "bytes" => asset.bytes,
         },
@@ -400,6 +407,7 @@ pub fn view(
                         name: name.clone(),
                     },
                     installed: flag(offer.get("installed"), &what("installed"))?,
+                    can_update: installs.can_update(&name),
                     current: sign_ins.state(provider).map_err(|e| e.message)?,
                     install: installs.state(&name).map_err(|e| e.message)?,
                 })

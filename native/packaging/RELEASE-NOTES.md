@@ -1,21 +1,19 @@
-## mcbench-lite 2.1.1
+## mcbench-lite 2.2.0
 
-Large builds open faster and the camera moves more smoothly. On Linux, the Vulkan viewer now passes frames directly to the window on the GPU. Scrolling through long chats, searching, and switching between builds also take less work.
+Fly to a spot in Spectator mode and switch to Player to interact with the build. You keep your position and viewing direction. Player starts in flight so you stay at the same height.
 
-**Before using Claude Code** — it can now read and write files and run shell commands on your computer without asking for approval. This includes existing Claude Code connections. Use an API key with the built-in agent if you want to keep model commands inside the app’s sandbox.
+### App and CLI updates
 
-### What changed
+A circled arrow appears opposite Settings when an update is ready. Click it to compare installed and available versions. You can update all listed tools together or update one at a time in **Settings → Providers**.
 
-You can manage connections in **Settings → Providers**. Account details stay blurred until you reveal them. The model picker shows connected providers and reads available models and reasoning levels from the CLIs.
+This release offers Codex CLI 0.177.4, Claude Code 2.1.346 and Antigravity CLI 1.5.30 for installations managed by mcbench-lite. The model picker refreshes after each update. Codex users with access to GPT-6.3-Astra can now select it.
 
-ChatGPT subscriptions now connect through Codex CLI. If you used the direct ChatGPT connection, select Codex in Providers. Antigravity CLI is available on Linux and macOS.
+CLI updates need no restart. If you also update mcbench-lite, the app restarts after the CLI downloads finish. A restart stops running builds and keeps their progress in the chats.
 
-In Bench, pick an effort to change the current run or choose **Also run at medium** to compare two efforts side by side. The menu shows each effort in full and hides extra runs when all eight slots are taken.
+### Sidebar
 
-Changing several settings quickly could cause a save error. The app now saves changes in order and finishes the last save before quitting.
+**Show archived** is now just above Settings in both Build and Bench.
 
-You can hide the key hints that appear while moving around a build in **Settings → General → Viewer controls**.
-
-The desktop app replaces the old localhost web interface. [Download mcbench-lite for macOS, Windows, or Linux](https://adonis-singh.github.io/mcbench-lite/).
+[Download mcbench-lite for macOS, Windows or Linux](https://adonis-singh.github.io/mcbench-lite/)
 
 [Sandbox downloads and corresponding sources](https://github.com/adonis-singh/mcbench-lite/releases/tag/sandbox-assets-a92d6fa59b8ed800)

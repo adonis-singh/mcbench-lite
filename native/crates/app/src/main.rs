@@ -215,7 +215,8 @@ fn app(restarted: bool, args: &[String]) -> ! {
         live,
     })
     .unwrap_or_else(|message| fatal(message));
-    updater.check_in_background(client);
+    let updates = core.clone();
+    updater.check_in_background(client, move || updates.publish_updates());
     mcbench_ui::run(Arc::new(core), options)
 }
 

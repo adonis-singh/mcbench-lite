@@ -384,8 +384,9 @@ impl Sidebar {
             .children(field)
             // bench agent: the tag filter, in the search bar.
             .children(searching.then(|| self.tag_filter(window, cx)).flatten());
-        let mut section = div().flex_none().flex().flex_col().min_h_0().child(
+        let mut section = div().flex_initial().flex().flex_col().min_h(px(34.)).child(
             div()
+                .flex_none()
                 .min_h(px(34.))
                 .pt(px(6.))
                 .px(px(4.))

@@ -2582,24 +2582,24 @@ mod tests {
         let asset = pin.asset("linux-x64").unwrap();
         assert_eq!(
             asset.url,
-            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.17-4823843970351104/linux-x64/cli_linux_x64.tar.gz"
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64/cli_linux_x64.tar.gz"
         );
-        assert_eq!(asset.bytes, 102_886_235);
+        assert_eq!(asset.bytes, 121_189_949);
         assert_eq!(
             asset.sha512.as_deref(),
             Some(
-                "71a967aa16e0ab5d87196bcd6772130bdab55b2fd768cd24d21b1da401ff9f60280b976cad3dc14a2d646233b0eaf8caf87c490eed73044d54550cbb3d8d67d2"
+                "de52a594377781005cf96e28736e15f9e198abec6c473a366ada3c96072798d37a6327c8af4e6297e9bada5f3a1419c686588d85d09ac59a38335525d99dc868"
             )
         );
         assert_eq!(
             asset.sha256,
-            "6304b4f592ae97e59231cfb1b365ee29c155750c9a881f0cc8efe5f5281077cf"
+            "716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060"
         );
         assert_eq!(asset.bin, "antigravity");
         assert!(pin.boxed);
         assert_eq!(
             (pin.title.as_str(), pin.version.as_str()),
-            ("Antigravity CLI 1.5.17", "1.5.17")
+            ("Antigravity CLI 1.5.30", "1.5.30")
         );
     }
 

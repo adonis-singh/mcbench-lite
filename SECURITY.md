@@ -32,8 +32,8 @@ Runtime downloads are verified by pinned SHA-256 before use:
 |---|---|---|---|
 | Linux sandbox rootfs (~83 MB) and guest base (~15 to 16 MB on macOS/Windows) | `sandbox-assets-*` release on GitHub | Pinned SHA-256 in `native/sandbox-assets.lock` | First start (background setup) |
 | Minecraft 1.21.10 block textures (~1 MB) | Mojang client jar via range requests | Entry hashes verified against the pinned manifest | First start |
-| Claude Code 2.1.311 / Codex CLI 0.169.0 | Anthropic release bucket / `openai/codex` GitHub releases | Version, size, and SHA-256 pinned in `native/crates/setup/src/pins.rs` | When installed from Providers |
-| Antigravity CLI 1.5.17 | Google | Version and package hashes in `native/crates/providers/src/harness/install.rs` | When installed from Providers |
+| Claude Code 2.1.346 / Codex CLI 0.177.4 | Anthropic release bucket / `openai/codex` GitHub releases | Version, size, and SHA-256 pinned in `native/crates/setup/src/pins.rs` | When installed from Providers |
+| Antigravity CLI 1.5.30 | Google | Version and package hashes in `native/crates/providers/src/harness/install.rs` | When installed from Providers |
 | BlueMap 5.22 CLI jar (6.6 MB) | `BlueMap-Minecraft/BlueMap` GitHub releases | Pinned SHA-256 in `native/crates/setup/src/pins.rs` | Only on first Share publish |
 
 ## Untrusted inputs and storage limits

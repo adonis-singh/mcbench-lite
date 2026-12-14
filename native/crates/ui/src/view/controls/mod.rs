@@ -56,6 +56,8 @@ pub enum Kind {
     Raised,
     /// `.btn.gold`: `--bone` with `--primary-face`.
     Primary,
+    /// The confirmation action in the updates dialog.
+    Update,
     /// `.btn.danger`: `--redstone`.
     Danger,
     /// The composer's ghost triggers: transparent, no shadow.
@@ -518,6 +520,12 @@ fn look(kind: Kind, armed: bool, pressed: bool) -> (Hsla, Hsla, Vec<BoxShadow>, 
             shadow::control_face(),
             shadow::control_pressed(),
         ),
+        Kind::Update => (
+            gpui::rgb(0x3569ed).into(),
+            colour::white(),
+            shadow::control_face(),
+            shadow::control_pressed(),
+        ),
         Kind::Primary => (
             colour::bone(),
             colour::bedrock(),
@@ -594,6 +602,7 @@ fn look(kind: Kind, armed: bool, pressed: bool) -> (Hsla, Hsla, Vec<BoxShadow>, 
 fn hover_look(kind: Kind, armed: bool) -> Hover {
     match kind {
         Kind::Raised => Hover::Fill(colour::raised_hover(), colour::bone()),
+        Kind::Update => Hover::Fill(gpui::rgb(0x4478f8).into(), colour::white()),
         Kind::Primary => Hover::Fill(colour::primary_hover(), colour::bedrock()),
         Kind::Danger => Hover::Opacity(0.88),
         Kind::Header => Hover::Opacity(0.88),

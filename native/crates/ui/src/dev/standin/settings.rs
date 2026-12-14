@@ -367,8 +367,8 @@ fn program(id: &str) -> Option<Program> {
         }),
         "codex-cli" => Some(Program {
             name: "codex".into(),
-            title: "Codex CLI 0.169.0".into(),
-            bytes: 61_204_884,
+            title: "Codex CLI 0.177.4".into(),
+            bytes: 170_807_262,
         }),
         // `ui-seam-agy.md`: agy 1.5.17, pinned from Google's storage.
         "antigravity" => Some(Program {
@@ -455,6 +455,7 @@ fn entry_of(p: &Provider) -> ProviderSettings {
         },
         program,
         installed: version.is_some(),
+        can_update: p.id == "codex-cli",
         current: None,
         install: None,
     });
@@ -707,6 +708,7 @@ impl StandIn {
                     {
                         let offer = e.sign_in.as_mut().expect("a sign-in");
                         offer.installed = true;
+                        offer.can_update = false;
                         let version = offer
                             .program
                             .title
@@ -1078,7 +1080,7 @@ impl StandIn {
                     .entries
                     .iter()
                     .find_map(|e| e.sign_in.as_ref().filter(|o| o.program.name == name))
-                    .map(|o| o.installed);
+                    .map(|o| o.installed && !o.can_update);
                 let refusal = match installed {
                     None => Some(format!(
                         "No CLI named {name} can be installed: claude, codex or agy"

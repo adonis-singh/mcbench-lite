@@ -631,15 +631,26 @@ fn apply_inputs(s: &mut State) {
                 c.target[2] = z;
             }
             CameraInput::Mode(mode) => {
-                if mode == CameraMode::Player && c.mode != CameraMode::Player {
-                    c.saved = Some((c.mode, c.target, c.distance, c.rotation, c.angle));
+                if c.mode == mode {
+                    continue;
                 }
-                if c.mode == CameraMode::Player
-                    && mode != CameraMode::Player
-                    && let Some((_, target, distance, rotation, angle)) = c.saved.take()
-                {
+                if matches!(mode, CameraMode::Spectator | CameraMode::Player) {
+                    if matches!(c.mode, CameraMode::Perspective | CameraMode::Flat) {
+                        c.saved = Some((c.mode, c.target, c.distance, c.rotation, c.angle));
+                    }
+                    let pose = camera_state(c, s.player.as_ref(), 1.0);
+                    c.target = pose.eye;
+                    c.distance = 0.0;
+                    c.rotation = pose.rotation;
+                    c.angle = pose.angle;
+                    s.fly = None;
+                    s.spin = (0.0, 0.0);
+                } else if let Some((_, target, distance, rotation, angle)) = c.saved.take() {
                     (c.target, c.distance, c.rotation, c.angle) =
                         (target, distance, rotation, angle);
+                }
+                if c.mode == CameraMode::Player {
+                    s.player = None;
                 }
                 c.mode = mode;
             }
@@ -667,7 +678,11 @@ fn apply_inputs(s: &mut State) {
     };
     s.keys_at = (s.held != 0).then_some(now);
     let c = &mut s.camera;
-    let step = c.distance * 0.02 * frames;
+    let step = if c.mode == CameraMode::Spectator {
+        0.3
+    } else {
+        c.distance * 0.02
+    } * frames;
     let (sn, cs) = c.rotation.sin_cos();
     let mut go = |forward: f64, right: f64| {
         c.target[0] += (sn * forward + cs * right) * step;
@@ -714,7 +729,7 @@ fn apply_inputs(s: &mut State) {
             s.fly = None;
         }
     }
-    if s.held == 0 && s.inputs.is_empty() {
+    if s.held == 0 && s.inputs.is_empty() && s.spin != (0.0, 0.0) {
         s.spin.0 *= 0.85;
         s.spin.1 *= 0.85;
         c.rotation += s.spin.0;
@@ -731,12 +746,12 @@ fn framing(min: [i32; 3], max: [i32; 3]) -> ([f64; 3], f64) {
 }
 
 fn camera_state(c: &Camera, player: Option<&PlayerView>, aspect: f64) -> CameraState {
-    // Player mode keeps the map view until the player stands.
+    // Before the first player tick the camera stays at the same eye.
     if let (CameraMode::Player, Some(p)) = (c.mode, player) {
         return CameraState {
             mode: CameraMode::Player,
-            target: c.target,
-            distance: c.distance,
+            target: [p.pos[0], p.pos[1] + p.eye_height as f64, p.pos[2]],
+            distance: 0.0,
             // As BlueMap's camera holds the player's eye: rotation
             // (yaw + 180)°, angle (90 − pitch)° (`web/bluemap-bridge.js`).
             rotation: (c.yaw + 180.0).to_radians(),
@@ -815,7 +830,7 @@ fn norm(a: [f64; 3]) -> [f64; 3] {
 
 /// The look of player mode in a camera state, from its eye and target.
 fn player_look(c: &CameraState) -> Option<(f64, f64)> {
-    (c.mode == CameraMode::Player)
+    matches!(c.mode, CameraMode::Player | CameraMode::Spectator)
         .then(|| (c.rotation.to_degrees() - 180.0, 90.0 - c.angle.to_degrees()))
 }
 

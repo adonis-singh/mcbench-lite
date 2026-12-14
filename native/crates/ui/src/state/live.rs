@@ -492,11 +492,7 @@ pub fn teleport(
         -rotation.cos() * angle.sin(),
     ];
     let eye: [f64; 3] = std::array::from_fn(|i| centre[i] - look[i] * distance);
-    (
-        [eye[0], eye[1] - 1.62, eye[2]],
-        yaw,
-        (90.0 - angle.to_degrees()) as f32,
-    )
+    (feet_at_eye(eye), yaw, (90.0 - angle.to_degrees()) as f32)
 }
 
 /// The player's start look from the map camera (`web/bluemap-bridge.js`
@@ -507,13 +503,9 @@ pub fn start_look(rotation: f64, angle: f64) -> (f32, f32) {
     (yaw as f32, pitch as f32)
 }
 
-/// The player's look from a painted frame, once the frame shows the
-/// player's eye: the renderer keeps the map's view (`map_eye`, the eye
-/// when player mode began) in player mode until the core stands the
-/// player, and a frame of that view would give the map camera's tilt.
-pub fn stood_look(camera: &crate::CameraState, map_eye: [f64; 3]) -> Option<(f32, f32)> {
-    (camera.mode == crate::CameraMode::Player && camera.eye != map_eye)
-        .then(|| start_look(camera.rotation, camera.angle))
+/// Spawn at the exact viewing height. The native standing eye height is an f32.
+pub fn feet_at_eye([x, y, z]: [f64; 3]) -> [f64; 3] {
+    [x, y - f64::from(1.62_f32), z]
 }
 
 /// The export's name (`exportName`): the chat's title, `<bench title or
@@ -560,36 +552,6 @@ mod tests {
             preparing: false,
             has_pane: true,
         }
-    }
-
-    #[test]
-    fn the_players_look_waits_for_its_eye() {
-        let map = crate::CameraState {
-            mode: crate::CameraMode::Player,
-            target: [0.0, 64.0, 0.0],
-            distance: 40.0,
-            rotation: 0.5,
-            angle: 0.45,
-            eye: [10.0, 100.0, -20.0],
-            v_fov: 50.0,
-            aspect: 1.5,
-        };
-        // Player mode, the map's view still held: no look from it.
-        assert_eq!(stood_look(&map, map.eye), None);
-        // A map frame is never the player's.
-        let perspective = crate::CameraState {
-            mode: crate::CameraMode::Perspective,
-            ..map
-        };
-        assert_eq!(stood_look(&perspective, [0.0; 3]), None);
-        // The player's eye: its rotation and angle are the stood look.
-        let stood = crate::CameraState {
-            eye: [3.5, 65.62, -2.5],
-            rotation: std::f64::consts::PI,
-            angle: std::f64::consts::FRAC_PI_2,
-            ..map
-        };
-        assert_eq!(stood_look(&stood, map.eye), Some((0.0, 0.0)));
     }
 
     #[test]

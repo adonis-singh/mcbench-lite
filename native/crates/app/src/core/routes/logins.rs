@@ -256,8 +256,28 @@ impl Core {
                 }
             }
             Err(error) => {
-                self.publish(Update::Error(error.message));
-                if let Ok(Some(state)) = self.cli_install(program) {
+                // A program may have changed outside the app since the
+                // dialog opened. End its pending row even on a refusal.
+                self.publish(Update::Error(error.message.clone()));
+                let offered = self
+                    .0
+                    .available
+                    .lock()
+                    .expect("available updates")
+                    .clis
+                    .iter()
+                    .any(|item| item.program == program);
+                if offered {
+                    self.publish(Update::Install {
+                        program: program.to_string(),
+                        state: InstallView {
+                            state: "failed".into(),
+                            progress: None,
+                            error: Some(error.message),
+                        },
+                    });
+                    self.publish_updates();
+                } else if let Ok(Some(state)) = self.cli_install(program) {
                     self.publish(Update::Install {
                         program: program.to_string(),
                         state,

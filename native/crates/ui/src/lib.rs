@@ -411,25 +411,8 @@ pub enum ViewerInput {
         /// The pick's yaw, degrees.
         yaw: f32,
     },
-    /// Enters player mode beside the build, from the map camera: ends in
-    /// [`Update::Live`] with `PlayerState::Spawning` then `Standing`, or
-    /// [`Update::PlayerNote`] with the spawn's error, then `Update::Live`.
-    /// The core does not use `yaw` and `pitch`: the player faces the build
-    /// from the spot beside it (`besideBuild`); the window takes the look
-    /// from the first frame of the player's eye.
-    EnterPlayer {
-        /// The view.
-        view: ViewKey,
-        /// The map camera's target.
-        target: [f64; 3],
-        /// The map camera's heading, radians.
-        rotation: f64,
-        /// The player's yaw, degrees.
-        yaw: f32,
-        /// The player's pitch, degrees.
-        pitch: f32,
-    },
-    /// Moves the player (a fly in player mode): as `EnterPlayer`.
+    /// Enters player mode or moves the player to explicit feet coordinates.
+    /// A first spawn publishes Spawning then Standing, or a PlayerNote on failure.
     SpawnPlayer {
         /// The view.
         view: ViewKey,
@@ -1478,6 +1461,8 @@ pub struct SignInOffer {
     pub program: Program,
     /// The CLI is on this machine.
     pub installed: bool,
+    /// The app manages an older release of this CLI.
+    pub can_update: bool,
     /// The latest sign-in.
     pub current: Option<SignInView>,
     /// The program's latest install.
@@ -1586,9 +1571,31 @@ pub struct Leaderboard {
     pub entries: Vec<LeaderboardEntry>,
 }
 
+/// One older CLI managed by the app. A manual installation stays with its owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliUpdate {
+    /// The installer's program key.
+    pub program: String,
+    /// The version in use.
+    pub current: String,
+    /// The verified release pin.
+    pub available: String,
+}
+
+/// Updates this installation can apply now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AvailableUpdates {
+    /// A signed app download ready to be applied on restart.
+    pub app: Option<String>,
+    /// Installed tools with newer pins.
+    pub clis: Vec<CliUpdate>,
+}
+
 /// What the core publishes to the window.
 #[derive(Clone, Debug)]
 pub enum Update {
+    /// A change to what can be installed from the sidebar.
+    Updates(AvailableUpdates),
     /// The list, after start and after every change of it, a turn's start
     /// and end included (a line of `GET /api/conversations/stream`:
     /// `listPayload`).

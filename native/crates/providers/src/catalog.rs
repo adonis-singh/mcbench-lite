@@ -684,21 +684,16 @@ impl CodexModels {
             }
             state.1.get_or_insert_with(CodexLoading::default).clone()
         };
-        let result = cell
-            .get_or_init(|| async {
-                let models = run_debug_models(runtime).await?;
-                self.state.lock().expect("the Codex catalogue").0 =
-                    Some((tokio::time::Instant::now(), models.clone()));
-                Ok(models)
-            })
-            .await
-            .clone();
+        let result = cell.get_or_init(|| run_debug_models(runtime)).await.clone();
         let mut state = self.state.lock().expect("the Codex catalogue");
         if state
             .1
             .as_ref()
             .is_some_and(|held| Arc::ptr_eq(held, &cell))
         {
+            if let Ok(models) = &result {
+                state.0 = Some((tokio::time::Instant::now(), models.clone()));
+            }
             state.1 = None;
         }
         result.map_err(ProviderError::new)
@@ -706,7 +701,8 @@ impl CodexModels {
 
     /// `forgetModels`: Settings' re-check asks again.
     pub fn forget(&self) {
-        self.state.lock().expect("the Codex catalogue").0 = None;
+        // An older CLI may still be answering a probe during an update.
+        *self.state.lock().expect("the Codex catalogue") = (None, None);
     }
 }
 

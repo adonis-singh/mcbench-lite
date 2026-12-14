@@ -32,7 +32,7 @@ fn ink(picture: &Picture) -> u64 {
 fn every_icon_and_logo_draws() {
     let renderer = SvgRenderer::new(Arc::new(Assets));
     let mut sheet = Vec::new();
-    assert_eq!(Icon::ALL.len(), 52, "Icon names 52 drawings");
+    assert_eq!(Icon::ALL.len(), 53, "Icon names 53 drawings");
     for icon in Icon::ALL {
         let picture = render(&renderer, icons::icon_svg(icon).as_bytes(), 1.);
         assert!(

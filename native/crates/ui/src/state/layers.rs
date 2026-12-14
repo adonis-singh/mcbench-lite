@@ -17,6 +17,8 @@ use super::keymap::BindAction;
 pub enum Layer {
     /// The question before a quit while builds run (quit-ask).
     Quit,
+    /// Update confirmation and download progress.
+    Updates,
     /// The command panel (Mod+K).
     Command,
     /// The lightbox.
@@ -32,8 +34,9 @@ pub enum Layer {
 }
 
 /// Every layer, topmost first, with whether it is modal (`LAYERS`).
-pub const LAYERS: [(Layer, bool); 7] = [
+pub const LAYERS: [(Layer, bool); 8] = [
     (Layer::Quit, true),
+    (Layer::Updates, true),
     (Layer::Command, true),
     (Layer::Lightbox, true),
     (Layer::Settings, true),
@@ -47,6 +50,7 @@ impl Layer {
     pub fn id(self) -> &'static str {
         match self {
             Layer::Quit => "quit",
+            Layer::Updates => "updates",
             Layer::Command => "command",
             Layer::Lightbox => "lightbox",
             Layer::Settings => "settings",
@@ -77,7 +81,7 @@ pub fn modal_open(open: &Open) -> bool {
 /// waits while a modal layer covers it. Under the quit question no bind
 /// runs (quit-ask).
 pub fn bind_runs(action: BindAction, open: &Open) -> bool {
-    if open.contains(&Layer::Quit) {
+    if open.contains(&Layer::Quit) || open.contains(&Layer::Updates) {
         return false;
     }
     action == BindAction::Search
@@ -99,7 +103,7 @@ mod tests {
         assert_eq!(
             LAYERS.map(|(l, _)| l.id()),
             [
-                "quit", "command", "lightbox", "settings", "drawer", "viewer", "share"
+                "quit", "updates", "command", "lightbox", "settings", "drawer", "viewer", "share"
             ]
         );
         // The narrow window's list drawer is under Settings and the search

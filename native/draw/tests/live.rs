@@ -401,10 +401,11 @@ fn the_camera_takes_drags_wheels_keys_flies_and_modes() {
         (flat.camera.mode, flat.camera.angle),
         (CameraMode::Flat, 0.0)
     );
-    // Spectator flies at eye level; player mode keeps the map view until a
-    // player stands, and leaving it gives that view back.
+    // Spectator begins at the flat camera's eye. Explicit map views
+    // keep their framing when returning from Player.
     w.pane.camera(CameraInput::Mode(CameraMode::Spectator));
     let (spectator, _) = w.settle();
+    assert_eq!(spectator.camera.eye, flat.camera.eye);
     assert_eq!(
         (spectator.camera.mode, spectator.camera.distance),
         (CameraMode::Spectator, 0.0)
@@ -519,6 +520,8 @@ fn picks_name_the_block_and_face_under_known_pixels() {
     );
     // The sky: the top left corner looks over the void.
     w.pane.camera(CameraInput::Mode(CameraMode::Spectator));
+    // Spectator keeps the downward camera pitch, so look up at the sky.
+    w.pane.camera(CameraInput::LockedLook { dx: 0., dy: -400. });
     let (level, _) = w.settle();
     let sky = w.pick(level.seq, [1.0, 1.0]);
     assert_eq!((sky.block, sky.face), (None, None), "the sky is a miss");
@@ -567,6 +570,76 @@ fn picks_name_the_block_and_face_under_known_pixels() {
 }
 
 #[test]
+fn spectator_flight_and_player_ticks_share_an_eye() {
+    let Some(mut s) = setup("spectator_flight_and_player_ticks_share_an_eye") else {
+        return;
+    };
+    let w = &s.window;
+    let (map, _) = w.settle();
+    w.pane.camera(CameraInput::Mode(CameraMode::Spectator));
+    let (initial, _) = w.settle();
+    assert_eq!(initial.camera.eye, map.camera.eye);
+    w.pane.camera(CameraInput::Frame {
+        min: LEVER,
+        max: LAMP,
+        ms: 0,
+    });
+    w.pane.camera(CameraInput::LockedLook { dx: 9., dy: 17. });
+    w.pane.camera(CameraInput::Keys(keys::FORWARD | keys::UP));
+    for _ in 0..4 {
+        w.frame(2000).expect("flying frame");
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    w.pane.camera(CameraInput::Keys(0));
+    let (flown, _) = w.settle();
+    assert_ne!(flown.camera.eye, initial.camera.eye);
+    let [x, y, z] = flown.camera.eye;
+    let yaw = (flown.camera.rotation.to_degrees() - 180.) as f32;
+    let pitch = (90. - flown.camera.angle.to_degrees()) as f32;
+    w.pane.camera(CameraInput::Mode(CameraMode::Player));
+    let (waiting, _) = w.settle();
+    assert_eq!(waiting.camera.eye, flown.camera.eye);
+    s.session
+        .spawn_player([x, y - f64::from(1.62_f32), z], yaw, pitch, true);
+    for tick in 1..=4 {
+        let (delta, view) = s.session.player_tick(0, yaw, pitch).unwrap();
+        let player = mcbench_render::live::PlayerView::decode(&view).unwrap();
+        assert!(player.flying);
+        s.draw.live_patch(LivePatch {
+            view: ViewKey("c".into()),
+            revision: 1,
+            tick,
+            changes: delta.changes,
+            entities: delta.entities,
+            player: Some(player),
+            framing: None,
+        });
+        w.frame(2000).expect("player tick");
+    }
+    let player = w.pane.camera_state();
+    assert_eq!(player.mode, CameraMode::Player);
+    for (a, b) in flown.camera.eye.into_iter().zip(player.eye) {
+        assert!((a - b).abs() < 1e-8, "{:?} -> {player:?}", flown.camera);
+    }
+    assert!((player.rotation - flown.camera.rotation).abs() < 1e-6);
+    assert!((player.angle - flown.camera.angle).abs() < 1e-6);
+    w.pane.camera(CameraInput::Look {
+        yaw: yaw + 22.,
+        pitch: pitch - 15.,
+    });
+    let (turned, _) = w.settle();
+    w.pane.camera(CameraInput::Mode(CameraMode::Spectator));
+    let (back, _) = w.settle();
+    assert_eq!(back.camera.eye, turned.camera.eye);
+    assert_eq!(back.camera.rotation, turned.camera.rotation);
+    assert_eq!(back.camera.angle, turned.camera.angle);
+    eprintln!(
+        "flight: {:?}, player: {:?}, spectator: {:?}",
+        flown.camera, player, back.camera
+    );
+}
+
+#[test]
 fn player_mode_draws_from_the_players_eye_and_gives_the_map_view_back() {
     let Some(mut s) = setup("player_mode_draws_from_the_players_eye_and_gives_the_map_view_back")
     else {
@@ -576,15 +649,10 @@ fn player_mode_draws_from_the_players_eye_and_gives_the_map_view_back() {
     let (map, _) = w.settle();
     w.pane.camera(CameraInput::Mode(CameraMode::Player));
     let (waiting, _) = w.settle();
-    assert_eq!(
-        (
-            waiting.camera.mode,
-            waiting.camera.target,
-            waiting.camera.distance
-        ),
-        (CameraMode::Player, map.camera.target, map.camera.distance),
-        "the map's view until the player stands"
-    );
+    assert_eq!(waiting.camera.mode, CameraMode::Player);
+    assert_eq!(waiting.camera.eye, map.camera.eye);
+    assert_eq!(waiting.camera.rotation, map.camera.rotation);
+    assert_eq!(waiting.camera.angle, map.camera.angle);
     s.session.spawn_player([0.5, 64.0, 5.5], 180.0, 20.0, false);
     let mut last = None;
     for tick in 1..=6u64 {
@@ -1812,6 +1880,8 @@ fn night_darkens_the_open_world_and_leaves_see_builds_pictures_as_they_are() {
     assert!(lamp_night > 0.75 * lamp_day, "the lit lamp stays bright");
     // The top left corner is sky: Minecraft's night sky there, near black.
     w.pane.camera(CameraInput::Mode(CameraMode::Spectator));
+    // Spectator keeps the downward camera pitch, so look up at the sky.
+    w.pane.camera(CameraInput::LockedLook { dx: 0., dy: -400. });
     let (level, _) = w.settle();
     assert!(luma(&level, [2.0, 2.0]) < 30.0, "the night sky");
 }
