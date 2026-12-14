@@ -46,18 +46,18 @@ The table at the top of `release.sh` is the one list of the assets a release req
 
 `--base` is the address of the repository the release is served from, in GitHub's shape: fixed links are `<base>/releases/latest/download/<name>` and versioned links `<base>/releases/download/v<version>/<name>`. `--site` is the address the site is served from. They are given together or not at all: the defaults are `https://github.com/adonis-singh/mcbench-lite` and `https://adonis-singh.github.io/mcbench-lite`, and a staging release names both of its own, because a staging site cannot be derived from a staging releases address. The Linux packages given to `release.sh` must have been made with the same two addresses (`MCBENCH_LITE_RELEASES=<base>/releases/latest/download`, `MCBENCH_LITE_SITE=<site>`), since the `.deb`'s apt source and the `.rpm`'s repo file name them. While the lock's url is `not-published-yet` the link is that word (a staging release, or a trial run of the release workflow); the release workflow's `version` job refuses that lock for a release. `--only` makes a partial release of the named platforms for a local test; `latest.json` then names only their targets. `--chain` names the previous release's `latest.json` after a key rotation, and its key chain is copied into the new one (`native/crates/updater/LATEST.md`, Rotating the key).
 
-## A release, from tag to draft
+## A release, from main to draft
 
 | Step | Who | What |
 |---|---|---|
 | 1 | the owner | Publish the sandbox assets' release if the lock changed (the steps below), and commit its lock |
-| 2 | the session holding the main checkout | `native/packaging/set-version.sh <version>`, commit, tag `v<version>` (with the owner's word) |
-| 3 | `release.yml`, job `version` | fails unless `native/packaging/update-key.pub` exists, the tag equals the workspace's version, and the sandbox lock's url is published |
-| 4 | jobs `data`, `swiftshader`, `sandbox`, `feed` | the pinned Linux x86_64 software driver built and verified; the Minecraft data bundle regenerated and compared with `native/minecraft-data.lock`; the guest bases rebuilt and compared with `native/sandbox-assets.lock`; `mcbench-feed` built |
-| 5 | jobs `build-macos`, `build-linux`, `build-windows` | one build per target on its own runner, each compiling in the data bundle, `update-key.pub` and the feed's address |
-| 6 | jobs `package-linux`, `package-windows` | The four Linux formats run concurrently. Windows packaging adds the Linux x86_64 build child to the MSVC output before making the installer and updater archive. |
-| 7 | job `assemble` | `release.sh` with the two signing keys from the secrets |
-| 8 | jobs `test-linux`, `test-windows`, `test-macos` | Linux: `test/linux/stage.sh` from the x86_64 payload and `machine.sh` for apt, dnf, aur, script and AppImage; Windows: the assembled installer's silent install and removal with `guest/vm-test.ps1`; macOS runs `test/macos/release-install.sh` on both build runners. After assembly, the archives and checksum entries in `release.tar` must match what those runners installed |
+| 2 | the session holding the main checkout | Run `native/packaging/set-version.sh <version>`, update notes and push the commit to public `main` |
+| 3 | `candidate.yml` | Check workspace versions and locks. Build or restore and verify the Minecraft data bundle, both sandbox guests and SwiftShader. Build `mcbench-feed` |
+| 4 | native builds | Build each app on its target platform. Add the checked Linux x86_64 child to the Windows payload and package the installer |
+| 5 | candidate tests | Test both Mac archives and the Windows installer. Stage two Linux versions and run six clean-machine tests in parallel |
+| 6 | the owner | Tag the candidate commit `v<version>` |
+| 7 | `release.yml` | Check the version and notes and require a successful candidate on `main` at that SHA. Package both Linux architectures with the release key |
+| 8 | `assemble` | Sign the feed and repositories. Compare the Mac and Windows installers in the final archive against the candidate |
 | 9 | job `draft` | a draft GitHub release holding the files of `release/` |
 | 10 | the owner | reads the draft and publishes it; then starts `pages.yml` (or it starts itself on the publish), `publish-aur.yml`, and opens the winget pull request |
 | 11 | the session holding the main checkout | adds the `preferences.json` the released build writes to `native/crates/ui/tests/fixtures/preferences/`, named by its version (`2.0.0.json`): start the release build once with `MCBENCH_DATA_DIR` and `HOME` naming scratch folders (on the Mac in the guest, as every windowed start), move the window, quit, and copy the file from the scratch data folder. The interface's test reads every file in that folder, so the next version's build fails if it cannot read what this release wrote (that folder's README) |
