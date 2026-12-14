@@ -3,6 +3,6 @@
 # architecture, file name, sha256, size in bytes; url is the folder that holds the files.
 rootfs	x86_64	rootfs-x86_64.tar.zst	786d552ac02865a6542f32605d6bfb47f2c5148b0f8ce78b27b7c4aa75fd955f	82756487
 rootfs	aarch64	rootfs-aarch64.tar.zst	067f3991576897f5fb58a8187cf625dcd53b79da89611bce3cc9213fd354df9a	78431673
-guest-base	x86_64	guest-base-x86_64.tar.zst	eae2236716bc9bdf8405bf729916a33a80d8117e9dd7596021d3191c7f3a5390	17736394
-guest-base	aarch64	guest-base-aarch64.tar.zst	f5b4120f620bdfb8b73f976e9070f3ee0eb63934fc867d0b02568a0d3f3c6d53	15168844
-url	https://github.com/adonis-singh/mcbench-lite/releases/download/sandbox-assets-a92d6fa59b8ed800
+guest-base	x86_64	guest-base-x86_64.tar.zst	2ca10a0caed99461f5891a9f4dd6e9009d6e896b632281b8949d3708f649395a	17737674
+guest-base	aarch64	guest-base-aarch64.tar.zst	9e83749a1756948906ba82b55ab1215637c18b6401fb9b35ba4e1db859320985	15169260
+url	https://github.com/adonis-singh/mcbench-lite/releases/download/sandbox-assets-7aa46fd88aee2014

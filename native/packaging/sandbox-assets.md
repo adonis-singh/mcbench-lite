@@ -63,6 +63,8 @@ The guest base is reproducible: every byte is a function of `guest/build.py`'s D
 
 The root filesystem is not reproducible across days, because `sandbox/Dockerfile` does not pin what apt and pip install. So `check` does not rebuild it; for each root filesystem file given in `<out>/release/` it checks that the file has the lock's sha256 and size, and says `not given, not checked` for one that is absent.
 
+Bumping the workspace version also changes the compiled agent. Run `set-version.sh` before rebuilding the guest bases, then publish the matching sandbox assets before pushing the app tag. The workflow checks both guest hashes alongside data extraction, then checks the Windows child against the same verified x86_64 userland during packaging.
+
 Any change to the guest agent's source (the `mcbench-sandbox` crate and the crates it links, `native/Cargo.lock`), to the guest recipe (`guest/build.sh`, `guest/build.py`, `guest/init`, `guest/udhcpc.sh`) or to the toolchain changes the guest base's hash, and `check` shows it as `DIFFERS` for both architectures. The lock is then regenerated with `build --only guest-base` and published as a new release. Any change to `sandbox/Dockerfile` or to the root filesystem recipe (`rootfs/build.sh`, `rootfs/normalize.py`, its pinned base images or pasta) needs `build --only rootfs`, which `check` cannot detect; the root filesystem's `image.json` records the Dockerfile's sha256 it was built from.
 
 ## The package lists

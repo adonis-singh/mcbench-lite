@@ -128,30 +128,25 @@ jobs:
           path: ${{ runner.temp }}/regenerate/bundle/minecraft-data-1.21.10.tar.zst
           if-no-files-found: error
 
-  # The guest bases rebuilt and compared with native/sandbox-assets.lock,
-  # so a changed agent source or guest recipe is caught before a release
-  # (native/packaging/sandbox-assets.md, Checking). The app downloads every
-  # sandbox asset itself, so no payload holds one.
-  # The guest bases rebuilt and compared with the lock, and the Linux build
-  # child that the Windows payload carries checked to load in the x86_64
-  # guest base (every library it needs is in the base's userland).
+  # Reproduce both guest bases before spending runner time on the apps.
+  # Windows packaging checks the Linux child against this verified userland.
   sandbox:
-    needs: [version, build-linux]
+    needs: version
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: linux-payload-x86_64
-          path: ${{ runner.temp }}/linux-payload
       - run: |
           rustup toolchain install 1.99.1 --profile minimal
           rustup target add --toolchain 1.99.1 x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-          mkdir "$RUNNER_TEMP/linux" && tar -xf "$RUNNER_TEMP/linux-payload/linux-payload-x86_64.tar" -C "$RUNNER_TEMP/linux" ./mcbench-build-child
       - *install-zstd
-      - run: native/packaging/sandbox-assets.sh check . "$RUNNER_TEMP/assets" --child "$RUNNER_TEMP/linux/mcbench-build-child"
+      - run: native/packaging/sandbox-assets.sh check . "$RUNNER_TEMP/assets"
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/target
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wsl-userland
+          path: ${{ runner.temp }}/assets/work/guest/mcbench-sandbox-guest-x86_64/userland.tar
+          if-no-files-found: error
 
   # The updater's release program, for the package and assembly jobs.
   feed:
@@ -174,7 +169,7 @@ jobs:
   # One app per architecture, built, bundled, signed ad hoc and archived
   # by macos.sh; the archive is the asset install.sh and the updater read.
   build-macos:
-    needs: data
+    needs: [data, sandbox]
     strategy:
       fail-fast: false
       matrix:
@@ -229,7 +224,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
-    needs: [version, data, swiftshader]
+    needs: [version, data, sandbox, swiftshader]
     strategy:
       fail-fast: false
       matrix:
@@ -268,7 +263,7 @@ jobs:
 
   # MSVC needs only the data. The WSL child joins the executable at packaging.
   build-windows:
-    needs: data
+    needs: [data, sandbox]
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -349,10 +344,14 @@ jobs:
         with:
           name: linux-payload-x86_64
           path: ${{ runner.temp }}/linux-payload
-      - name: Complete the Windows payload with the WSL build child
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wsl-userland
+          path: ${{ runner.temp }}/wsl
+      - name: Complete the Windows payload and check the WSL child's libraries
         run: |
           tar -xf "$RUNNER_TEMP/linux-payload/linux-payload-x86_64.tar" -C "$RUNNER_TEMP/payload" ./mcbench-build-child
-          test -s "$RUNNER_TEMP/payload/mcbench-build-child"
+          native/packaging/check-wsl-child.sh "$RUNNER_TEMP/payload/mcbench-build-child" "$RUNNER_TEMP/wsl/userland.tar"
           chmod 755 "$RUNNER_TEMP/payload/mcbench-lite.exe" "$RUNNER_TEMP/payload/mcbench-build-child"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

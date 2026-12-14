@@ -215,25 +215,9 @@ check() {
     fi
   done < <(grep -v '^#' "$LOCK")
   [ "$differ" = 0 ] || die "the assets above that differ are not the tracked lock's; native/packaging/sandbox-assets.md says when the lock is regenerated"
-  [ -z "$CHILD" ] || child_needs
-}
-
-# --child: every shared object the build child names is in the x86_64 guest
-# base's userland (its library folder, or the loader's own path), read from
-# the userland's file list (extracting it needs root for its device nodes).
-child_needs() {
-  command -v readelf > /dev/null || die "--child needs readelf (binutils)"
-  local listing missing="" name
-  listing=$(tar -tf "$OUT/work/guest/mcbench-sandbox-guest-x86_64/userland.tar" | sed 's#^\./##')
-  for name in $(readelf -d "$CHILD" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p'); do
-    if printf '%s\n' "$listing" | grep -qx -e "usr/lib/x86_64-linux-gnu/$name" -e "usr/lib64/$name"; then
-      echo "$name: in the x86_64 guest base"
-    else
-      echo "$name: MISSING from the x86_64 guest base"
-      missing="$missing $name"
-    fi
-  done
-  [ -z "$missing" ] || die "the build child $CHILD names shared objects the x86_64 guest base lacks:$missing (the WSL distro could not load it)"
+  if [ -n "$CHILD" ]; then
+    "$REPO/native/packaging/check-wsl-child.sh" "$CHILD" "$OUT/work/guest/mcbench-sandbox-guest-x86_64/userland.tar"
+  fi
 }
 
 fetch() {

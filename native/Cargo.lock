@@ -3294,7 +3294,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-agent"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3313,7 +3313,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-build"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "async-trait",
  "flate2",
@@ -3363,7 +3363,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-engine"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "libc",
  "mcbench-core",
@@ -3377,7 +3377,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-headless"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "async-trait",
  "crc32fast",
@@ -3404,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-json"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3413,7 +3413,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-lite"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-providers"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-relay"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "libc",
  "tokio",
@@ -3484,7 +3484,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-render"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "objc2-core-foundation",
  "objc2-core-video",
@@ -3499,7 +3499,7 @@ version = "0.1.0"
 
 [[package]]
 name = "mcbench-sandbox"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "async-trait",
  "block2 0.6.2",
@@ -3523,7 +3523,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-setup"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "base64 0.23.1",
  "crc32fast",
@@ -3549,11 +3549,11 @@ dependencies = [
 
 [[package]]
 name = "mcbench-spawn"
-version = "2.2.0"
+version = "2.2.1"
 
 [[package]]
 name = "mcbench-store"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -3571,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-tools"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3605,7 +3605,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-ui"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "accesskit_consumer",
  "backtrace",
@@ -3635,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-updater"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "flate2",
  "libc",
@@ -3655,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "mcbench-world"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "flate2",
  "indexmap",

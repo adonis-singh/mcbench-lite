@@ -1,4 +1,4 @@
-## mcbench-lite 2.2.0
+## mcbench-lite 2.2.1
 
 Fly to a spot in Spectator mode and switch to Player to interact with the build. You keep your position and viewing direction. Player starts in flight so you stay at the same height.
 
@@ -16,4 +16,4 @@ CLI updates need no restart. If you also update mcbench-lite, the app restarts a
 
 [Download mcbench-lite for macOS, Windows or Linux](https://adonis-singh.github.io/mcbench-lite/)
 
-[Sandbox downloads and corresponding sources](https://github.com/adonis-singh/mcbench-lite/releases/tag/sandbox-assets-a92d6fa59b8ed800)
+[Sandbox downloads and corresponding sources](https://github.com/adonis-singh/mcbench-lite/releases/tag/sandbox-assets-7aa46fd88aee2014)
