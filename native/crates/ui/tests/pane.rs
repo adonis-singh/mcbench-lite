@@ -525,12 +525,27 @@ fn player_mode_stands_beside_the_build_and_sends_its_keys(cx: &mut gpui::TestApp
             s.world().read(cx).state().map(|s| s.player) == Some(mcbench_ui::PlayerState::Standing)
         })
     });
-    assert!(o.has(Role::Status, live::HINT_FREE));
+    // Unlocked player mode never shows a "Click to look around" hint pill.
+    assert!(!o.has(Role::Status, "Click to look around"));
+    assert!(!o.has(Role::Status, live::HINT_TAKEN));
     let at = o.centre();
     o.vcx
         .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
     o.vcx
         .simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    o.settle();
+    assert!(o.has(Role::Status, live::HINT_TAKEN));
+    // Toggling viewer controls off hides the keybind hint even while locked.
+    o.shell.entity.update(o.vcx, |s, cx| {
+        s.world()
+            .update(cx, |p, cx| p.set_viewer_controls(false, cx))
+    });
+    o.settle();
+    assert!(!o.has(Role::Status, live::HINT_TAKEN));
+    o.shell.entity.update(o.vcx, |s, cx| {
+        s.world()
+            .update(cx, |p, cx| p.set_viewer_controls(true, cx))
+    });
     o.settle();
     assert!(o.has(Role::Status, live::HINT_TAKEN));
     assert!(
@@ -560,7 +575,7 @@ fn player_mode_stands_beside_the_build_and_sends_its_keys(cx: &mut gpui::TestApp
     o.vcx.deactivate_window();
     o.settle();
     assert!(!o.vcx.update(|window, _| window.pointer_locked()));
-    assert!(o.has(Role::Status, live::HINT_FREE));
+    assert!(!o.has(Role::Status, live::HINT_TAKEN));
     o.vcx.update(|window, _| window.activate_window());
     o.settle();
     let at = o.centre();
@@ -580,7 +595,7 @@ fn player_mode_stands_beside_the_build_and_sends_its_keys(cx: &mut gpui::TestApp
         "Escape gives the pointer back"
     );
     assert!(
-        o.has(Role::Status, live::HINT_FREE),
+        !o.has(Role::Status, live::HINT_TAKEN),
         "focus {focus:?}, log {:?}",
         log_lines(&o.shell.log)
             .iter()
@@ -606,7 +621,11 @@ fn a_schematic_is_saved_where_the_saver_says_and_announced(cx: &mut gpui::TestAp
         LiveFailures::default(),
     );
     o.painted();
-    o.press(Role::Button, live::DOWNLOAD);
+    // Schematic download moved from the viewer bar into the Share panel.
+    assert!(!o.has(Role::Button, live::DOWNLOAD));
+    assert!(!o.has(Role::Button, live::EXPORT));
+    o.press(Role::Button, "Share");
+    o.press(Role::Button, "Download .schem");
     o.until("saved", |o| {
         o.polite()
             .is_some_and(|t| t.starts_with("Saved ") && t.ends_with(".schem"))
@@ -1416,7 +1435,10 @@ fn a_world_is_exported_as_a_zip_and_announced(cx: &mut gpui::TestAppContext) {
         LiveFailures::default(),
     );
     o.painted();
-    o.press(Role::Button, live::EXPORT);
+    // World export moved from the viewer bar into the Share panel.
+    assert!(!o.has(Role::Button, live::EXPORT));
+    o.press(Role::Button, "Share");
+    o.press(Role::Button, "Export Minecraft world");
     o.until("saved", |o| {
         o.polite()
             .is_some_and(|t| t.starts_with("Saved ") && t.ends_with(".zip"))
@@ -1795,5 +1817,189 @@ fn locked_look_a_refused_lock_shows_the_note(cx: &mut gpui::TestAppContext) {
         Role::Status,
         "The pointer could not be taken: no pointer here"
     ));
+    o.pane.stop();
+}
+
+#[gpui::test]
+fn double_click_over_a_block_toggles_fullscreen_even_after_click_one_marks_it(
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut o = open(
+        cx,
+        "pane-double-marked",
+        Behaviour::default(),
+        LiveFailures::default(),
+    );
+    o.painted();
+    let full = |o: &mut Open| {
+        o.shell
+            .entity
+            .update(o.vcx, |s, cx| s.world().read(cx).full())
+    };
+    assert!(!full(&mut o));
+    let at = o.centre();
+    // Click 1 completes its pick and renders the Block popup before Click 2 arrives.
+    o.vcx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    o.vcx.simulate_event(gpui::MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    o.until("marked popup rendered", |o| {
+        o.pane.overlays_now().marked.is_some()
+            && nodes(&tree(o.vcx))
+                .iter()
+                .any(|n| n.label().is_some_and(|l| l.starts_with("Block: x")))
+    });
+    // Click 2 at the exact same spot still hits live-pane, clears the popup, and fills.
+    o.vcx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    o.vcx.simulate_event(gpui::MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+    });
+    o.settle();
+    assert!(full(&mut o), "double-click entered fullscreen");
+    assert!(
+        o.pane.overlays_now().marked.is_none(),
+        "double-click cleared Click 1's marked block"
+    );
+    o.pane.stop();
+}
+
+#[gpui::test]
+fn double_click_in_spectator_toggles_fullscreen_without_locking_pointer(
+    cx: &mut gpui::TestAppContext,
+) {
+    use mcbench_ui::CameraMode;
+    let mut o = open(
+        cx,
+        "pane-spectator-double",
+        Behaviour::default(),
+        LiveFailures::default(),
+    );
+    o.painted();
+    into_mode(&mut o, live::SPECTATOR, CameraMode::Spectator);
+    let full = |o: &mut Open| {
+        o.shell
+            .entity
+            .update(o.vcx, |s, cx| s.world().read(cx).full())
+    };
+    let at = o.centre();
+    // Click 1 in spectator locks the pointer on mouse up; Click 2 toggles
+    // fullscreen and releases that lock cleanly.
+    o.vcx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    o.vcx.simulate_event(gpui::MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    o.settle();
+    assert!(pointer_locked(&mut o));
+    o.vcx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    o.vcx.simulate_event(gpui::MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+    });
+    o.settle();
+    assert!(full(&mut o), "entered fullscreen in spectator");
+    assert!(
+        !pointer_locked(&mut o),
+        "double-click did not leave the pointer secretly locked"
+    );
+    // One Escape leaves fullscreen immediately.
+    o.vcx.simulate_keystrokes("escape");
+    o.settle();
+    assert!(!full(&mut o), "single Escape exited fullscreen");
+    o.pane.stop();
+}
+
+#[gpui::test]
+fn crosshair_shows_only_in_player_mode_and_locked_clicks_stay_fullscreen(
+    cx: &mut gpui::TestAppContext,
+) {
+    use mcbench_ui::CameraMode;
+    let mut o = open(
+        cx,
+        "pane-crosshair-player",
+        Behaviour::default(),
+        LiveFailures::default(),
+    );
+    o.painted();
+    assert!(!drawn(&mut o, "live-crosshair"), "none in perspective");
+    into_mode(&mut o, live::FLAT, CameraMode::Flat);
+    assert!(!drawn(&mut o, "live-crosshair"), "none in flat");
+    into_mode(&mut o, live::SPECTATOR, CameraMode::Spectator);
+    assert!(!drawn(&mut o, "live-crosshair"), "none in spectator");
+    // Moving with WASD in spectator shows no crosshair or dot.
+    o.vcx.simulate_keystrokes("w");
+    o.settle();
+    assert!(!drawn(&mut o, "live-crosshair"));
+    // Player mode shows the Minecraft crosshair.
+    o.press(Role::Button, live::FILL);
+    standing(&mut o);
+    o.settle();
+    assert!(drawn(&mut o, "live-crosshair"), "shown in player mode");
+    // Click once to lock; subsequent rapid clicks while already locked do not
+    // exit fullscreen.
+    click_world(&mut o);
+    assert!(pointer_locked(&mut o));
+    let at = o.centre();
+    o.vcx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    o.vcx.simulate_event(gpui::MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    o.vcx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    o.settle();
+    assert!(
+        o.shell
+            .entity
+            .update(o.vcx, |s, cx| s.world().read(cx).full()),
+        "locked double-click while playing does not exit fullscreen"
+    );
     o.pane.stop();
 }

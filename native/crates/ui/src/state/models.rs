@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use crate::{Auth, ModelFacts, ModelInfo, Provider};
+use crate::{ModelFacts, ModelInfo, Provider};
 
 /// `usable` (`settings-panel.mjs`): connected and enabled.
 pub fn usable(provider: &Provider) -> bool {
@@ -39,42 +39,31 @@ pub enum Catalogue {
 pub struct RailEntry {
     /// The provider's key.
     pub id: String,
-    /// Its title, which is its accessible name: the label, what a harness
-    /// is, and why it is disabled.
+    /// Its title, which is its accessible name: the label and what a harness is.
     pub title: String,
-    /// Disabled: enabled in Settings but not connected.
-    pub disabled: bool,
     /// A harness (the `›_` badge).
     pub harness: bool,
-    /// The `Harnesses` divider is drawn before it (the first harness).
+    /// The `Harnesses` divider is drawn before it (the first harness after
+    /// API providers).
     pub divider_before: bool,
 }
 
 /// The rail's harness text, after the label.
 pub const HARNESS: &str = " harness: its own agent loop with mcbench tools attached";
 
-/// The rail: every provider enabled in Settings, in the core's order (the
-/// ones turned off are not on it), the divider before the first harness.
+/// The rail: every usable (connected and enabled) provider, in the core's
+/// order, with the divider before the first harness when API providers
+/// precede it.
 pub fn rail(providers: &[Provider]) -> Vec<RailEntry> {
-    let enabled: Vec<&Provider> = providers.iter().filter(|p| p.enabled).collect();
-    enabled
+    let active: Vec<&Provider> = providers.iter().filter(|p| usable(p)).collect();
+    active
         .iter()
         .enumerate()
-        .map(|(index, p)| {
-            let why = if p.connected {
-                ""
-            } else if p.auth == Auth::CliLogin {
-                " \u{2014} CLI not signed in"
-            } else {
-                " \u{2014} not configured"
-            };
-            RailEntry {
-                id: p.id.clone(),
-                title: format!("{}{}{why}", p.label, if p.harness { HARNESS } else { "" }),
-                disabled: !usable(p),
-                harness: p.harness,
-                divider_before: p.harness && !(index > 0 && enabled[index - 1].harness),
-            }
+        .map(|(index, p)| RailEntry {
+            id: p.id.clone(),
+            title: format!("{}{}", p.label, if p.harness { HARNESS } else { "" }),
+            harness: p.harness,
+            divider_before: p.harness && index > 0 && !active[index - 1].harness,
         })
         .collect()
 }
@@ -410,6 +399,7 @@ pub const EFFORT_LABEL: &str = "Reasoning effort";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Auth;
 
     fn p(
         id: &str,
@@ -471,6 +461,14 @@ mod tests {
                 Auth::CliLogin,
             ),
             p("codex-cli", "Codex CLI", false, true, true, Auth::CliLogin),
+            p(
+                "antigravity",
+                "Antigravity CLI",
+                false,
+                true,
+                true,
+                Auth::CliLogin,
+            ),
         ]
     }
 
@@ -479,24 +477,33 @@ mod tests {
     }
 
     #[test]
-    fn the_rail_lists_enabled_providers_with_their_titles_and_the_divider() {
-        let rail = rail(&providers());
-        let titles: Vec<&str> = rail.iter().map(|r| r.title.as_str()).collect();
+    fn the_rail_lists_usable_providers_with_their_titles_and_the_divider() {
+        let entries = rail(&providers());
+        let titles: Vec<&str> = entries.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(
             titles,
             [
                 "OpenRouter",
-                "OpenAI \u{2014} not configured",
-                "ChatGPT \u{2014} CLI not signed in",
                 "Anthropic",
                 "Claude Code harness: its own agent loop with mcbench tools attached",
-                "Codex CLI harness: its own agent loop with mcbench tools attached \u{2014} CLI not signed in",
             ]
         );
-        let disabled: Vec<bool> = rail.iter().map(|r| r.disabled).collect();
-        assert_eq!(disabled, [false, true, true, false, false, true]);
-        let dividers: Vec<bool> = rail.iter().map(|r| r.divider_before).collect();
-        assert_eq!(dividers, [false, false, false, false, true, false]);
+        let dividers: Vec<bool> = entries.iter().map(|r| r.divider_before).collect();
+        assert_eq!(dividers, [false, false, true]);
+
+        // When only harnesses are configured, no leading divider appears.
+        let harnesses_only: Vec<Provider> = providers()
+            .into_iter()
+            .filter(|p| p.harness)
+            .map(|p| Provider {
+                connected: true,
+                enabled: true,
+                ..p
+            })
+            .collect();
+        let harness_rail = rail(&harnesses_only);
+        assert_eq!(harness_rail.len(), 3);
+        assert!(harness_rail.iter().all(|r| !r.divider_before));
     }
 
     #[test]

@@ -178,9 +178,8 @@ impl Pos {
 impl std::hash::Hash for Pos {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_i32(self.x());
-        state.write_i32(self.y());
-        state.write_i32(self.z());
+        state.write_u64(self.xz);
+        state.write_i32(self.y);
     }
 }
 

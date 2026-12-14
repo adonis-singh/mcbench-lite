@@ -44,6 +44,7 @@ const DIRECTIONS: [AxisDirection; 6] = [
     AxisDirection { x: 0, y: 1, z: 0, nms: 1 },
     AxisDirection { x: 0, y: -1, z: 0, nms: 0 },
 ];
+const LOCAL_DELTAS: [isize; 6] = [1, -1, 16, -16, 256, -256];
 const ONLY_HORIZONTAL: [usize; 4] = [0, 1, 2, 3];
 const POSITIVE_Y: usize = 4;
 const NEGATIVE_Y: usize = 5;
@@ -126,6 +127,34 @@ enum NibRef {
     Temp(u32),
 }
 
+pub struct RunScratch {
+    section_cache: Vec<*const [State; 4096]>,
+    nibble_cache: Vec<NibRef>,
+    temps: Vec<Nibble>,
+    temp_indices: Vec<usize>,
+    increase_queue: Vec<u64>,
+    decrease_queue: Vec<u64>,
+    null_propagation_check: Vec<bool>,
+    height_map_block_change: [i32; 256],
+    fast: Vec<Cell>,
+}
+
+impl RunScratch {
+    pub fn new() -> RunScratch {
+        RunScratch {
+            section_cache: vec![std::ptr::null(); CACHE_LEN],
+            nibble_cache: vec![NibRef::None; CACHE_LEN],
+            temps: Vec::new(),
+            temp_indices: Vec::new(),
+            increase_queue: vec![0; 4096],
+            decrease_queue: vec![0; 4096],
+            null_propagation_check: vec![false; LIGHT_SECTIONS],
+            height_map_block_change: [i32::MIN; 256],
+            fast: vec![Cell::ABSENT; CACHE_LEN],
+        }
+    }
+}
+
 pub struct Run<'a> {
     reg: &'a Registry,
     world: &'a World,
@@ -134,9 +163,8 @@ pub struct Run<'a> {
     keys: [i64; 25],
     slots: [Option<ChunkLight>; 25],
     chunk_in_cache: [bool; 25],
-    section_cache: Vec<Option<&'a [State; 4096]>>,
-    nibble_cache: Vec<NibRef>,
-    temps: Vec<Nibble>,
+    loaded_inner: [usize; 9],
+    loaded_inner_len: usize,
     encode_offset_x: i32,
     encode_offset_y: i32,
     encode_offset_z: i32,
@@ -146,20 +174,15 @@ pub struct Run<'a> {
     chunk_offset_z: i32,
     chunk_index_offset: i32,
     chunk_section_index_offset: i32,
-    increase_queue: Vec<u64>,
     increase_len: usize,
-    decrease_queue: Vec<u64>,
     decrease_len: usize,
     delayed_center: [i32; 256],
     delayed_neighbour: [i32; 256],
-    null_propagation_check: Vec<bool>,
-    height_map_block_change: [i32; 256],
-    // The caches' bytes for the propagation loops (fast_table).
-    fast: Vec<Cell>,
+    s: &'a mut RunScratch,
 }
 
 impl<'a> Run<'a> {
-    pub fn new(reg: &'a Registry, world: &'a World, sky: bool) -> Run<'a> {
+    pub fn new(reg: &'a Registry, world: &'a World, sky: bool, s: &'a mut RunScratch) -> Run<'a> {
         Run {
             reg,
             world,
@@ -168,9 +191,8 @@ impl<'a> Run<'a> {
             keys: [0; 25],
             slots: std::array::from_fn(|_| None),
             chunk_in_cache: [false; 25],
-            section_cache: vec![None; CACHE_LEN],
-            nibble_cache: vec![NibRef::None; CACHE_LEN],
-            temps: Vec::new(),
+            loaded_inner: [0; 9],
+            loaded_inner_len: 0,
             encode_offset_x: 0,
             encode_offset_y: 0,
             encode_offset_z: 0,
@@ -180,22 +202,18 @@ impl<'a> Run<'a> {
             chunk_offset_z: 0,
             chunk_index_offset: 0,
             chunk_section_index_offset: 0,
-            increase_queue: vec![0; 4096],
             increase_len: 0,
-            decrease_queue: vec![0; 4096],
             decrease_len: 0,
             delayed_center: [0; 256],
             delayed_neighbour: [0; 256],
-            null_propagation_check: vec![false; LIGHT_SECTIONS],
-            height_map_block_change: [i32::MIN; 256],
-            fast: vec![Cell::ABSENT; CACHE_LEN],
+            s,
         }
     }
 
     // Between runs an engine holds no queued light and no caches.
     pub fn assert_idle(&self) {
         assert!(self.increase_len == 0 && self.decrease_len == 0, "light queued past the end of a run");
-        assert!(!self.chunk_in_cache.iter().any(|&cached| cached) && self.temps.is_empty(), "caches held past the end of a run");
+        assert!(!self.chunk_in_cache.iter().any(|&cached| cached) && self.s.temps.is_empty(), "caches held past the end of a run");
     }
 
     // --- Caches (StarLightEngine) ---
@@ -256,18 +274,29 @@ impl<'a> Run<'a> {
     // setBlocksForChunkInCache: sections that hold only air are as good as none.
     fn set_blocks_for_chunk_in_cache(&mut self, chunk_x: i32, chunk_z: i32) {
         let chunk = self.world.chunk(crate::dir::chunk_key(chunk_x, chunk_z));
-        for cy in MIN_LIGHT..=MAX_LIGHT {
-            let section = if cy >= MIN_SECTION && cy <= MAX_SECTION { chunk.sections[(cy - MIN_SECTION) as usize].as_ref() } else { None };
-            let section = section.filter(|section| section.non_air != 0).map(|section| &*section.blocks);
-            let at = chunk_x + 5 * chunk_z + 25 * cy + self.chunk_section_index_offset;
-            self.section_cache[at as usize] = section;
+        let slot = self.slot_of(chunk_x, chunk_z);
+        for layer in 0..LIGHT_SECTIONS {
+            let cy = MIN_LIGHT + layer as i32;
+            let ptr = if cy >= MIN_SECTION && cy <= MAX_SECTION {
+                chunk.sections[(cy - MIN_SECTION) as usize]
+                    .as_ref()
+                    .filter(|section| section.non_air != 0)
+                    .map_or(std::ptr::null(), |section| &*section.blocks as *const [State; 4096])
+            } else {
+                std::ptr::null()
+            };
+            let at = slot + 25 * (layer + 1);
+            self.s.section_cache[at] = ptr;
         }
     }
 
     fn set_nibbles_for_chunk_in_cache(&mut self, chunk_x: i32, chunk_z: i32) {
-        for cy in MIN_LIGHT..=MAX_LIGHT {
-            let at = chunk_x + 5 * chunk_z + 25 * cy + self.chunk_section_index_offset;
-            self.nibble_cache[at as usize] = NibRef::Real { slot: self.slot_of(chunk_x, chunk_z) as u8, layer: (cy - MIN_LIGHT) as u8 };
+        let slot = self.slot_of(chunk_x, chunk_z);
+        self.loaded_inner[self.loaded_inner_len] = slot;
+        self.loaded_inner_len += 1;
+        for layer in 0..LIGHT_SECTIONS {
+            let at = slot + 25 * (layer + 1);
+            self.s.nibble_cache[at] = NibRef::Real { slot: slot as u8, layer: layer as u8 };
         }
     }
 
@@ -279,26 +308,39 @@ impl<'a> Run<'a> {
             }
         }
         self.chunk_in_cache = [false; 25];
-        self.section_cache.fill(None);
-        self.nibble_cache.fill(NibRef::None);
-        self.temps.clear();
+        for i in 0..self.loaded_inner_len {
+            let slot = self.loaded_inner[i];
+            for layer in 0..LIGHT_SECTIONS {
+                let at = slot + 25 * (layer + 1);
+                self.s.section_cache[at] = std::ptr::null();
+                self.s.nibble_cache[at] = NibRef::None;
+                self.s.fast[at] = Cell::ABSENT;
+            }
+        }
+        self.loaded_inner_len = 0;
+        for &at in &self.s.temp_indices {
+            self.s.nibble_cache[at] = NibRef::None;
+            self.s.fast[at] = Cell::ABSENT;
+        }
+        self.s.temp_indices.clear();
+        self.s.temps.clear();
     }
 
     #[inline]
     fn nib(&self, index: usize) -> Option<&Nibble> {
-        match self.nibble_cache[index] {
+        match self.s.nibble_cache[index] {
             NibRef::None => None,
             NibRef::Real { slot, layer } => Some(&self.slots[slot as usize].as_ref().expect("the chunk of a cached nibble").layer(self.sky)[layer as usize]),
-            NibRef::Temp(at) => Some(&self.temps[at as usize]),
+            NibRef::Temp(at) => Some(&self.s.temps[at as usize]),
         }
     }
 
     #[inline]
     fn nib_mut(&mut self, index: usize) -> Option<&mut Nibble> {
-        match self.nibble_cache[index] {
+        match self.s.nibble_cache[index] {
             NibRef::None => None,
             NibRef::Real { slot, layer } => Some(&mut self.slots[slot as usize].as_mut().expect("the chunk of a cached nibble").layer_mut(self.sky)[layer as usize]),
-            NibRef::Temp(at) => Some(&mut self.temps[at as usize]),
+            NibRef::Temp(at) => Some(&mut self.s.temps[at as usize]),
         }
     }
 
@@ -307,18 +349,58 @@ impl<'a> Run<'a> {
         (chunk_x + 5 * chunk_z + 25 * chunk_y + self.chunk_section_index_offset) as usize
     }
 
+    // Disjoint single-element borrow of the cached nibble at `index`,
+    // without forming `&mut [Nibble]` over sibling nibbles whose working-array
+    // pointers live in `cells`.
+    #[inline]
+    fn nib_mut_disjoint(&mut self, index: usize) -> Option<&mut Nibble> {
+        match self.s.nibble_cache[index] {
+            NibRef::None => None,
+            NibRef::Real { slot, layer } => {
+                let vec = self.slots[slot as usize].as_mut().expect("the chunk of a cached nibble").layer_mut(self.sky);
+                let idx = layer as usize;
+                assert!(idx < vec.len());
+                // SAFETY: `idx < vec.len()`, and only this single element is borrowed.
+                Some(unsafe { &mut *vec.as_mut_ptr().add(idx) })
+            }
+            NibRef::Temp(at) => {
+                let idx = at as usize;
+                assert!(idx < self.s.temps.len());
+                // SAFETY: `idx < self.s.temps.len()`, and only this single element is borrowed.
+                Some(unsafe { &mut *self.s.temps.as_mut_ptr().add(idx) })
+            }
+        }
+    }
+
     // The caches' bytes, for a propagation loop: the loops change nothing of
     // a nibble but its values (fast_set) and nothing of the caches, so the
     // pointers stay valid until the loop ends. The table goes back into the
     // run after.
     fn fast_table(&mut self) -> Vec<Cell> {
-        let mut cells = std::mem::take(&mut self.fast);
-        for index in 0..CACHE_LEN {
-            cells[index] = match self.nibble_cache[index] {
+        let mut cells = std::mem::take(&mut self.s.fast);
+        for i in 0..self.loaded_inner_len {
+            let slot = self.loaded_inner[i];
+            for layer in 0..LIGHT_SECTIONS {
+                let index = slot + 25 * (layer + 1);
+                cells[index] = match self.s.nibble_cache[index] {
+                    NibRef::None => Cell::ABSENT,
+                    _ => {
+                        let (read, write) = self.nib_mut_disjoint(index).expect("a cached nibble").bytes();
+                        let sec_ptr = self.s.section_cache[index];
+                        let blocks = if sec_ptr.is_null() { AIR.as_ptr() } else { sec_ptr.cast::<State>() };
+                        Cell { read: if read.is_null() { ZERO_NIBBLE.as_ptr() } else { read }, write, blocks }
+                    }
+                };
+            }
+        }
+        for ti in 0..self.s.temp_indices.len() {
+            let index = self.s.temp_indices[ti];
+            cells[index] = match self.s.nibble_cache[index] {
                 NibRef::None => Cell::ABSENT,
                 _ => {
-                    let (read, write) = self.nib_mut(index).expect("a cached nibble").bytes();
-                    let blocks = self.section_cache[index].map_or(AIR.as_ptr(), |blocks| blocks.as_ptr());
+                    let (read, write) = self.nib_mut_disjoint(index).expect("a cached nibble").bytes();
+                    let sec_ptr = self.s.section_cache[index];
+                    let blocks = if sec_ptr.is_null() { AIR.as_ptr() } else { sec_ptr.cast::<State>() };
                     Cell { read: if read.is_null() { ZERO_NIBBLE.as_ptr() } else { read }, write, blocks }
                 }
             };
@@ -330,7 +412,7 @@ impl<'a> Run<'a> {
     // working array is its own, else by set, which makes it so.
     #[inline(always)]
     fn fast_set(&mut self, cells: &mut [Cell], index: usize, local: usize, value: i32) {
-        let cell = cells[index];
+        let cell = unsafe { *cells.get_unchecked(index) };
         if !cell.write.is_null() {
             let shift = (local & 1) << 2;
             // SAFETY: `write` points at the nibble's own SIZE-byte working array (Nibble::bytes), local < 4096.
@@ -347,7 +429,7 @@ impl<'a> Run<'a> {
     #[cold]
     #[inline(never)]
     fn first_set(&mut self, cells: &mut [Cell], index: usize, local: usize, value: i32) {
-        let nibble = self.nib_mut(index).expect("a cached nibble");
+        let nibble = self.nib_mut_disjoint(index).expect("a cached nibble");
         nibble.set(local, value);
         let (read, write) = nibble.bytes();
         cells[index].read = read;
@@ -356,7 +438,19 @@ impl<'a> Run<'a> {
 
     // updateVisible: every nibble the run changed is made visible.
     fn update_visible(&mut self) {
-        for index in 0..self.nibble_cache.len() {
+        for i in 0..self.loaded_inner_len {
+            let slot = self.loaded_inner[i];
+            for layer in 0..LIGHT_SECTIONS {
+                let index = slot + 25 * (layer + 1);
+                if let Some(nibble) = self.nib_mut(index) {
+                    if nibble.is_dirty() {
+                        nibble.update_visible();
+                    }
+                }
+            }
+        }
+        for ti in 0..self.s.temp_indices.len() {
+            let index = self.s.temp_indices[ti];
             if let Some(nibble) = self.nib_mut(index) {
                 if nibble.is_dirty() {
                     nibble.update_visible();
@@ -372,22 +466,31 @@ impl<'a> Run<'a> {
     #[inline]
     fn block_state(&self, world_x: i32, world_y: i32, world_z: i32) -> State {
         let index = (world_x >> 4) + 5 * (world_z >> 4) + 25 * (world_y >> 4) + self.chunk_section_index_offset;
-        match self.section_cache[index as usize] {
-            Some(blocks) => blocks[((world_y & 15) << 8 | (world_z & 15) << 4 | world_x & 15) as usize],
-            None => 0,
+        let ptr = self.s.section_cache[index as usize];
+        if ptr.is_null() {
+            0
+        } else {
+            unsafe { (*ptr)[((world_y & 15) << 8 | (world_z & 15) << 4 | world_x & 15) as usize] }
         }
     }
 
     #[inline]
     fn block_state_at(&self, section_index: i32, local_index: i32) -> State {
-        match self.section_cache[section_index as usize] {
-            Some(blocks) => blocks[local_index as usize],
-            None => 0,
+        let ptr = self.s.section_cache[section_index as usize];
+        if ptr.is_null() {
+            0
+        } else {
+            unsafe { (*ptr)[local_index as usize] }
         }
     }
 
     fn chunk_section(&self, chunk_x: i32, chunk_y: i32, chunk_z: i32) -> Option<&'a [State; 4096]> {
-        self.section_cache[(chunk_x + 5 * chunk_z + 25 * chunk_y + self.chunk_section_index_offset) as usize]
+        let ptr = self.s.section_cache[(chunk_x + 5 * chunk_z + 25 * chunk_y + self.chunk_section_index_offset) as usize];
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &*ptr })
+        }
     }
 
     #[inline]
@@ -437,22 +540,24 @@ impl<'a> Run<'a> {
         }
         let index = self.nibble_index(chunk_x, chunk_y, chunk_z);
         if self.sky {
-            if matches!(self.nibble_cache[index], NibRef::None) {
+            if matches!(self.s.nibble_cache[index], NibRef::None) {
                 if !init_removed_nibbles {
                     panic!("java.lang.IllegalStateException");
                 }
-                self.temps.push(Nibble::new(true));
-                self.nibble_cache[index] = NibRef::Temp(self.temps.len() as u32 - 1);
+                self.s.temps.push(Nibble::new(true));
+                self.s.temp_indices.push(index);
+                self.s.nibble_cache[index] = NibRef::Temp(self.s.temps.len() as u32 - 1);
             }
             self.init_sky_nibble(index, chunk_x, chunk_y, chunk_z, extrude);
         } else {
-            match self.nibble_cache[index] {
+            match self.s.nibble_cache[index] {
                 NibRef::None => {
                     if !init_removed_nibbles {
                         panic!("java.lang.IllegalStateException");
                     }
-                    self.temps.push(Nibble::new(false));
-                    self.nibble_cache[index] = NibRef::Temp(self.temps.len() as u32 - 1);
+                    self.s.temps.push(Nibble::new(false));
+                    self.s.temp_indices.push(index);
+                    self.s.nibble_cache[index] = NibRef::Temp(self.s.temps.len() as u32 - 1);
                 }
                 _ => self.nib_mut(index).unwrap().set_non_null(),
             }
@@ -602,11 +707,11 @@ impl<'a> Run<'a> {
     pub fn blocks_changed_in_chunk(&mut self, lights: &mut FastMap<i64, ChunkLight>, chunk_x: i32, chunk_z: i32, pending: &mut Pending) {
         self.setup_caches(lights, chunk_x * 16 + 7, 128, chunk_z * 16 + 7, true, true);
         if self.chunk_in_cache(chunk_x, chunk_z) {
-            if pending.sections.iter().any(Option::is_some) {
+            if pending.has_section_changes {
                 self.handle_empty_section_changes(chunk_x, chunk_z, &mut pending.sections, false);
             }
             if !pending.positions.is_empty() {
-                self.propagate_block_changes(chunk_x, chunk_z, &pending.positions.to_vec());
+                self.propagate_block_changes(chunk_x, chunk_z, &pending.positions);
             }
             self.update_visible();
         }
@@ -746,29 +851,29 @@ impl<'a> Run<'a> {
     fn append_to_increase_queue(&mut self, value: u64) {
         let index = self.increase_len;
         self.increase_len += 1;
-        if index >= self.increase_queue.len() {
+        if index >= self.s.increase_queue.len() {
             self.resize_increase_queue();
         }
-        self.increase_queue[index] = value;
+        self.s.increase_queue[index] = value;
     }
 
     fn append_to_decrease_queue(&mut self, value: u64) {
         let index = self.decrease_len;
         self.decrease_len += 1;
-        if index >= self.decrease_queue.len() {
+        if index >= self.s.decrease_queue.len() {
             self.resize_decrease_queue();
         }
-        self.decrease_queue[index] = value;
+        self.s.decrease_queue[index] = value;
     }
 
     fn resize_increase_queue(&mut self) {
-        let len = self.increase_queue.len();
-        self.increase_queue.resize((len + (len >> 1)).max(4), 0);
+        let len = self.s.increase_queue.len();
+        self.s.increase_queue.resize((len + (len >> 1)).max(4), 0);
     }
 
     fn resize_decrease_queue(&mut self) {
-        let len = self.decrease_queue.len();
-        self.decrease_queue.resize((len + (len >> 1)).max(4), 0);
+        let len = self.s.decrease_queue.len();
+        self.s.decrease_queue.resize((len + (len >> 1)).max(4), 0);
     }
 
     // (long)(x + (z << 6) + (y << 12) + encodeOffset) & 268435455L
@@ -887,7 +992,7 @@ impl<'a> Run<'a> {
 
     fn check_chunk_edges(&mut self, chunk_x: i32, chunk_z: i32, from_section: i32, to_section: i32) {
         if self.sky {
-            self.null_propagation_check.fill(false);
+            self.s.null_propagation_check.fill(false);
             self.rewrite_nibble_cache_for_skylight();
             let mut y = to_section;
             while y >= from_section {
@@ -955,9 +1060,21 @@ impl<'a> Run<'a> {
     // without them has no shape of its own, which is what the other loop reads
     // as the face shape 0. The directions are visited in the same order.
     fn perform_light_increase(&mut self) {
+        if self.increase_len == 0 {
+            return;
+        }
+        let mut cells = self.fast_table();
+        self.perform_light_increase_with(&mut cells);
+        self.s.fast = cells;
+    }
+
+    fn perform_light_increase_with(&mut self, cells: &mut [Cell]) {
         let mut queue_read_index = 0usize;
         let mut queue_length = self.increase_len;
         self.increase_len = 0;
+        if queue_length == 0 {
+            return;
+        }
         let decode_offset_x = -self.encode_offset_x;
         let decode_offset_y = -self.encode_offset_y;
         let decode_offset_z = -self.encode_offset_z;
@@ -965,30 +1082,96 @@ impl<'a> Run<'a> {
         let section_offset = self.chunk_section_index_offset;
         let reg = self.reg;
         let occlusion = &reg.occlusion;
-        let mut cells = self.fast_table();
 
         while queue_read_index < queue_length {
-            let queue_value = self.increase_queue[queue_read_index];
+            let queue_value = unsafe { *self.s.increase_queue.get_unchecked(queue_read_index) };
             queue_read_index += 1;
             let low = queue_value as u32;
             let pos_x = (low & 63) as i32 + decode_offset_x;
             let pos_z = (low >> 6 & 63) as i32 + decode_offset_z;
             let pos_y = (low >> 12 & 65535) as i32 + decode_offset_y;
             let propagated_light_level = (queue_value >> 28 & 15) as i32;
+            let lx = pos_x & 15;
+            let ly = pos_y & 15;
+            let lz = pos_z & 15;
+            let from_index = cell_index(pos_x, pos_y, pos_z, section_offset);
+            let from_local = (lx | (lz << 4) | (ly << 8)) as usize;
+            let mut from_cell = unsafe { *cells.get_unchecked(from_index) };
             if queue_value & (FLAG_RECHECK_LEVEL | FLAG_WRITE_LEVEL) != 0 {
-                let index = cell_index(pos_x, pos_y, pos_z, section_offset);
-                let local = local_index(pos_x, pos_y, pos_z);
                 if queue_value & FLAG_RECHECK_LEVEL != 0 {
-                    if cells[index].level(local) != propagated_light_level {
+                    if from_cell.level(from_local) != propagated_light_level {
                         continue;
                     }
-                } else if cells[index].present() {
-                    self.fast_set(&mut cells, index, local, propagated_light_level);
+                } else if from_cell.present() {
+                    self.fast_set(cells, from_index, from_local, propagated_light_level);
+                    from_cell = unsafe { *cells.get_unchecked(from_index) };
                 }
             }
-            let from_block = if queue_value & FLAG_HAS_SIDED_TRANSPARENT_BLOCKS != 0 { self.block_state(pos_x, pos_y, pos_z) } else { 0 };
+            let from_block = if queue_value & FLAG_HAS_SIDED_TRANSPARENT_BLOCKS != 0 {
+                if from_cell.present() {
+                    from_cell.block(from_local)
+                } else {
+                    self.block_state(pos_x, pos_y, pos_z)
+                }
+            } else {
+                0
+            };
             let from_conditional = queue_value & FLAG_HAS_SIDED_TRANSPARENT_BLOCKS != 0 && self.conditional(from_block);
+            let max_cur = propagated_light_level - 1;
+            let interior = lx >= 1 && lx <= 14 && ly >= 1 && ly <= 14 && lz >= 1 && lz <= 14;
             let mut directions = queue_value >> 32 & 63;
+            if interior && !from_conditional {
+                if !from_cell.present() {
+                    continue;
+                }
+                while directions != 0 {
+                    let propagate = directions.trailing_zeros() as usize;
+                    directions &= directions - 1;
+                    let local = (from_local as isize + LOCAL_DELTAS[propagate]) as usize;
+                    let current_level = from_cell.get(local);
+                    if current_level >= max_cur {
+                        continue;
+                    }
+                    let block_state = from_cell.block(local);
+                    let info = reg.light_info(block_state);
+                    let mut flags = 0u64;
+                    if info & 256 != 0 {
+                        let culling_face = self.face(block_state, DIRECTIONS[propagate ^ 1].nms);
+                        if occlusion.occludes(0, culling_face) {
+                            continue;
+                        }
+                        flags |= FLAG_HAS_SIDED_TRANSPARENT_BLOCKS;
+                    }
+                    let target_level = propagated_light_level - ((info & 15) as i32).max(1);
+                    if target_level > current_level {
+                        if !from_cell.write.is_null() {
+                            let shift = (local & 1) << 2;
+                            unsafe {
+                                let at = from_cell.write.add(local >> 1);
+                                *at = (*at as u32 & (240 >> shift) | (target_level as u32) << shift) as u8;
+                            }
+                        } else {
+                            self.first_set(cells, from_index, local, target_level);
+                            from_cell = unsafe { *cells.get_unchecked(from_index) };
+                        }
+                        if target_level > 1 {
+                            if queue_length >= self.s.increase_queue.len() {
+                                self.resize_increase_queue();
+                            }
+                            let d = DIRECTIONS[propagate];
+                            unsafe {
+                                *self.s.increase_queue.get_unchecked_mut(queue_length) =
+                                    Self::encode(pos_x + d.x, pos_y + d.y, pos_z + d.z, encode_offset)
+                                        | ((target_level as u64) & 15) << 28
+                                        | but_opposite(propagate) << 32
+                                        | flags;
+                            }
+                            queue_length += 1;
+                        }
+                    }
+                }
+                continue;
+            }
             while directions != 0 {
                 let propagate = directions.trailing_zeros() as usize;
                 directions &= directions - 1;
@@ -1002,12 +1185,12 @@ impl<'a> Run<'a> {
                 let off_z = pos_z + d.z;
                 let index = cell_index(off_x, off_y, off_z, section_offset);
                 let local = local_index(off_x, off_y, off_z);
-                let cell = cells[index];
+                let cell = unsafe { *cells.get_unchecked(index) };
                 if !cell.present() {
                     continue;
                 }
                 let current_level = cell.get(local);
-                if current_level >= propagated_light_level - 1 {
+                if current_level >= max_cur {
                     continue;
                 }
                 let block_state = cell.block(local);
@@ -1022,18 +1205,23 @@ impl<'a> Run<'a> {
                 }
                 let target_level = propagated_light_level - ((info & 15) as i32).max(1);
                 if target_level > current_level {
-                    self.fast_set(&mut cells, index, local, target_level);
+                    self.fast_set(cells, index, local, target_level);
                     if target_level > 1 {
-                        if queue_length >= self.increase_queue.len() {
+                        if queue_length >= self.s.increase_queue.len() {
                             self.resize_increase_queue();
                         }
-                        self.increase_queue[queue_length] = Self::encode(off_x, off_y, off_z, encode_offset) | ((target_level as u64) & 15) << 28 | but_opposite(propagate) << 32 | flags;
+                        unsafe {
+                            *self.s.increase_queue.get_unchecked_mut(queue_length) =
+                                Self::encode(off_x, off_y, off_z, encode_offset)
+                                    | ((target_level as u64) & 15) << 28
+                                    | but_opposite(propagate) << 32
+                                    | flags;
+                        }
                         queue_length += 1;
                     }
                 }
             }
         }
-        self.fast = cells;
     }
 
     // performLightDecrease, in one loop as performLightIncrease is.
@@ -1042,6 +1230,12 @@ impl<'a> Run<'a> {
         let mut queue_length = self.decrease_len;
         self.decrease_len = 0;
         let mut increase_queue_length = self.increase_len;
+        if queue_length == 0 {
+            if increase_queue_length != 0 {
+                self.perform_light_increase();
+            }
+            return;
+        }
         let decode_offset_x = -self.encode_offset_x;
         let decode_offset_y = -self.encode_offset_y;
         let decode_offset_z = -self.encode_offset_z;
@@ -1053,16 +1247,114 @@ impl<'a> Run<'a> {
         let mut cells = self.fast_table();
 
         while queue_read_index < queue_length {
-            let queue_value = self.decrease_queue[queue_read_index];
+            let queue_value = unsafe { *self.s.decrease_queue.get_unchecked(queue_read_index) };
             queue_read_index += 1;
             let low = queue_value as u32;
             let pos_x = (low & 63) as i32 + decode_offset_x;
             let pos_z = (low >> 6 & 63) as i32 + decode_offset_z;
             let pos_y = (low >> 12 & 65535) as i32 + decode_offset_y;
             let propagated_light_level = (queue_value >> 28 & 15) as i32;
-            let from_block = if queue_value & FLAG_HAS_SIDED_TRANSPARENT_BLOCKS != 0 { self.block_state(pos_x, pos_y, pos_z) } else { 0 };
+            let lx = pos_x & 15;
+            let ly = pos_y & 15;
+            let lz = pos_z & 15;
+            let from_index = cell_index(pos_x, pos_y, pos_z, section_offset);
+            let from_local = (lx | (lz << 4) | (ly << 8)) as usize;
+            let mut from_cell = unsafe { *cells.get_unchecked(from_index) };
+            let from_block = if queue_value & FLAG_HAS_SIDED_TRANSPARENT_BLOCKS != 0 {
+                if from_cell.present() {
+                    from_cell.block(from_local)
+                } else {
+                    self.block_state(pos_x, pos_y, pos_z)
+                }
+            } else {
+                0
+            };
             let from_conditional = queue_value & FLAG_HAS_SIDED_TRANSPARENT_BLOCKS != 0 && self.conditional(from_block);
+            let interior = lx >= 1 && lx <= 14 && ly >= 1 && ly <= 14 && lz >= 1 && lz <= 14;
             let mut directions = queue_value >> 32 & 63;
+            if interior && !from_conditional {
+                if !from_cell.present() {
+                    continue;
+                }
+                while directions != 0 {
+                    let propagate = directions.trailing_zeros() as usize;
+                    directions &= directions - 1;
+                    let local = (from_local as isize + LOCAL_DELTAS[propagate]) as usize;
+                    let light_level = from_cell.get(local);
+                    if light_level == 0 {
+                        continue;
+                    }
+                    let block_state = from_cell.block(local);
+                    let info = reg.light_info(block_state);
+                    let mut flags = 0u64;
+                    if info & 256 != 0 {
+                        let culling_face = self.face(block_state, DIRECTIONS[propagate ^ 1].nms);
+                        if occlusion.occludes(0, culling_face) {
+                            continue;
+                        }
+                        flags |= FLAG_HAS_SIDED_TRANSPARENT_BLOCKS;
+                    }
+                    let d = DIRECTIONS[propagate];
+                    let off_x = pos_x + d.x;
+                    let off_y = pos_y + d.y;
+                    let off_z = pos_z + d.z;
+                    let target_level = (propagated_light_level - ((info & 15) as i32).max(1)).max(0);
+                    if light_level > target_level {
+                        if increase_queue_length >= self.s.increase_queue.len() {
+                            self.resize_increase_queue();
+                        }
+                        unsafe {
+                            *self.s.increase_queue.get_unchecked_mut(increase_queue_length) =
+                                Self::encode(off_x, off_y, off_z, encode_offset)
+                                    | ((light_level as u64) & 15) << 28
+                                    | 270582939648
+                                    | FLAG_RECHECK_LEVEL
+                                    | flags;
+                        }
+                        increase_queue_length += 1;
+                    } else {
+                        let emitted_light = (info >> 4 & 15) as i32 & emitted_mask;
+                        if emitted_light != 0 {
+                            if increase_queue_length >= self.s.increase_queue.len() {
+                                self.resize_increase_queue();
+                            }
+                            unsafe {
+                                *self.s.increase_queue.get_unchecked_mut(increase_queue_length) =
+                                    Self::encode(off_x, off_y, off_z, encode_offset)
+                                        | ((emitted_light as u64) & 15) << 28
+                                        | 270582939648
+                                        | flags
+                                        | FLAG_WRITE_LEVEL;
+                            }
+                            increase_queue_length += 1;
+                        }
+                        if !from_cell.write.is_null() {
+                            let shift = (local & 1) << 2;
+                            unsafe {
+                                let at = from_cell.write.add(local >> 1);
+                                *at = (*at as u32 & (240 >> shift)) as u8;
+                            }
+                        } else {
+                            self.first_set(&mut cells, from_index, local, 0);
+                            from_cell = unsafe { *cells.get_unchecked(from_index) };
+                        }
+                        if target_level > 0 {
+                            if queue_length >= self.s.decrease_queue.len() {
+                                self.resize_decrease_queue();
+                            }
+                            unsafe {
+                                *self.s.decrease_queue.get_unchecked_mut(queue_length) =
+                                    Self::encode(off_x, off_y, off_z, encode_offset)
+                                        | ((target_level as u64) & 15) << 28
+                                        | but_opposite(propagate) << 32
+                                        | flags;
+                            }
+                            queue_length += 1;
+                        }
+                    }
+                }
+                continue;
+            }
             while directions != 0 {
                 let propagate = directions.trailing_zeros() as usize;
                 directions &= directions - 1;
@@ -1076,7 +1368,7 @@ impl<'a> Run<'a> {
                 let off_z = pos_z + d.z;
                 let index = cell_index(off_x, off_y, off_z, section_offset);
                 let local = local_index(off_x, off_y, off_z);
-                let cell = cells[index];
+                let cell = unsafe { *cells.get_unchecked(index) };
                 if !cell.present() {
                     continue;
                 }
@@ -1096,34 +1388,56 @@ impl<'a> Run<'a> {
                 }
                 let target_level = (propagated_light_level - ((info & 15) as i32).max(1)).max(0);
                 if light_level > target_level {
-                    if increase_queue_length >= self.increase_queue.len() {
+                    if increase_queue_length >= self.s.increase_queue.len() {
                         self.resize_increase_queue();
                     }
-                    self.increase_queue[increase_queue_length] = Self::encode(off_x, off_y, off_z, encode_offset) | ((light_level as u64) & 15) << 28 | 270582939648 | FLAG_RECHECK_LEVEL | flags;
+                    unsafe {
+                        *self.s.increase_queue.get_unchecked_mut(increase_queue_length) =
+                            Self::encode(off_x, off_y, off_z, encode_offset)
+                                | ((light_level as u64) & 15) << 28
+                                | 270582939648
+                                | FLAG_RECHECK_LEVEL
+                                | flags;
+                    }
                     increase_queue_length += 1;
                 } else {
                     let emitted_light = (info >> 4 & 15) as i32 & emitted_mask;
                     if emitted_light != 0 {
-                        if increase_queue_length >= self.increase_queue.len() {
+                        if increase_queue_length >= self.s.increase_queue.len() {
                             self.resize_increase_queue();
                         }
-                        self.increase_queue[increase_queue_length] = Self::encode(off_x, off_y, off_z, encode_offset) | ((emitted_light as u64) & 15) << 28 | 270582939648 | flags | FLAG_WRITE_LEVEL;
+                        unsafe {
+                            *self.s.increase_queue.get_unchecked_mut(increase_queue_length) =
+                                Self::encode(off_x, off_y, off_z, encode_offset)
+                                    | ((emitted_light as u64) & 15) << 28
+                                    | 270582939648
+                                    | flags
+                                    | FLAG_WRITE_LEVEL;
+                        }
                         increase_queue_length += 1;
                     }
                     self.fast_set(&mut cells, index, local, 0);
                     if target_level > 0 {
-                        if queue_length >= self.decrease_queue.len() {
+                        if queue_length >= self.s.decrease_queue.len() {
                             self.resize_decrease_queue();
                         }
-                        self.decrease_queue[queue_length] = Self::encode(off_x, off_y, off_z, encode_offset) | ((target_level as u64) & 15) << 28 | but_opposite(propagate) << 32 | flags;
+                        unsafe {
+                            *self.s.decrease_queue.get_unchecked_mut(queue_length) =
+                                Self::encode(off_x, off_y, off_z, encode_offset)
+                                    | ((target_level as u64) & 15) << 28
+                                    | but_opposite(propagate) << 32
+                                    | flags;
+                        }
                         queue_length += 1;
                     }
                 }
             }
         }
-        self.fast = cells;
         self.increase_len = increase_queue_length;
-        self.perform_light_increase();
+        if increase_queue_length != 0 {
+            self.perform_light_increase_with(&mut cells);
+        }
+        self.s.fast = cells;
     }
 
     // --- BlockStarLightEngine ---
@@ -1227,20 +1541,33 @@ impl<'a> Run<'a> {
     // --- SkyStarLightEngine ---
 
     fn rewrite_nibble_cache_for_skylight(&mut self) {
-        for index in 0..self.nibble_cache.len() {
+        for i in 0..self.loaded_inner_len {
+            let slot = self.loaded_inner[i];
+            for layer in 0..LIGHT_SECTIONS {
+                let index = slot + 25 * (layer + 1);
+                if let Some(nibble) = self.nib(index) {
+                    if nibble.is_null_updating() {
+                        // Stop propagation in these areas.
+                        self.nib_mut(index).unwrap().update_visible();
+                        self.s.nibble_cache[index] = NibRef::None;
+                    }
+                }
+            }
+        }
+        for ti in 0..self.s.temp_indices.len() {
+            let index = self.s.temp_indices[ti];
             if let Some(nibble) = self.nib(index) {
                 if nibble.is_null_updating() {
-                    // Stop propagation in these areas.
                     self.nib_mut(index).unwrap().update_visible();
-                    self.nibble_cache[index] = NibRef::None;
+                    self.s.nibble_cache[index] = NibRef::None;
                 }
             }
         }
     }
 
     fn check_null_section(&mut self, chunk_x: i32, chunk_y: i32, chunk_z: i32, extrude_initialised: bool) -> bool {
-        if chunk_y >= MIN_LIGHT && chunk_y <= MAX_LIGHT && !self.null_propagation_check[(chunk_y - MIN_LIGHT) as usize] {
-            self.null_propagation_check[(chunk_y - MIN_LIGHT) as usize] = true;
+        if chunk_y >= MIN_LIGHT && chunk_y <= MAX_LIGHT && !self.s.null_propagation_check[(chunk_y - MIN_LIGHT) as usize] {
+            self.s.null_propagation_check[(chunk_y - MIN_LIGHT) as usize] = true;
             let mut need_init_neighbours = false;
             'find: for dz in -1..=1 {
                 for dx in -1..=1 {
@@ -1331,19 +1658,19 @@ impl<'a> Run<'a> {
 
     fn sky_propagate_block_changes(&mut self, chunk_x: i32, chunk_z: i32, positions: &[crate::dir::Pos]) {
         self.rewrite_nibble_cache_for_skylight();
-        self.null_propagation_check.fill(false);
+        self.s.null_propagation_check.fill(false);
         let height_map_offset = chunk_x * -16 + chunk_z * -256;
         for pos in positions {
             let index = (pos.x() + (pos.z() << 4) + height_map_offset) as usize;
-            let curr = self.height_map_block_change[index];
+            let curr = self.s.height_map_block_change[index];
             if pos.y() > curr {
-                self.height_map_block_change[index] = pos.y();
+                self.s.height_map_block_change[index] = pos.y();
             }
         }
         for index in 0..256usize {
-            let max_y = self.height_map_block_change[index];
+            let max_y = self.s.height_map_block_change[index];
             if max_y != i32::MIN {
-                self.height_map_block_change[index] = i32::MIN;
+                self.s.height_map_block_change[index] = i32::MIN;
                 let column_x = index as i32 & 15 | chunk_x << 4;
                 let column_z = (index as i32) >> 4 | chunk_z << 4;
                 let max_propagation_y = self.try_propagate_skylight(column_x, max_y, column_z, true, true);
@@ -1381,7 +1708,7 @@ impl<'a> Run<'a> {
 
     fn sky_light_chunk(&mut self, chunk_x: i32, chunk_z: i32, needs_edge_checks: bool) {
         self.rewrite_nibble_cache_for_skylight();
-        self.null_propagation_check.fill(false);
+        self.s.null_propagation_check.fill(false);
         let chunk = self.world.chunk(crate::dir::chunk_key(chunk_x, chunk_z));
         let mut highest_non_empty_section = MAX_SECTION;
         while highest_non_empty_section == MIN_SECTION - 1
@@ -1467,7 +1794,7 @@ impl<'a> Run<'a> {
         let decode_offset_y = -self.encode_offset_y;
         let decode_offset_z = -self.encode_offset_z;
         for i in 0..self.increase_len {
-            let value = self.increase_queue[i];
+            let value = self.s.increase_queue[i];
             let low = value as u32;
             let pos_x = (low & 63) as i32 + decode_offset_x;
             let pos_z = (low >> 6 & 63) as i32 + decode_offset_z;
@@ -1482,7 +1809,7 @@ impl<'a> Run<'a> {
         let decode_offset_y = -self.encode_offset_y;
         let decode_offset_z = -self.encode_offset_z;
         for i in 0..self.decrease_len {
-            let value = self.decrease_queue[i];
+            let value = self.s.decrease_queue[i];
             let low = value as u32;
             let pos_x = (low & 63) as i32 + decode_offset_x;
             let pos_z = (low >> 6 & 63) as i32 + decode_offset_z;

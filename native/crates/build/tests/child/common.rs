@@ -377,7 +377,7 @@ pub fn short(value: &Value) -> String {
 /// The golden cases run one at a time, after the others: the four that run
 /// into the 5 s limit by design (a busy loop each, whose result is the
 /// timeout however loaded the machine is) and the one other case over
-/// 150 ms in a release run on adipc and the Mac (adv-cpu-2e8, 156 to
+/// 150 ms in a release run on linux-host and the Mac (adv-cpu-2e8, 156 to
 /// 196 ms; 2026-11-17).
 const HEAVY: [&str; 5] = [
     "adv-loop",
@@ -389,7 +389,7 @@ const HEAVY: [&str; 5] = [
 
 /// The golden cases no always-run test runs, because their own time is a
 /// large share of the 5 s limit: `adv-cpu-objects` (1.0 to 1.4 s idle,
-/// 3.6 s on adipc with every core busy) and `adv-cpu-mc-set` (0.36 to
+/// 3.6 s on linux-host with every core busy) and `adv-cpu-mc-set` (0.36 to
 /// 0.40 s). The differential harness runs them (`examples/corpus.rs`);
 /// `adv-math-bits` (0.6 s) has its own test, [`math_test`], alone.
 const NOT_ALWAYS_RUN: [&str; 3] = ["adv-cpu-objects", "adv-cpu-mc-set", "adv-math-bits"];
@@ -681,9 +681,9 @@ pub fn math_fixed_test() -> Test {
 /// result, and asin's and acos's NaN results (inputs past ±1) come back as
 /// 0x7ff4000000000000 or 0x7ffc000000000000 depending on which tier ran the
 /// call, which changes from run to run under load (asin in Node 26.13.1 as
-/// in the child: 11 and 4 of 40 runs on adipc with every core busy,
+/// in the child: 11 and 4 of 40 runs on linux-host with every core busy,
 /// 2026-11-17; acos 4f17ce45 for its pinned 6255d23d once in 30 runs on
-/// adipc at load 30, 2026-11-17); their values are held by
+/// linux-host at load 30, 2026-11-17); their values are held by
 /// [`math_fixed_test`]. It runs alone, and prints its time against
 /// the 5 s limit.
 pub fn math_test() -> Test {

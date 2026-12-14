@@ -172,6 +172,10 @@ pub async fn textures(
     client: &reqwest::Client,
     cancel: CancellationToken,
 ) -> Result<Textures, StepError> {
+    let target = folder.join("textures").join(data.id());
+    if target.is_dir() {
+        return Ok(Textures { folder: target });
+    }
     let options = Options::of(&data.manifest()?);
     make_textures(
         folder,

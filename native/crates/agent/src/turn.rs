@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use mcbench_providers::api::{js, v8json};
+use mcbench_providers::api::js;
 use mcbench_providers::harness::TranscriptEntry;
 use mcbench_providers::retry;
 use mcbench_providers::{
@@ -169,6 +169,18 @@ pub fn reply_of(message: &AssistantMessage) -> Result<Reply, String> {
                 .map_err(|e| format!("a harness plan: {e}"))?,
         ),
     };
+    let activities = match &message.activities {
+        None => None,
+        Some(items) => Some(
+            items
+                .iter()
+                .map(|a| {
+                    serde_json::from_value::<mcbench_store::Activity>(a.clone())
+                        .map_err(|e| format!("a harness activity: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+    };
     Ok(Reply {
         content: message.content.clone(),
         reasoning: message.reasoning.clone(),
@@ -177,6 +189,7 @@ pub fn reply_of(message: &AssistantMessage) -> Result<Reply, String> {
         telemetry: Some(stored_telemetry(&message.telemetry)?),
         notices,
         plan,
+        activities,
         rate_limit: message.rate_limit.clone(),
         tool_calls: message
             .tool_calls
@@ -393,6 +406,7 @@ pub async fn run_turn(
                 Delta::Status(text) => emit(sink, TurnEvent::HarnessStatus(text)),
                 Delta::Notice { level, text } => emit(sink, TurnEvent::Notice { level, text }),
                 Delta::Plan(items) => emit(sink, TurnEvent::Plan(items)),
+                Delta::Activity(item) => emit(sink, TurnEvent::Activity(item)),
             };
             if harness {
                 setup
@@ -532,7 +546,7 @@ async fn run_call(
     } else {
         call.arguments.as_str()
     };
-    let (args, refused) = match v8json::parse(text) {
+    let (args, refused) = match mcbench_json::parse(text) {
         Err(message) => (
             Value::Null,
             Some(format!("Invalid tool arguments JSON: {message}")),

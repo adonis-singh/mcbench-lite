@@ -93,6 +93,7 @@ pub mod adapter {
                 store.storage(),
             ))),
         ));
+        of_folder(&data)?.use_sandbox(Arc::clone(&sandbox) as Arc<dyn mcbench_sandbox::Sandbox>);
         let files = mcbench_setup::shell::files(
             Arc::new(Steps::new(native_steps(), Box::new(|_| {}))),
             data.clone(),

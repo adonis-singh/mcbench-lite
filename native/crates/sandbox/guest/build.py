@@ -103,6 +103,7 @@ MODULES = [
     "tun",  # pasta's tap device
     "nft_compat",  # iptables-nft's targets (REJECT) through nf_tables
     "ipt_REJECT",  # today's EGRESS_RULES' -j REJECT
+    "overlay",  # the CLI boxes' root filesystem under a writable layer (bwrap --overlay-src)
 ]
 
 

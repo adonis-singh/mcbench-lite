@@ -192,6 +192,19 @@ pub fn prepare() {
     PROGRAM.get_or_init(program);
 }
 
+/// The raw `struct sock_filter` program bytes for `bwrap --seccomp <fd>`.
+pub fn bytes() -> Vec<u8> {
+    let program = PROGRAM.get_or_init(program);
+    let mut out = Vec::with_capacity(program.len() * std::mem::size_of::<libc::sock_filter>());
+    for inst in program {
+        out.extend_from_slice(&inst.code.to_ne_bytes());
+        out.push(inst.jt);
+        out.push(inst.jf);
+        out.extend_from_slice(&inst.k.to_ne_bytes());
+    }
+    out
+}
+
 /// Installs the filter on the calling thread, which has set `no_new_privs`.
 /// False when it was not prepared or the kernel refused it (`errno` says
 /// why).

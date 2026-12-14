@@ -17,8 +17,8 @@
 
 use std::rc::Rc;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::{Entry, capitalized, panel, trigger};
 use crate::ModelFacts;

@@ -100,9 +100,15 @@ fn neighbor_changed(l: &mut Level, state: State, pos: Pos, neighbor: BlockId, mo
 // RedstoneTorchBlock.tick, with the class's hasNeighborSignal.
 pub fn tick_with(l: &mut Level, state: State, pos: Pos, has_neighbor_signal: fn(&mut Level, Pos, State) -> bool) {
     let has_neighbor_signal = has_neighbor_signal(l, pos, state);
-    while let Some(&(_, when)) = l.redstone_toggles.front() {
+    while let Some(&(old_pos, when)) = l.redstone_toggles.front() {
         if l.game_time - when > RECENT_TOGGLE_TIMER {
             l.redstone_toggles.pop_front();
+            if let Some(c) = l.redstone_toggle_counts.get_mut(&old_pos) {
+                *c -= 1;
+                if *c == 0 {
+                    l.redstone_toggle_counts.remove(&old_pos);
+                }
+            }
         } else {
             break;
         }
@@ -137,15 +143,9 @@ pub fn neighbor_changed_with(l: &mut Level, state: State, pos: Pos, _neighbor: B
 fn is_toggled_too_frequently(l: &mut Level, pos: Pos, log_toggle: bool) -> bool {
     if log_toggle {
         l.redstone_toggles.push_back((pos, l.game_time));
+        let count = l.redstone_toggle_counts.entry(pos).or_insert(0);
+        *count += 1;
+        return *count >= MAX_RECENT_TOGGLES as u32;
     }
-    let mut i = 0;
-    for &(at, _) in &l.redstone_toggles {
-        if at == pos {
-            i += 1;
-            if i >= MAX_RECENT_TOGGLES {
-                return true;
-            }
-        }
-    }
-    false
+    l.redstone_toggle_counts.get(&pos).copied().unwrap_or(0) >= MAX_RECENT_TOGGLES as u32
 }

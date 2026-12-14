@@ -65,15 +65,18 @@ Description: AI models build in Minecraft
 EOF
 chmod 644 "$root/DEBIAN/control" "$root/DEBIAN/conffiles" "$root/DEBIAN/md5sums"
 name=mcbench-lite_$debarch.deb
+# Export only the public keyring before running the package container, so the
+# secret key is never mounted into a container with network access or apt-get.
+gnupg_tmp=$(mktemp -d)
+trap 'gpgconf --homedir "$gnupg_tmp" --kill all 2>/dev/null || true; /bin/rm -rf "$gnupg_tmp" "$work"' EXIT
+chmod 700 "$gnupg_tmp"
+GNUPGHOME="$gnupg_tmp" gpg --batch --quiet --import "$key"
+GNUPGHOME="$gnupg_tmp" gpg --batch --export > "$root/usr/share/keyrings/mcbench-lite.gpg"
+chmod 644 "$root/usr/share/keyrings/mcbench-lite.gpg"
+(cd "$root" && md5sum usr/share/keyrings/mcbench-lite.gpg >> DEBIAN/md5sums && LC_ALL=C sort -k2 -o DEBIAN/md5sums DEBIAN/md5sums)
 in_image "$DEBIAN_IMAGE" "
-apt-get -qq update && apt-get -qq install -y --no-install-recommends gnupg >/dev/null
-export GNUPGHOME=\$(mktemp -d)
-gpg --batch --quiet --import /key.asc
-gpg --batch --export > /w/root/usr/share/keyrings/mcbench-lite.gpg
-chmod 644 /w/root/usr/share/keyrings/mcbench-lite.gpg
-(cd /w/root && md5sum usr/share/keyrings/mcbench-lite.gpg >> DEBIAN/md5sums && LC_ALL=C sort -k2 -o DEBIAN/md5sums DEBIAN/md5sums)
 dpkg-deb --root-owner-group -Zxz --build /w/root /w/$name >/dev/null
 dpkg-deb --info /w/$name | sed -n 's/^ \(Package\|Version\|Architecture\|Installed-Size\): /\1: /p'" \
-  -v "$key:/key.asc:ro"
+  --network none
 mv "$work/$name" "$out/$name"
 echo "$out/$name: $(stat -c %s "$out/$name") bytes"

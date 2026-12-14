@@ -74,8 +74,14 @@ mod platform {
 
     pub const NETWORK: bool = true;
 
-    /// The VM, booted in the background on the current runtime.
+    /// The VM, booted in the background on the current runtime, with the
+    /// data folder's `harness`, the person's Antigravity profile and the
+    /// tools folder shared for the Antigravity CLI's box.
     pub fn sandbox(at: &Parts, files: ShellFiles) -> Arc<dyn Sandbox> {
+        let data = at
+            .root
+            .parent()
+            .expect("the sandbox folder is in the data folder");
         Arc::from(mcbench_sandbox::for_this_platform(
             mcbench_sandbox::Config {
                 root: at.root.clone(),
@@ -85,6 +91,12 @@ mod platform {
                 guest: mcbench_sandbox::GuestBase {
                     asset: files.guest.file,
                     sha256: files.guest.sha256,
+                },
+                cli: mcbench_sandbox::macos::CliFolders {
+                    harness: data.join("harness"),
+                    profile: data.join(mcbench_providers::harness::antigravity::NAME),
+                    tools: mcbench_setup::tools_folder(data)
+                        .expect("the app read the tools folder at its start"),
                 },
             },
         ))

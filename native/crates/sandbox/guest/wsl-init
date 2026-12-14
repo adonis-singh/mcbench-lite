@@ -50,6 +50,7 @@ mount -t tmpfs -o mode=0755 tmpfs /var/mcbench/.run || fail "mounting /var/mcben
 chown "$UID_:$GID_" /var/mcbench/.run
 
 # pasta opens /dev/net/tun as the agent's user: WSL's /dev has it 0666.
+[ -w /proc/sys/kernel/yama/ptrace_scope ] && echo 1 > /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || true
 [ -r /dev/net/tun ] && [ -w /dev/net/tun ] || fail "the tun device is not open to every user: $(ls -l /dev/net/tun)"
 
 # The networked box's rules: iptables-nft's REJECT through nf_tables (both

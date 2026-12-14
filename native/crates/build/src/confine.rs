@@ -27,6 +27,7 @@ use seccompiler::{
 
 /// The refused calls, each refused whatever its arguments.
 fn refused() -> Vec<libc::c_long> {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut calls = vec![
         libc::SYS_execve,
         libc::SYS_execveat,
@@ -84,22 +85,35 @@ pub fn install() {
         .map(|call| (call, Vec::new()))
         .collect();
     // clone(flags, ...) without CLONE_THREAD starts a process.
-    let no_thread = SeccompCondition::new(
-        0,
-        SeccompCmpArgLen::Qword,
-        SeccompCmpOp::MaskedEq(libc::CLONE_THREAD as u64),
-        0,
-    )
-    .expect("a clone condition");
+    let no_thread = || {
+        SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Qword,
+            SeccompCmpOp::MaskedEq(libc::CLONE_THREAD as u64),
+            0,
+        )
+        .expect("a clone condition")
+    };
     rules.insert(
         libc::SYS_clone,
-        vec![SeccompRule::new(vec![no_thread]).expect("a clone rule")],
+        vec![SeccompRule::new(vec![no_thread()]).expect("a clone rule")],
     );
+    #[cfg(target_arch = "x86_64")]
+    {
+        const X32: i64 = 0x4000_0000;
+        rules.insert(
+            libc::SYS_clone | X32,
+            vec![SeccompRule::new(vec![no_thread()]).expect("a clone rule")],
+        );
+    }
     let refuse = filter(rules, libc::EPERM);
-    let clone3 = filter(
-        BTreeMap::from([(libc::SYS_clone3, Vec::new())]),
-        libc::ENOSYS,
-    );
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut clone3_rules = BTreeMap::from([(libc::SYS_clone3, Vec::new())]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        clone3_rules.insert(libc::SYS_clone3 | 0x4000_0000, Vec::new());
+    }
+    let clone3 = filter(clone3_rules, libc::ENOSYS);
     seccompiler::apply_filter_all_threads(&clone3).expect("the child's clone3 filter installs");
     seccompiler::apply_filter_all_threads(&refuse).expect("the child's seccomp filter installs");
 }

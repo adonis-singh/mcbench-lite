@@ -13,8 +13,8 @@
 
 use std::rc::Rc;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::ChatPane;
 use crate::state::bench::{self as rules, MIN_MODELS};
@@ -158,6 +158,8 @@ impl ChatPane {
         self.put_draft(taken, window, cx);
         self.items.clear();
         self.rows.clear();
+        self.row_meta.clear();
+        self.leaves.clear();
         self.list.reset(0);
         self.list_count = 0;
         self.pending = None;
@@ -526,11 +528,11 @@ impl ChatPane {
                 );
             if let Some(facts) = facts.filter(|f| f.reasoning && !f.efforts.is_empty()) {
                 let default = facts.default_effort.clone().unwrap_or_default();
-                let shown = entry
-                    .effort
-                    .clone()
-                    .filter(|e| !e.is_empty())
-                    .unwrap_or_else(|| default.clone());
+                let shown = crate::state::models::current_effort(
+                    &facts,
+                    entry.effort.as_deref().filter(|e| !e.is_empty()),
+                )
+                .to_string();
                 let taken = rules::taken(&self.bench.line, &entry.provider, &entry.model, &default);
                 let state = self.bench.menus[index].clone();
                 let open = state.read(cx).is_open();

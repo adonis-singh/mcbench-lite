@@ -42,10 +42,12 @@ pub use bench::{
     REVEAL_FAILED, ROUND_REFUSED, SAVE_FAILED, VOTE_REFUSED,
 };
 pub use settings::{
-    CLEAR_FAILED, INSTALL_FAILED, INSTALL_REFUSED, PASTE_PROMPT, Play, READ_FAILED, REMOVE_FAILED,
-    SAVE_REFUSED, SETUP_FAILURE, SHARING_NOT_JOINED, SIGN_IN_TIMED_OUT, SIGN_IN_URL, USER_CODE,
-    WSL_INSTALLING, WSL_NEEDED, WSL_REFUSED, WSL_RESTART,
+    ANTIGRAVITY_URL, CLEAR_FAILED, INSTALL_FAILED, INSTALL_REFUSED, PASTE_PROMPT, Play,
+    READ_FAILED, REMOVE_FAILED, SAVE_REFUSED, SETUP_FAILURE, SHARING_NOT_JOINED, SIGN_IN_TIMED_OUT,
+    SIGN_IN_URL, USER_CODE, WSL_INSTALLING, WSL_NEEDED, WSL_REFUSED, WSL_RESTART,
 };
+// rows agent: the long values of `--settings long-values`.
+pub use settings::{LONG_MODEL_ID, LONG_REPO, LONG_RUNTIMES, LONG_SETTINGS_FILE};
 // pane agent: the live world over the fake pane.
 mod live_world;
 pub use live_world::{
@@ -53,6 +55,9 @@ pub use live_world::{
     NOTHING_SHOWN, PLACE_FAILED, SELECTION_REFUSED, SPAWN_FAILED, STOPPED, STOPPED_REFUSED,
     UNKNOWN_BLOCK, Y_OFFSET,
 };
+// slash agent: a CLI's commands and skills (`Command::ReadCliExtras`).
+mod extras;
+pub use extras::{EXTRAS_FAILED, extras_of};
 // share agent: the Share panel's answers (`ui-seam-share.md`).
 mod share;
 pub use share::{
@@ -282,6 +287,8 @@ pub struct StandIn {
     pairs: Mutex<Pairs>,
     // share agent: the publishes under way and the share plays.
     share: Mutex<share::State>,
+    // slash agent: how the CLI extras' reads answer.
+    extras: Mutex<extras::State>,
 }
 
 // par-chat (stage four's parity pass)
@@ -336,18 +343,18 @@ fn user_payload(text: &str) -> Value {
     json!({ "role": "user", "content": [{ "type": "text", "text": text }] })
 }
 
-/// The providers of `server/settings.js`, without Cursor: label, auth and
-/// whether a harness. The stand-in's own table (dev only).
+/// The providers of `server/settings.js`, without Cursor or removed direct Codex API:
+/// label, auth and whether a harness. The stand-in's own table (dev only).
 const PROVIDERS: [(&str, &str, Auth, bool); 9] = [
     ("openrouter", "OpenRouter", Auth::ApiKey, false),
     ("openai", "OpenAI", Auth::ApiKey, false),
-    ("codex", "ChatGPT", Auth::CliLogin, false),
     ("anthropic", "Anthropic", Auth::ApiKey, false),
     ("groq", "Groq", Auth::ApiKey, false),
     ("google", "Google", Auth::ApiKey, false),
     ("qwencloud", "QwenCloud", Auth::ApiKey, false),
     ("claude-code", "Claude Code", Auth::CliLogin, true),
     ("codex-cli", "Codex CLI", Auth::CliLogin, true),
+    ("antigravity", "Antigravity CLI", Auth::CliLogin, true),
 ];
 
 fn provider(
@@ -724,6 +731,8 @@ impl StandIn {
             pairs: Mutex::new(Pairs::default()),
             // share agent
             share: Mutex::new(share::State::default()),
+            // slash agent
+            extras: Mutex::new(extras::State::default()),
         }
     }
 
@@ -1929,6 +1938,11 @@ impl Core for StandIn {
                     Target::NewBench { .. } | Target::Bench(_) => self.bench_send(outgoing),
                 }
             }
+            // slash agent: a CLI's commands and skills (`standin::extras`).
+            Command::ReadCliExtras {
+                provider,
+                workspace,
+            } => self.read_extras(provider, workspace),
             // par-chat: the providers read again (`ui-seam-parity.md` item 2).
             Command::ReadProviders => {
                 let providers = self.data.lock().expect("lock").providers.clone();
@@ -2285,19 +2299,19 @@ fn pickers_providers() -> Vec<Provider> {
             Vec::new(),
         ),
         provider("openai", false, true, Vec::new(), Vec::new()),
-        provider(
-            "codex",
-            true,
-            true,
-            Vec::new(),
-            vec!["gpt-5.5-codex".into()],
-        ),
         provider("anthropic", true, true, Vec::new(), Vec::new()),
         provider("groq", true, true, Vec::new(), Vec::new()),
         provider("google", true, true, Vec::new(), Vec::new()),
         provider("qwencloud", true, false, Vec::new(), Vec::new()),
         provider("claude-code", true, true, Vec::new(), Vec::new()),
-        provider("codex-cli", false, true, Vec::new(), Vec::new()),
+        provider(
+            "codex-cli",
+            true,
+            true,
+            Vec::new(),
+            vec!["gpt-5.5-codex".into()],
+        ),
+        provider("antigravity", true, true, Vec::new(), Vec::new()),
     ]
 }
 
@@ -2496,8 +2510,35 @@ fn pickers_models() -> HashMap<String, Vec<ModelInfo>> {
             ),
         ],
     );
+    // Antigravity: Google's models, efforts low to max (`ui-seam-agy.md`).
+    const AGY: &[&str] = &["low", "medium", "high", "xhigh", "max"];
     models.insert(
-        "codex".into(),
+        "antigravity".into(),
+        vec![
+            catalogued(
+                "gemini-3-pro",
+                "Gemini 3 Pro",
+                1_760_000_000.,
+                t,
+                Some(true),
+                AGY,
+                Some("high"),
+                Some(1_000_000.),
+            ),
+            catalogued(
+                "gemini-3-flash",
+                "Gemini 3 Flash",
+                1_759_000_000.,
+                t,
+                Some(true),
+                AGY,
+                Some("medium"),
+                Some(1_000_000.),
+            ),
+        ],
+    );
+    models.insert(
+        "codex-cli".into(),
         vec![
             catalogued(
                 "gpt-5.5",

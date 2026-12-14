@@ -191,6 +191,7 @@ async fn a_vm_that_cannot_start_makes_every_call_unavailable() {
             asset: scratch.0.join("missing-guest.tar.zst"),
             sha256: "0".repeat(64),
         },
+        cli: support::cli_folders(&scratch.0),
     });
     let error = vm.prepare().await.unwrap_err();
     let SandboxError::Unavailable(message) = &error else {

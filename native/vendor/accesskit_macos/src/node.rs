@@ -406,6 +406,12 @@ fn as_ns_object(obj: &AnyObject) -> &NSObject {
 }
 
 fn dict_value(dict: &AnyObject, key: &NSString) -> Option<Id<AnyObject>> {
+    let is_dict: bool = unsafe {
+        objc2::msg_send![dict, isKindOfClass: objc2_foundation::NSDictionary::<AnyObject, AnyObject>::class()]
+    };
+    if !is_dict {
+        return None;
+    }
     unsafe { msg_send_id![dict, objectForKey: key] }
 }
 

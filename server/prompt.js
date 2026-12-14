@@ -4,7 +4,19 @@ const { TEST_BUILD_GUIDANCE } = require('./verification-contract');
 const { MC_VERSION } = require('./assets');
 const { MIN_MC_Y, MAX_MC_Y, Y_OFFSET, DEFAULT_SETTLE_TICKS } = require('./minecraft-dimension');
 const { BUDGETS } = require('./verification-contract');
-const { resolutionStop } = require('../web/resolution.mjs');
+
+const RESOLUTIONS = [
+  { value: 1, label: 'Standard', short: '1×', feature: null, across: null },
+  { value: 2, label: 'High (2×)', short: '2×', feature: 20, across: 100 },
+  { value: 5, label: 'Very high (5×)', short: '5×', feature: 50, across: 250 },
+  { value: 10, label: 'Maximum (10×)', short: '10×', feature: 100, across: 500 },
+];
+
+function resolutionStop(value) {
+  const stop = RESOLUTIONS.find((entry) => entry.value === value);
+  if (!stop) throw new Error(`${JSON.stringify(value)} is not a resolution (${RESOLUTIONS.map((entry) => entry.value).join(', ')})`);
+  return stop;
+}
 
 // A chat's resolution (web/resolution.mjs; a bench's for all its models):
 // above Standard, builds larger and more detailed than a model makes by

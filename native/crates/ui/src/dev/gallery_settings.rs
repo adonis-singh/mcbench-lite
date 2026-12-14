@@ -7,7 +7,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::fixtures;
 use super::standin::StandIn;
@@ -85,6 +85,8 @@ impl SettingsGallery {
             binds: Rc::new(|keymap, cx| crate::view::keys::set_keymap(cx, keymap)),
             go_to: Rc::new(|_, _, _| {}),
             light: Rc::new(|_| crate::view::theme::mode() == crate::view::theme::Mode::Light),
+            viewer_controls: Rc::new(|_, _| {}),
+            show_viewer_controls: Rc::new(|_| true),
         };
         let layer = {
             let (core, announcer) = (core.clone(), announcer.clone());

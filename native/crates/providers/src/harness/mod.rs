@@ -1,5 +1,6 @@
-//! The CLI harnesses (`server/harness.js`): Claude Code ([`claude_code`])
-//! and Codex CLI ([`codex_cli`]) run as child processes with mcbench's tools
+//! The CLI harnesses (`server/harness.js`): Claude Code ([`claude_code`]),
+//! Codex CLI ([`codex_cli`]) and, in the native app only, Google's
+//! Antigravity CLI ([`antigravity`]) run as child processes with mcbench's tools
 //! as their only tools, reached through the [`crate::bridge`]. Each tool call
 //! a CLI makes is relayed to the agent's turn loop as an ordinary completion
 //! tool call, and the next completion request delivers the loop's stored
@@ -12,9 +13,11 @@
 //! rules for resuming one, the environment a CLI starts with, the relay
 //! (`relay`) and the JSON-lines child process (`process`).
 
+pub mod antigravity;
 pub mod claude_code;
 pub mod codex_cli;
 pub mod completion;
+pub mod extras;
 pub mod install;
 pub(crate) mod process;
 pub(crate) mod relay;
@@ -339,6 +342,18 @@ pub fn harness_prompt(
     history: bool,
     notes: Vec<String>,
 ) -> Result<(String, Vec<PromptImage>), String> {
+    let (sections, images) = harness_sections(messages, history, notes)?;
+    Ok((sections.join("\n\n"), images))
+}
+
+/// [`harness_prompt`]'s sections, the request last: a harness that reads a
+/// command or a skill from the request keeps it apart
+/// (`extras::claude_blocks`, `extras::agy_text`).
+pub fn harness_sections(
+    messages: &[&Value],
+    history: bool,
+    notes: Vec<String>,
+) -> Result<(Vec<String>, Vec<PromptImage>), String> {
     let (_, request, prior) = split_request(messages);
     let mut renderer = Renderer { images: Vec::new() };
     let mut sections = notes;
@@ -357,7 +372,7 @@ pub fn harness_prompt(
         Some(request) => renderer.render(request.get("content"))?,
         None => text::CONTINUE.to_owned(),
     });
-    Ok((sections.join("\n\n"), renderer.images))
+    Ok((sections, renderer.images))
 }
 
 /// `harness.js` `systemText`.
@@ -546,7 +561,7 @@ pub fn read_session(
 ) -> Result<Option<Record>, String> {
     let file = session_file(data_dir, conversation_id, harness);
     match std::fs::read_to_string(&file) {
-        Ok(text) => match crate::api::v8json::parse(&text)? {
+        Ok(text) => match mcbench_json::parse(&text)? {
             Value::Object(record) => Ok(Some(record)),
             other => Err(format!(
                 "{} holds {other}, not a session record",
@@ -768,6 +783,16 @@ impl BridgeCommand {
     }
 }
 
+/// Whether `id` is a UUID in its lowercase hyphenated form (8-4-4-4-12 hex
+/// digits), the form of every Codex thread id and Antigravity session id.
+pub fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
+        })
+}
+
 /// The CLIs' sign-in commands for `login::SignIns` (`authCommand`,
 /// `loginCommand`, `storedLogin`).
 pub struct Logins {
@@ -775,6 +800,8 @@ pub struct Logins {
     pub claude: claude_code::ClaudeConfig,
     /// Codex's.
     pub codex: codex_cli::CodexConfig,
+    /// The Antigravity CLI's.
+    pub antigravity: antigravity::AgyConfig,
 }
 
 fn command(spec: CommandSpec) -> crate::login::Command {
@@ -794,26 +821,48 @@ fn command(spec: CommandSpec) -> crate::login::Command {
     }
 }
 
+#[async_trait::async_trait]
 impl crate::login::LoginPrograms for Logins {
-    fn login(&self, login: crate::login::Login, method: Option<&str>) -> crate::login::Command {
+    async fn login(
+        &self,
+        login: crate::login::Login,
+        method: Option<&str>,
+        end: &tokio_util::sync::CancellationToken,
+    ) -> Result<(crate::login::Command, crate::login::Release), String> {
+        let nothing: crate::login::Release = Box::new(|| {});
         match login {
             crate::login::Login::Claude => {
                 let method = format!(
                     "--{}",
                     method.expect("Claude Code's sign-in names its method")
                 );
-                command(self.claude.auth_command(&["login", &method]))
+                Ok((
+                    command(self.claude.auth_command(&["login", &method])),
+                    nothing,
+                ))
             }
-            crate::login::Login::Codex => {
-                command(self.codex.login_command(&["login", "--device-auth"]))
+            crate::login::Login::Codex => Ok((
+                command(self.codex.login_command(&["login", "--device-auth"])),
+                nothing,
+            )),
+            crate::login::Login::Antigravity => {
+                let (spec, release) = self.antigravity.login_command(end).await?;
+                Ok((command(spec), release))
             }
         }
     }
 
-    fn logout(&self, login: crate::login::Login) -> crate::login::Command {
+    fn logout(&self, login: crate::login::Login) -> crate::login::Logout {
         match login {
-            crate::login::Login::Claude => command(self.claude.auth_command(&["logout"])),
-            crate::login::Login::Codex => command(self.codex.login_command(&["logout"])),
+            crate::login::Login::Claude => {
+                crate::login::Logout::Run(command(self.claude.auth_command(&["logout"])))
+            }
+            crate::login::Login::Codex => {
+                crate::login::Logout::Run(command(self.codex.login_command(&["logout"])))
+            }
+            crate::login::Login::Antigravity => {
+                crate::login::Logout::Empty(self.antigravity.profile())
+            }
         }
     }
 
@@ -821,6 +870,7 @@ impl crate::login::LoginPrograms for Logins {
         match login {
             crate::login::Login::Claude => self.claude.stored_login(),
             crate::login::Login::Codex => Ok(self.codex.stored_login()),
+            crate::login::Login::Antigravity => Ok(self.antigravity.stored_login()),
         }
     }
 }

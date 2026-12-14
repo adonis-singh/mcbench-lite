@@ -333,7 +333,6 @@ impl App {
             data,
         };
         app.on(|core| async move { core.started().await });
-        // What attach publishes once the core has started comes first.
         app.wait("the favourites after attach", |u| {
             u.iter().any(|u| matches!(u, Update::Favorites(_)))
         });
@@ -358,7 +357,13 @@ impl App {
     fn run(&self, command: Command) -> Vec<Update> {
         let from = self.all().len();
         self.on(move |core| async move { core.command(command).await });
-        self.all()[from..].to_vec()
+        // The archive purge, startup and attach independently refresh the
+        // sidebar. Those coalesced updates can arrive during any command.
+        self.all()[from..]
+            .iter()
+            .filter(|update| !matches!(update, Update::Conversations(_)))
+            .cloned()
+            .collect()
     }
 
     fn live(&self, command: LiveCommand) -> Vec<Update> {

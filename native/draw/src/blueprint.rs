@@ -65,6 +65,110 @@ pub struct Clipped {
     pub blocks: u64,
 }
 
+pub struct Scanned {
+    pub bounds: Option<([i32; 3], [i32; 3])>,
+    pub blocks: u64,
+    // True when every section holds at least one block and the header bounds
+    // match `bounds`, so the caller can pass `bytes` directly to `World::read`
+    // without copying.
+    pub normalized: bool,
+}
+
+// Scans `bytes` for its block count and exact bounds without allocating or
+// copying the blueprint.
+pub fn scan(bytes: &[u8]) -> Result<Scanned, String> {
+    use rayon::prelude::*;
+    let p = parts(bytes)?;
+    let scan_section = |section: &[u8]| -> ([i32; 3], [i32; 3], u64, bool) {
+        let origin = [
+            int(section, 0) << 4,
+            int(section, 4) << 4,
+            int(section, 8) << 4,
+        ];
+        let cells = &section[12..];
+        let (mut lmin, mut lmax) = ([16i32; 3], [-1i32; 3]);
+        let mut count = 0u64;
+        for (ci, chunk) in cells.as_chunks::<8>().0.iter().enumerate() {
+            if u64::from_ne_bytes(*chunk) == 0 {
+                continue;
+            }
+            let base = ci * 4;
+            for j in 0..4 {
+                if chunk[j * 2] == 0 && chunk[j * 2 + 1] == 0 {
+                    continue;
+                }
+                count += 1;
+                let i = base + j;
+                let lx = (i & 15) as i32;
+                let ly = (i >> 8) as i32;
+                let lz = ((i >> 4) & 15) as i32;
+                lmin[0] = lmin[0].min(lx);
+                lmin[1] = lmin[1].min(ly);
+                lmin[2] = lmin[2].min(lz);
+                lmax[0] = lmax[0].max(lx);
+                lmax[1] = lmax[1].max(ly);
+                lmax[2] = lmax[2].max(lz);
+            }
+        }
+        if count == 0 {
+            ([i32::MAX; 3], [i32::MIN; 3], 0, false)
+        } else {
+            (
+                [
+                    origin[0] + lmin[0],
+                    origin[1] + lmin[1],
+                    origin[2] + lmin[2],
+                ],
+                [
+                    origin[0] + lmax[0],
+                    origin[1] + lmax[1],
+                    origin[2] + lmax[2],
+                ],
+                count,
+                true,
+            )
+        }
+    };
+    let combine = |a: ([i32; 3], [i32; 3], u64, bool), b: ([i32; 3], [i32; 3], u64, bool)| {
+        (
+            [a.0[0].min(b.0[0]), a.0[1].min(b.0[1]), a.0[2].min(b.0[2])],
+            [a.1[0].max(b.1[0]), a.1[1].max(b.1[1]), a.1[2].max(b.1[2])],
+            a.2 + b.2,
+            a.3 && b.3,
+        )
+    };
+    let identity = ([i32::MAX; 3], [i32::MIN; 3], 0u64, true);
+    let sections = p.sections.as_chunks::<SECTION>().0;
+    let (min, max, blocks, all_nonempty) = if sections.len() >= 64 {
+        sections
+            .par_iter()
+            .map(|s| scan_section(s))
+            .reduce(|| identity, combine)
+    } else {
+        sections
+            .iter()
+            .fold(identity, |acc, s| combine(acc, scan_section(s)))
+    };
+    let bounds = (blocks > 0).then_some((min, max));
+    let header_at = p.palette.len();
+    let header_lo = [
+        int(bytes, header_at),
+        int(bytes, header_at + 4),
+        int(bytes, header_at + 8),
+    ];
+    let header_hi = [
+        int(bytes, header_at + 12),
+        int(bytes, header_at + 16),
+        int(bytes, header_at + 20),
+    ];
+    let normalized = all_nonempty && bounds.unwrap_or(([0; 3], [0; 3])) == (header_lo, header_hi);
+    Ok(Scanned {
+        bounds,
+        blocks,
+        normalized,
+    })
+}
+
 // The blocks of `bytes` inside the box (inclusive, Minecraft's heights), or
 // all of them.
 pub fn clip(bytes: &[u8], clip: Option<([i32; 3], [i32; 3])>) -> Result<Clipped, String> {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lock.sh: a Windows VM slot's LOCK on adipc. Two VMs can run at once, one
+# lock.sh: a Windows VM slot's LOCK on linux-host. Two VMs can run at once, one
 # per slot, named by WINVM_SLOT (no default; env.sh has the table): check is
 # for native/check.sh --windows only, hold for every other use. Each slot's VM
 # has one user at a time, and every use of it (native/check.sh --windows-vm, a
@@ -27,8 +27,8 @@
 #   native/check.sh --windows, tree ..., pid 2185065, started 2026-11-17 10:10:56
 #
 # The slot's LOCK is the file LOCK-<slot> in the folder above this script's
-# own folder: for the installed copy ~/mcbench-native-scratch/winvm/scripts/lock.sh
-# that is ~/mcbench-native-scratch/winvm/LOCK-check or LOCK-hold. There is no
+# own folder: for the installed copy ~/mcbench-scratch/winvm/scripts/lock.sh
+# that is ~/mcbench-scratch/winvm/LOCK-check or LOCK-hold. There is no
 # other way to name it, so a copy of this script in another folder (a test)
 # has LOCKs of its own.
 #

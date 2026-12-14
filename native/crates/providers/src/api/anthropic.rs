@@ -85,7 +85,7 @@ fn tool_input(text: Option<&Value>) -> Value {
         Some(value) if js::truthy(Some(value)) => js::to_string(value),
         _ => "{}".to_owned(),
     };
-    if let Ok(input @ Value::Object(_)) = super::v8json::parse(&source) {
+    if let Ok(input @ Value::Object(_)) = mcbench_json::parse(&source) {
         return input;
     }
     let raw = match text {

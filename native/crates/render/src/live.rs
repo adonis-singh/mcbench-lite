@@ -2,8 +2,8 @@
 //! the frames it takes ([`Frame`]), the camera's inputs ([`CameraInput`]),
 //! what the window asks to be drawn over the world ([`Overlays`]), the
 //! answer to a click ([`Pick`]), and what the core feeds the kept world
-//! ([`Shown`], [`LivePatch`]). Serde only, no `wgpu`: `mcbench-ui` depends on
-//! this crate for these types and on nothing of the drawing crate.
+//! ([`Shown`], [`LivePatch`]). A hardware window can share its GPU with the
+//! renderer and sample the live texture without staging the pixels in RAM.
 //!
 //! Agreed between the renderer session and the interface session on
 //! 2026-11-17 (`ui-seam-viewer.md` and the renderer's answers, in the
@@ -309,6 +309,153 @@ pub struct LiveFacts {
     pub floor: Option<String>,
 }
 
+/// A zero-copy macOS CoreVideo pixel buffer backing a completed frame.
+#[cfg(target_os = "macos")]
+pub type FrameSurfaceBuffer = objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>;
+
+#[cfg(target_os = "macos")]
+struct MacSurface(FrameSurfaceBuffer);
+
+// SAFETY: Completed IOSurface-backed CVPixelBuffers are immutable while shared and
+// CoreFoundation retain/release is atomic and thread-safe.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MacSurface {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for MacSurface {}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for MacSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacSurface")
+            .field("width", &objc2_core_video::CVPixelBufferGetWidth(&self.0))
+            .field("height", &objc2_core_video::CVPixelBufferGetHeight(&self.0))
+            .finish()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_surface_bgra(pb: &objc2_core_video::CVPixelBuffer, size: [u32; 2]) -> Vec<u8> {
+    use objc2_core_video::{
+        CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress,
+        CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVReturnSuccess,
+    };
+    let [w, h] = size;
+    let row = w as usize * 4;
+    let mut out = Vec::with_capacity(row * h as usize);
+    let status = unsafe { CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) };
+    assert_eq!(
+        status, kCVReturnSuccess,
+        "locking macOS frame surface failed: {status}"
+    );
+    let base = CVPixelBufferGetBaseAddress(pb) as *const u8;
+    assert!(!base.is_null(), "locked macOS frame surface has null base");
+    let stride = CVPixelBufferGetBytesPerRow(pb);
+    assert!(
+        stride >= row,
+        "locked macOS frame surface stride {stride} < row {row}"
+    );
+    unsafe {
+        if stride == row {
+            out.extend_from_slice(std::slice::from_raw_parts(base, row * h as usize));
+        } else {
+            for y in 0..h as usize {
+                out.extend_from_slice(std::slice::from_raw_parts(base.add(y * stride), row));
+            }
+        }
+        let _ = CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly);
+    }
+    out
+}
+
+/// Window-owned graphics resources. The window retains ownership of both
+/// device callbacks, so the renderer observes errors through `status`.
+pub struct WindowGpu {
+    /// Adapter selected for the window's surface.
+    pub adapter: wgpu::Adapter,
+    /// The window's device.
+    pub device: wgpu::Device,
+    /// Both producers submit to this queue, in draw then paint order.
+    pub queue: wgpu::Queue,
+    /// Device loss and the latest uncaptured error, respectively.
+    pub status: Box<dyn Fn() -> (bool, Option<String>) + Send + Sync>,
+}
+
+/// An immutable frame while the pane, window or a reader holds a reference.
+/// Only the renderer owns the pool and can acquire a free target for writing.
+#[derive(Debug)]
+pub struct FrameTexture {
+    /// The resolved BGRA picture, sampled by the window.
+    pub view: wgpu::TextureView,
+    /// The owning device, also used to detect a recreated window.
+    pub device: wgpu::Device,
+    /// Queue for explicit pixel reads outside of normal presentation.
+    pub queue: wgpu::Queue,
+}
+
+impl FrameTexture {
+    /// Diagnostic and test readers can still request the original BGRA rows.
+    pub fn read(&self) -> Vec<u8> {
+        let texture = self.view.texture();
+        let size = texture.size();
+        let row = size.width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let stride = row.div_ceil(align) * align;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("live frame inspection"),
+            size: u64::from(stride) * u64::from(size.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        let submission = self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .expect("live texture readback");
+        rx.recv().unwrap().expect("map live texture");
+        let mapped = buffer.slice(..).get_mapped_range().unwrap();
+        let mut bytes = Vec::with_capacity((row * size.height) as usize);
+        for line in mapped.chunks_exact(stride as usize) {
+            bytes.extend_from_slice(&line[..row as usize]);
+        }
+        bytes
+    }
+}
+
+#[derive(Debug)]
+enum FramePixels {
+    Texture {
+        texture: Arc<FrameTexture>,
+        readback: std::sync::OnceLock<Vec<u8>>,
+    },
+    Bgra(Vec<u8>),
+    #[cfg(target_os = "macos")]
+    Surface {
+        buffer: MacSurface,
+        readback: std::sync::OnceLock<Vec<u8>>,
+    },
+}
+
 /// One drawn picture of the pane.
 #[derive(Debug)]
 pub struct Frame {
@@ -328,7 +475,7 @@ pub struct Frame {
     pub camera: CameraState,
     /// The time of day it was drawn in.
     pub time: TimeOfDay,
-    bgra: Vec<u8>,
+    pixels: FramePixels,
 }
 
 impl Frame {
@@ -358,15 +505,117 @@ impl Frame {
             anchors,
             camera,
             time,
-            bgra,
+            pixels: FramePixels::Bgra(bgra),
         }
     }
 
-    /// The pixels, `Bgra8Unorm`, top row first, rows unpadded. Read by one
-    /// function of the window, so a shared texture can replace the bytes
-    /// later without the seam changing.
+    /// A completed frame on the same queue that will sample it.
+    pub fn from_texture(
+        seq: u64,
+        view: ViewKey,
+        revision: u64,
+        anchors: Vec<Option<[f32; 2]>>,
+        camera: CameraState,
+        time: TimeOfDay,
+        texture: Arc<FrameTexture>,
+    ) -> Frame {
+        let size = texture.view.texture().size();
+        Frame {
+            seq,
+            view,
+            revision,
+            size: [size.width, size.height],
+            anchors,
+            camera,
+            time,
+            pixels: FramePixels::Texture {
+                texture,
+                readback: Default::default(),
+            },
+        }
+    }
+
+    /// The live texture, if the renderer shares the window device.
+    pub fn texture(&self) -> Option<&Arc<FrameTexture>> {
+        match &self.pixels {
+            FramePixels::Texture { texture, .. } => Some(texture),
+            _ => None,
+        }
+    }
+
+    /// A zero-copy macOS frame backed by an IOSurface `CVPixelBuffer` (`kCVPixelFormatType_32BGRA`).
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_surface(
+        seq: u64,
+        view: ViewKey,
+        revision: u64,
+        size: [u32; 2],
+        anchors: Vec<Option<[f32; 2]>>,
+        camera: CameraState,
+        time: TimeOfDay,
+        surface: FrameSurfaceBuffer,
+    ) -> Frame {
+        assert_eq!(
+            objc2_core_video::CVPixelBufferGetWidth(&surface),
+            size[0] as usize,
+            "a surface frame's width must match size[0]"
+        );
+        assert_eq!(
+            objc2_core_video::CVPixelBufferGetHeight(&surface),
+            size[1] as usize,
+            "a surface frame's height must match size[1]"
+        );
+        Frame {
+            seq,
+            view,
+            revision,
+            size,
+            anchors,
+            camera,
+            time,
+            pixels: FramePixels::Surface {
+                buffer: MacSurface(surface),
+                readback: std::sync::OnceLock::new(),
+            },
+        }
+    }
+
+    /// Returns the zero-copy macOS `CVPixelBuffer` backing this frame, if present.
+    #[cfg(target_os = "macos")]
+    pub fn surface(&self) -> Option<FrameSurfaceBuffer> {
+        match &self.pixels {
+            FramePixels::Surface { buffer, .. } => Some(buffer.0.clone()),
+            FramePixels::Bgra(_) | FramePixels::Texture { .. } => None,
+        }
+    }
+
+    /// Consumes the frame and returns its `Bgra8Unorm` pixel buffer without copying
+    /// when CPU-backed, or locks and copies from the GPU surface on macOS.
+    pub fn into_bgra(self) -> Vec<u8> {
+        match self.pixels {
+            FramePixels::Texture { texture, readback } => {
+                readback.into_inner().unwrap_or_else(|| texture.read())
+            }
+            FramePixels::Bgra(bgra) => bgra,
+            #[cfg(target_os = "macos")]
+            FramePixels::Surface { buffer, readback } => readback
+                .into_inner()
+                .unwrap_or_else(|| read_surface_bgra(&buffer.0, self.size)),
+        }
+    }
+
+    /// The pixels, `Bgra8Unorm`, top row first, rows unpadded. For
+    /// CPU consumers only. A shared GPU frame is read back on first access.
     pub fn bgra(&self) -> &[u8] {
-        &self.bgra
+        match &self.pixels {
+            FramePixels::Texture { texture, readback } => readback.get_or_init(|| texture.read()),
+            FramePixels::Bgra(bgra) => bgra,
+            #[cfg(target_os = "macos")]
+            FramePixels::Surface { buffer, readback } => {
+                readback.get_or_init(|| read_surface_bgra(&buffer.0, self.size))
+            }
+        }
     }
 }
 

@@ -281,6 +281,10 @@ impl Core {
                 self.create_chat_command(&provider, &model).await
             }
             Command::ReadProviders => self.publish_providers().await,
+            Command::ReadCliExtras {
+                provider,
+                workspace,
+            } => self.read_cli_extras(provider, workspace).await,
         }
     }
 

@@ -8,8 +8,8 @@
 
 use std::rc::Rc;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::super::markdown::{self, RowEnv};
 use super::super::{
@@ -201,50 +201,11 @@ impl ChatPane {
         if index == self.rows.len() {
             return self.working_row(cx);
         }
-        let row = self.rows[index].clone();
+        let row = Rc::clone(&self.rows[index]);
+        let block_count = self.row_meta[index].0;
         let count = self.rows.len();
         let current = self.current_row == Some(index);
         let focus = self.row_focus[&row.key].clone().tab_stop(current);
-        let screen = cx.entity().downgrade();
-        let on_link: crate::view::Handler = {
-            let screen = screen.clone();
-            Rc::new(move |url, _, cx| {
-                let _ = screen.update(cx, |this, cx| {
-                    this.log("link activated", serde_json::json!({ "url": url }));
-                    (this.options.opener)(&url, cx);
-                });
-            })
-        };
-        let on_copy: crate::view::Handler = {
-            let screen = screen.clone();
-            Rc::new(move |text, _, cx| {
-                let _ = screen.update(cx, |this, cx| {
-                    this.log("copied", serde_json::json!({ "text": text }));
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                });
-            })
-        };
-        let on_image: crate::view::Handler = {
-            let screen = screen.clone();
-            Rc::new(move |url, window, cx| {
-                let _ = screen.update(cx, |this, cx| {
-                    this.log("image activated", serde_json::json!({ "url": url }));
-                    let file = crate::state::files::picture(
-                        std::path::Path::new(&url),
-                        &*this.options.core,
-                    );
-                    if let Ok(file) = file {
-                        this.open_lightbox(super::Picture::File(file), window, cx);
-                    }
-                });
-            })
-        };
-        let on_toggle: crate::view::Handler = {
-            let screen = screen.clone();
-            Rc::new(move |key, _, cx| {
-                let _ = screen.update(cx, |this, cx| this.toggle(key, cx));
-            })
-        };
         let mut env = RowEnv {
             row: index,
             key: row.key.clone(),
@@ -257,25 +218,19 @@ impl ChatPane {
             parts: 0,
             blocks: 0,
             // A streaming row's last block is the one being written.
-            unsettled_from: row
-                .live
-                .then(|| markdown::block_count(&row.pieces).saturating_sub(1)),
-            on_link,
-            on_copy,
-            on_image,
-            pictures: {
-                let core = self.options.core.clone();
-                Rc::new(move |path| crate::state::files::picture(path, &*core))
-            },
-            on_toggle,
+            unsettled_from: row.live.then(|| block_count.saturating_sub(1)),
+            on_link: self.row_handlers.on_link.clone(),
+            on_copy: self.row_handlers.on_copy.clone(),
+            on_image: self.row_handlers.on_image.clone(),
+            pictures: self.row_handlers.pictures.clone(),
+            on_toggle: self.row_handlers.on_toggle.clone(),
             code_scrolls: &mut self.code_scrolls,
         };
         let register = markdown::prose();
         let content = markdown::pieces(&mut env, &row.pieces, register, cx);
         env.finish(self.leaves[index].len());
         assert_eq!(
-            env.blocks,
-            markdown::block_count(&row.pieces),
+            env.blocks, block_count,
             "row {index} drew a block count its pieces do not have"
         );
         drop(env);
@@ -297,15 +252,11 @@ impl ChatPane {
         // A streaming message is named by its writer alone until it
         // settles (open item b): its name changes once, at the end, and a
         // reader on it then hears the whole answer once.
-        let text = if row.live {
-            String::new()
-        } else {
-            markdown::spoken_pieces(&row.pieces)
-        };
-        let name = if text.is_empty() {
+        let spoken_text = &self.row_meta[index].1;
+        let name = if spoken_text.is_empty() {
             sender
         } else {
-            format!("{sender}, {text}")
+            format!("{sender}, {spoken_text}")
         };
         let body = match row.kind {
             RowKind::User => {
@@ -392,9 +343,31 @@ impl ChatPane {
                         }),
                 )
             }
-            // `.activity > summary { width: fit-content }`: folds and rows
-            // take their content's width.
-            RowKind::Work | RowKind::Notice => div()
+            // T3 Code work-log block: full-width so the TurnSummary hairline
+            // spans the transcript cleanly; expanded turn summaries close with
+            // the same subtle hairline divider.
+            RowKind::Work => {
+                let expanded_summary = matches!(
+                    row.pieces.first(),
+                    Some(crate::state::rows::Piece::Fold {
+                        kind: crate::state::rows::FoldKind::TurnSummary,
+                        open: true,
+                        ..
+                    })
+                );
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(2.))
+                    .when(expanded_summary, |d| {
+                        d.pb(px(8.)).border_b_1().border_color(colour::line())
+                    })
+                    .children(content)
+            }
+            RowKind::Notice => div()
+                .w_full()
                 .flex()
                 .flex_col()
                 .items_start()
@@ -402,6 +375,7 @@ impl ChatPane {
                 .children(content),
             RowKind::Assistant => div().max_w(relative(0.94)).children(content),
         };
+        let screen = cx.entity().downgrade();
         let screen_focus = screen.clone();
         let screen_scroll = screen.clone();
         ring(
@@ -572,49 +546,53 @@ impl ChatPane {
 // chat (stage four's chat agent): the working line, the empty chat, the
 // read that failed.
 impl ChatPane {
-    /// The working line (`.pending` with `Ticker`): three dots and `Working
-    /// for <elapsed>`, or the harness's status with the elapsed time; the
-    /// list's item after the rows while a turn runs. The dots step once a
-    /// second with the clock (the page's 2 s, six-step pulse would redraw
-    /// every frame).
+    /// The working line (T3 Code `WorkingTimelineRow`): clean muted
+    /// `Working for <elapsed>` (or `<status> · <elapsed>`) with tabular
+    /// numerals, subtle pulsing indicator, and a full-width bottom hairline.
     pub(crate) fn working_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let text = self.working_line(cx).unwrap_or_default();
         let fonts = crate::view::controls::fonts(cx);
         let second = (now_ms() / 1000) as usize;
-        let mut dots = div().flex().items_center().gap(px(3.));
-        for n in 0..3 {
-            dots = dots.child(
+        let pulse_opacity = if !self.moving {
+            0.75
+        } else if second.is_multiple_of(2) {
+            1.0
+        } else {
+            0.42
+        };
+        let pad = px(if self.narrow { 14. } else { 18. });
+        div()
+            .w_full()
+            .px(pad)
+            .pb(px(12.))
+            .child(
                 div()
-                    .size(px(4.))
-                    .rounded_full()
-                    .bg(colour::dim_70())
-                    // At rest (`view::motion`) each at its mid opacity.
-                    .opacity(if !self.moving {
-                        0.75
-                    } else if (second + 3 - n).is_multiple_of(3) {
-                        1.
-                    } else {
-                        0.5
-                    }),
-            );
-        }
-        crate::view::theme::text(
-            div()
-                .id("working")
-                .role(Role::Group)
-                .aria_label(text.clone())
-                .px(px(18.))
-                .pb(px(16.))
-                .min_h(px(24.))
-                .flex()
-                .items_center()
-                .gap(px(8.)),
-            crate::view::theme::TextKind::Ticker,
-            &fonts,
-        )
-        .child(div().w(px(20.)).flex().justify_center().child(dots))
-        .child(text)
-        .into_any_element()
+                    .id("working")
+                    .role(Role::Group)
+                    .aria_label(text.clone())
+                    .w_full()
+                    .pt(px(2.))
+                    .pb(px(8.))
+                    .border_b_1()
+                    .border_color(colour::line())
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .font_family(fonts.ui.clone())
+                    .text_size(px(13.5))
+                    .line_height(px(20.))
+                    .text_color(colour::dim())
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(colour::dim())
+                            .opacity(pulse_opacity),
+                    )
+                    .child(text),
+            )
+            .into_any_element()
     }
 
     /// The empty chat (`.empty-hint`): the grass block at 56 px, `What

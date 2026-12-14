@@ -379,6 +379,12 @@ pub struct Registry {
     // full opaque (bit 8: it uses its shape for light and can occlude).
     state_light_info: Vec<u16>,
     state_fluid: Vec<FluidId>,
+    // 4-bit heightmap opacity mask per state (MotionBlocking, MotionBlockingNoLeaves, OceanFloor, WorldSurface).
+    state_heightmap_mask: Vec<u8>,
+    // Dense sturdiness bitmask per state; bit 31 flags dynamic-shape refusal.
+    state_sturdy: Vec<u32>,
+    // BaseRailBlock instances by state.
+    state_is_rail: Vec<bool>,
     // The index of "true" among each property's values, 0xFFFF where it has none.
     property_true: Vec<u16>,
     state_values: Vec<[u8; MAX_PROPERTIES]>,
@@ -482,6 +488,9 @@ impl Registry {
             state_light: Vec::new(),
             state_light_info: Vec::new(),
             state_fluid: Vec::new(),
+            state_heightmap_mask: Vec::new(),
+            state_sturdy: Vec::new(),
+            state_is_rail: Vec::new(),
             property_true: Vec::new(),
             state_values: Vec::new(),
             slots: Vec::new(),
@@ -885,6 +894,23 @@ impl Registry {
             data.light_block as u16 | (data.light_emission as u16) << 4 | (conditional as u16) << 8
         }).collect();
         registry.state_fluid = registry.states.iter().map(|data| data.fluid).collect();
+        registry.state_heightmap_mask = registry.states.iter().map(|data| {
+            let f = data.flags;
+            let fluid = data.fluid != EMPTY_FLUID;
+            let mb = f & BLOCKS_MOTION != 0 || fluid;
+            let mb_nl = mb && f & LEAVES == 0;
+            let of = f & BLOCKS_MOTION != 0;
+            let ws = f & AIR == 0;
+            (mb as u8) | ((mb_nl as u8) << 1) | ((of as u8) << 2) | ((ws as u8) << 3)
+        }).collect();
+        registry.state_sturdy = registry.states.iter().map(|data| {
+            let refuse = data.flags & DYNAMIC_SHAPE != 0
+                && !matches!(registry.blocks[data.block as usize].class.as_str(), "ShulkerBoxBlock" | "ScaffoldingBlock" | "PowderSnowBlock");
+            data.sturdy | ((refuse as u32) << 31)
+        }).collect();
+        registry.state_is_rail = registry.states.iter().map(|data| {
+            matches!(registry.blocks[data.block as usize].class.as_str(), "RailBlock" | "PoweredRailBlock" | "DetectorRailBlock")
+        }).collect();
         registry.property_true = registry.properties.iter().map(|property| property.true_index.unwrap_or(0xFFFF)).collect();
         let n_properties = registry.properties.len();
         registry.slots = vec![0; registry.blocks.len() * n_properties];
@@ -981,19 +1007,28 @@ impl Registry {
     }
 
     #[inline]
-    // BlockStateBase.isFaceSturdy. A block with a dynamic shape answers from
-    // the level (its block entity, its position), which the dump cannot
-    // hold: those refuse (crate::shape_ops::is_face_sturdy reads them), but
-    // for shulker boxes, whose shape is the dumped full block while the lid is
-    // closed (shulker_box.rs refuses where a lid would open), and scaffolding
-    // and powder snow, whose support shape (getCollisionShape for no entity)
-    // is the dump's.
+    pub fn heightmap_mask(&self, state: State) -> u8 {
+        self.state_heightmap_mask[state as usize]
+    }
+
+    #[inline]
+    pub fn is_rail(&self, state: State) -> bool {
+        self.state_is_rail[state as usize]
+    }
+
+    #[inline]
     pub fn sturdy(&self, state: State, direction: crate::dir::Dir, support: Support) -> bool {
-        let data = &self.states[state as usize];
-        if data.flags & DYNAMIC_SHAPE != 0 && !matches!(self.blocks[data.block as usize].class.as_str(), "ShulkerBoxBlock" | "ScaffoldingBlock" | "PowderSnowBlock") {
-            crate::level::refuse(format!("face sturdiness of {}, a dynamic shape", self.describe(state)));
+        let s = self.state_sturdy[state as usize];
+        if s & (1 << 31) != 0 {
+            self.refuse_dynamic_sturdy(state);
         }
-        data.sturdy & (1 << (direction as u32 * 3 + support as u32)) != 0
+        s & (1 << (direction as u32 * 3 + support as u32)) != 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refuse_dynamic_sturdy(&self, state: State) -> ! {
+        crate::level::refuse(format!("face sturdiness of {}, a dynamic shape", self.describe(state)));
     }
 
     pub fn default_state(&self, block: BlockId) -> State {

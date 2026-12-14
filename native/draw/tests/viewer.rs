@@ -334,7 +334,7 @@ fn scene_with(
         .map(|(n, p)| (*n, [p[0], p[1] + Y, p[2]]))
         .collect();
     let kept = mcbench_draw::store::Kept {
-        blueprint: common::blueprint(&lifted),
+        blueprint: common::blueprint(&lifted).into(),
         y_offset: Y,
         entities,
         used: 0,
@@ -398,7 +398,7 @@ fn dropping_a_world_frees_its_scenes() {
     .unwrap();
     let gpu = mcbench_draw::gpu::Gpu::open(&common::choice()).unwrap();
     let kept = mcbench_draw::store::Kept {
-        blueprint: mcbench_draw::synthetic::blueprint(&mcbench_draw::synthetic::world()),
+        blueprint: mcbench_draw::synthetic::blueprint(&mcbench_draw::synthetic::world()).into(),
         y_offset: 64,
         entities: Vec::new(),
         used: 0,

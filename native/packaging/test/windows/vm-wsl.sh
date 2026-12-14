@@ -28,7 +28,7 @@
 #   <release folder>        mcbench-lite-setup-x64.exe
 #   <sandbox assets folder> guest-base-x86_64.tar.zst and rootfs-x86_64.tar.zst
 #
-# Results go to ~/mcbench-native-scratch/s5/win/results/vm-wsl-<time>/.
+# Results go to ~/mcbench-scratch/s5/win/results/vm-wsl-<time>/.
 set -euo pipefail
 
 fail() { echo "vm-wsl.sh: $*" >&2; exit 1; }

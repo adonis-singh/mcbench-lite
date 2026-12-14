@@ -11,9 +11,9 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use crate::view::input::{Input, InputEvent, InputState};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::super::controls::fonts;
 use super::super::icons::{self, Icon};
@@ -149,6 +149,7 @@ impl Sidebar {
             Ok(list) => Library::Loaded(list),
             Err(error) => Library::Failed(error),
         };
+        self.offer_gen = self.offer_gen.wrapping_add(1);
         cx.notify();
     }
 

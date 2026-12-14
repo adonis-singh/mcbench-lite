@@ -11,3 +11,4 @@ renderer/target/
 renderer/parity/target/
 # Minecraft's tables, made on each machine from the server jar (server/minecraft-tables.js)
 /core/minecraft/
+.claude/worktrees/

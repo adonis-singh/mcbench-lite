@@ -1,27 +1,330 @@
-//! A provider's pane (`ProviderPane` and `SignInRows`,
-//! `web/app.js:934-1146`; inventory `components.md` 1.7, E.7, E.8): the
-//! head with `Checked <ago>`, the Account section (the key field, or the
-//! sign-in rows, or the account with `Sign out`), the Models section
-//! ([`super::models`]) and the Runtime section.
+//! The Providers workspace (`Settings -> Providers`): a master-detail split
+//! with configured providers on the left (each with logo, name, version,
+//! status summary and enable switch, plus `+ Add provider` at the bottom)
+//! and the selected provider's detail view on the right (Account / Sign-in,
+//! Models and Runtime).
 
 use std::rc::Rc;
 
-use gpui_kit::component::input::Input;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use crate::view::input::Input;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
-use super::parts::{Row, field, pane_head, pane_title, section, value, working_dots};
+use super::parts::{
+    PaneParts, Row, Value, field, pane_head, pane_title, redacted_inline, section, working_dots,
+};
 use super::{SettingsLayer, logo, now_ms};
-use crate::state::settings::{self as panel, Draft};
+use crate::state::settings::{self as panel, Draft, Pane};
 use crate::state::sign_in::{self, Rows};
-use crate::view::controls::{Button, CopyButton, Kind, fonts};
-use crate::view::icons::Icon;
-use crate::view::theme::{self, colour, shadow};
+use crate::view::controls::{Button, CopyButton, Kind, Toggle, fonts};
+use crate::view::icons::{self, Icon};
+use crate::view::theme::{self, TextKind, colour, shadow};
 use crate::view::{Activate, ring};
 use crate::{Command, ProviderSettings};
 
 impl SettingsLayer {
-    pub(super) fn render_provider(
+    /// Renders the top-level `Providers` workspace: header (`Providers`,
+    /// `+ Add`, `Checked <ago>`) and either the empty welcome state or the
+    /// master-detail split.
+    pub(super) fn render_providers_pane(
+        &mut self,
+        draft: &Draft,
+        selected: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneParts {
+        let checked = format!("Checked {}", panel::ago(draft.checked_at, now_ms()));
+        let recheck_this = cx.entity().downgrade();
+        let recheck = Button::new("recheck", checked)
+            .kind(Kind::Ghost)
+            .with_icon(Icon::Refresh, 13.)
+            .tip("Check logins, keys and versions again")
+            .on_press(move |_, cx| {
+                let _ = recheck_this.update(cx, |s, _| s.recheck());
+            });
+        let add_this = cx.entity().downgrade();
+        let add_btn = Button::new("providers-header-add", "Add provider")
+            .kind(Kind::Raised)
+            .with_icon(Icon::Plus, 13.)
+            .tip("Connect a subscription CLI or API key")
+            .on_press(move |_, cx| {
+                let _ = add_this.update(cx, |s, cx| s.open_add_modal(cx));
+            });
+        let head = pane_head(vec![
+            div()
+                .text_color(colour::ash())
+                .child(icons::icon(Icon::Plug, 20.))
+                .into_any_element(),
+            pane_title("Providers", cx),
+            div()
+                .ml_auto()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(recheck)
+                .child(add_btn)
+                .into_any_element(),
+        ]);
+
+        let active_logins = self.active_login_ids();
+        let configured: Vec<ProviderSettings> =
+            panel::configured_providers(draft, self.os, &active_logins, &self.added_providers)
+                .into_iter()
+                .cloned()
+                .collect();
+        if configured.is_empty() {
+            return PaneParts {
+                head,
+                body: self.render_empty_providers(draft, window, cx),
+            };
+        }
+
+        let active_id = selected
+            .filter(|id| configured.iter().any(|p| p.id == *id))
+            .map(str::to_string)
+            .unwrap_or_else(|| configured[0].id.clone());
+
+        let master = self.render_provider_master(&configured, &active_id, window, cx);
+        let detail = self.render_provider_detail(draft, &active_id, window, cx);
+        let narrow = self.narrow;
+
+        let split = div()
+            .id("providers-split")
+            .flex_1()
+            .min_h_0()
+            .border_t_1()
+            .border_color(colour::line())
+            .overflow_hidden()
+            .flex()
+            .map(|d| if narrow { d.flex_col() } else { d.flex_row() })
+            .child(master)
+            .child(detail)
+            .into_any_element();
+
+        PaneParts { head, body: split }
+    }
+
+    /// Left column of the Providers split: compact list of configured
+    /// providers with logos, version badges, status subtitles, enable
+    /// toggles, and `+ Add provider` at the bottom.
+    pub(super) fn render_provider_master(
+        &mut self,
+        configured: &[ProviderSettings],
+        active_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fonts = fonts(cx);
+        let narrow = self.narrow;
+        let count = configured.len();
+        let mut list = div()
+            .id("providers-master-list")
+            .role(Role::TabList)
+            .aria_label("Configured providers")
+            .aria_orientation(accesskit::Orientation::Vertical)
+            .aria_size_of_set(count)
+            .flex()
+            .flex_col()
+            .gap(px(3.));
+
+        for (index, e) in configured.iter().enumerate() {
+            let pid = e.id.clone();
+            let active = pid == active_id;
+            let off = !e.enabled;
+            let muted = !panel::usable(e);
+            let version = e
+                .version
+                .as_ref()
+                .map(|v| format!(" v{v}"))
+                .unwrap_or_default();
+            let accessible_name = format!("{}{version}, {}", e.label, e.summary);
+            let focus = crate::view::controls::focus_for(
+                SharedString::from(format!("provider-item-{pid}")),
+                window,
+                cx,
+            )
+            .tab_stop(true);
+            let select_id = pid.clone();
+            let select_this = cx.entity().downgrade();
+            let select = Rc::new(move |window: &mut Window, cx: &mut App| {
+                let id = select_id.clone();
+                let _ = select_this.update(cx, |s, cx| {
+                    s.show_pane(Pane::Providers(Some(id)), window, cx);
+                });
+            });
+            let (click, key, a11y) = (select.clone(), select.clone(), select);
+            let toggle_id = pid.clone();
+            let toggle_this = cx.entity().downgrade();
+
+            let row = ring(
+                div()
+                    .id(SharedString::from(format!("provider-row-{pid}")))
+                    .role(Role::Tab)
+                    .aria_label(accessible_name)
+                    .aria_selected(active)
+                    .aria_position_in_set(index)
+                    .aria_size_of_set(count)
+                    .track_focus(&focus)
+                    .key_context("Part")
+                    .on_click(move |_, window, cx| click(window, cx))
+                    .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
+                        a11y(window, cx)
+                    })
+                    .on_action(move |_: &Activate, window, cx| key(window, cx)),
+            )
+            .w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if active {
+                colour::line()
+            } else {
+                colour::none()
+            })
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .cursor_pointer()
+            .when(active, |d| d.bg(colour::raised()))
+            .when(!active, |d| d.hover(|s| s.bg(colour::hover_well())))
+            .child(
+                div()
+                    .w(px(18.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .when(off, |d| d.opacity(0.45))
+                    .child(logo(&pid, 16.)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(
+                                theme::text(div(), TextKind::SettingsNavItem, &fonts)
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(if off { colour::dim() } else { colour::bone() })
+                                    .truncate()
+                                    .child(e.label.clone()),
+                            )
+                            .when_some(e.version.clone(), |d, v| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(fonts.data.clone())
+                                        .text_size(px(10.5))
+                                        .text_color(colour::dim())
+                                        .child(format!("v{v}")),
+                                )
+                            }),
+                    )
+                    .child(
+                        theme::text(div(), TextKind::SettingsValue, &fonts)
+                            .text_size(px(11.5))
+                            .text_color(if muted { colour::dim() } else { colour::ash() })
+                            .truncate()
+                            .child(e.summary.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Toggle::new(
+                        SharedString::from(format!("offer-{pid}")),
+                        format!("Offer {} in the model picker", e.label),
+                        e.enabled,
+                        move |on, _, cx| {
+                            let id = toggle_id.clone();
+                            let _ = toggle_this.update(cx, |s, cx| {
+                                s.log("toggled", serde_json::json!({ "provider": id, "on": on }));
+                                s.edit(|d| d.provider_mut(&id).entry.enabled = on, cx);
+                            });
+                        },
+                    )),
+            );
+
+            list = list.child(row);
+        }
+
+        let add_this = cx.entity().downgrade();
+        let add_focus =
+            crate::view::controls::focus_for("master-add-provider", window, cx).tab_stop(true);
+        let add_press = Rc::new(move |_: &mut Window, cx: &mut App| {
+            let _ = add_this.update(cx, |s, cx| s.open_add_modal(cx));
+        });
+        let (add_click, add_key, add_a11y) = (add_press.clone(), add_press.clone(), add_press);
+        let add_row = ring(
+            div()
+                .id("master-add-provider")
+                .role(Role::Button)
+                .aria_label("Add provider")
+                .track_focus(&add_focus)
+                .key_context("Part")
+                .on_click(move |_, window, cx| add_click(window, cx))
+                .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
+                    add_a11y(window, cx)
+                })
+                .on_action(move |_: &Activate, window, cx| add_key(window, cx)),
+        )
+        .w_full()
+        .mt(px(4.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .text_color(colour::ash())
+        .hover(|s| s.bg(colour::hover_well()).text_color(colour::bone()))
+        .child(icons::icon(Icon::Plus, 14.))
+        .child(
+            theme::text(div(), TextKind::SettingsNavItem, &fonts)
+                .text_size(px(12.5))
+                .child("Add provider"),
+        );
+
+        div()
+            .id("providers-master")
+            .flex_none()
+            .bg(colour::bedrock())
+            .map(|d| {
+                if narrow {
+                    d.w_full()
+                        .max_h(px(184.))
+                        .border_b_1()
+                        .border_color(colour::line())
+                } else {
+                    d.w(px(252.))
+                        .h_full()
+                        .border_r_1()
+                        .border_color(colour::line())
+                }
+            })
+            .overflow_y_scroll()
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .child(list)
+            .child(add_row)
+            .into_any_element()
+    }
+
+    /// Right column of the Providers split: the selected provider's header,
+    /// Account / Sign-in, Models, and Runtime sections.
+    fn render_provider_detail(
         &mut self,
         draft: &Draft,
         id: &str,
@@ -30,38 +333,79 @@ impl SettingsLayer {
     ) -> AnyElement {
         let fonts = fonts(cx);
         let entry = draft.provider(id).entry.clone();
-        let checked = format!("Checked {}", panel::ago(draft.checked_at, now_ms()));
-        let this = cx.entity().downgrade();
-        let recheck = Button::new("recheck", checked)
-            .kind(Kind::Ghost)
-            .with_icon(Icon::Refresh, 13.)
-            .tip("Check logins, keys and versions again")
-            .on_press(move |_, cx| {
-                let _ = this.update(cx, |s, _| s.recheck());
-            });
-        let mut head = vec![logo(id, 22.), pane_title(&entry.label, cx)];
-        if let Some(version) = &entry.version {
-            head.push(
-                div()
-                    .font_family(fonts.data.clone())
-                    .text_size(px(12.))
-                    .text_color(colour::dim())
-                    .child(format!("v{version}"))
-                    .into_any_element(),
+        let detail_head = div()
+            .id("provider-detail-head")
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .pb(px(4.))
+            .child(logo(id, 22.))
+            .child(
+                theme::text(
+                    div()
+                        .id("provider-detail-title")
+                        .role(Role::Heading)
+                        .aria_label(entry.label.clone())
+                        .aria_level(3),
+                    TextKind::SettingsRowTitle,
+                    &fonts,
+                )
+                .text_size(px(16.))
+                .font_weight(FontWeight(600.))
+                .child(entry.label.clone()),
+            )
+            .when_some(entry.version.clone(), |d, v| {
+                d.child(
+                    div()
+                        .font_family(fonts.data.clone())
+                        .text_size(px(11.5))
+                        .text_color(colour::dim())
+                        .child(format!("v{v}")),
+                )
+            })
+            .child(
+                theme::text(
+                    super::parts::text_label("provider-detail-status", entry.summary.clone()),
+                    TextKind::SettingsValue,
+                    &fonts,
+                )
+                .ml_auto()
+                .px(px(9.))
+                .py(px(3.))
+                .rounded_full()
+                .bg(colour::well())
+                .border_1()
+                .border_color(colour::line())
+                .text_size(px(11.5))
+                .text_color(if panel::usable(&entry) {
+                    colour::ash()
+                } else {
+                    colour::dim()
+                }),
             );
-        }
-        head.push(div().ml_auto().child(recheck).into_any_element());
+
         let account = self.account(draft, &entry, window, cx);
         let models = self.render_models(&entry, window, cx);
         let runtime = self.runtime(&entry, cx);
+
         div()
-            .flex()
-            .flex_col()
-            .gap(px(26.))
-            .child(pane_head(head))
-            .child(account)
-            .child(models)
-            .child(runtime)
+            .id("providers-detail")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.detail_scroll)
+            .p(px(if self.narrow { 16. } else { 22. }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(22.))
+                    .child(detail_head)
+                    .child(account)
+                    .child(models)
+                    .child(runtime),
+            )
             .into_any_element()
     }
 
@@ -88,21 +432,50 @@ impl SettingsLayer {
                     .render(cx),
             );
         } else if sign_in::is_signed_in(entry) {
-            let (title, help) = sign_in::signed_in_row(entry);
+            let (_, plan) = sign_in::signed_in_row(entry);
             let this = cx.entity().downgrade();
             let id = entry.id.clone();
+            let mut row = Row::new("row-account", "Signed in").first(true);
+            if let Some(account) = entry.account.as_deref() {
+                let reveal_key = format!("account:{}", entry.id);
+                let revealed = self.is_personal_revealed(&reveal_key);
+                let toggle_this = cx.entity().downgrade();
+                let toggle: crate::view::Press = Rc::new(move |_, cx| {
+                    let key = reveal_key.clone();
+                    let _ = toggle_this.update(cx, |s, cx| s.toggle_personal(key, cx));
+                });
+                let pill = redacted_inline(
+                    SharedString::from(format!("account-email-{}", entry.id)),
+                    account,
+                    revealed,
+                    false,
+                    toggle,
+                    cx,
+                );
+                let line = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(pill)
+                    .when_some(plan, |d, plan| {
+                        d.child(div().text_color(colour::dim()).child("\u{b7}"))
+                            .child(div().text_color(colour::ash()).child(plan))
+                    })
+                    .into_any_element();
+                row = row.help_element(line);
+            } else if let Some(plan) = plan {
+                row = row.help(plan);
+            }
             rows.push(
-                Row::new("row-account", title)
-                    .first(true)
-                    .help(help)
-                    .control(Button::new("sign-out", "Sign out").on_press(move |_, cx| {
-                        let id = id.clone();
-                        let _ = this.update(cx, |s, _| {
-                            s.log("sign out", serde_json::json!({ "provider": id }));
-                            s.core.send(Command::SignOut { provider: id });
-                        });
-                    }))
-                    .render(cx),
+                row.control(Button::new("sign-out", "Sign out").on_press(move |_, cx| {
+                    let id = id.clone();
+                    let _ = this.update(cx, |s, _| {
+                        s.log("sign out", serde_json::json!({ "provider": id }));
+                        s.core.send(Command::SignOut { provider: id });
+                    });
+                }))
+                .render(cx),
             );
         } else {
             rows.extend(self.sign_in_rows(entry, window, cx));
@@ -169,8 +542,6 @@ impl SettingsLayer {
                 crate::view::ring(div().id("installing"))
                     .role(Role::Status)
                     .aria_label(format!("{title}. {help}"))
-                    // It holds the focus the button that started it had,
-                    // so the reader hears it change (not a Tab stop).
                     .track_focus(&focus.clone().tab_stop(false))
                     .child(
                         Row::new("row-installing", title)
@@ -184,7 +555,6 @@ impl SettingsLayer {
             Rows::Starting => vec![
                 Row::new("row-starting", "Starting the sign-in")
                     .first(true)
-                    .help("Waiting for the sign-in address.")
                     .control(cancel(cx))
                     .render(cx),
             ],
@@ -268,7 +638,6 @@ impl SettingsLayer {
                     let log = self.log.clone();
                     rows.push(
                         Row::new("row-user-code", "One-time code")
-                            .help("Enter this code on the sign-in page.")
                             .control(
                                 div()
                                     .id("user-code")
@@ -339,12 +708,11 @@ impl SettingsLayer {
                                     let _ = this.update(cx, |s, cx| s.submit_code(cx));
                                 }),
                         );
-                    rows.push(
-                        Row::new("row-code", "Code from the sign-in page")
-                            .help(help)
-                            .control(form)
-                            .render(cx),
-                    );
+                    let mut row = Row::new("row-code", "Code from the sign-in page");
+                    if let Some(help) = help {
+                        row = row.help(help);
+                    }
+                    rows.push(row.control(form).render(cx));
                 }
                 rows
             }
@@ -414,38 +782,61 @@ impl SettingsLayer {
     /// The Runtime section.
     fn runtime(&mut self, entry: &ProviderSettings, cx: &mut Context<Self>) -> AnyElement {
         let mut rows: Vec<Row> = Vec::new();
+        let id = |text: String, copy: &'static str| Value::Id {
+            text,
+            copy,
+            log: self.log.clone(),
+        };
+        let path_value = |this: &Self, key_prefix: &str, text: String, copy: &'static str| {
+            if panel::split_personal_path(&text).is_some() {
+                let key = format!("runtime:{key_prefix}:{}", entry.id);
+                let revealed = this.is_personal_revealed(&key);
+                let toggle_this = cx.entity().downgrade();
+                let on_toggle: crate::view::Press = Rc::new(move |_, cx| {
+                    let key = key.clone();
+                    let _ = toggle_this.update(cx, |s, cx| s.toggle_personal(key, cx));
+                });
+                Value::RedactedId {
+                    text,
+                    revealed,
+                    copy,
+                    log: this.log.clone(),
+                    on_toggle,
+                }
+            } else {
+                Value::Id {
+                    text,
+                    copy,
+                    log: this.log.clone(),
+                }
+            }
+        };
         if let Some(runtime) = &entry.runtime {
-            rows.push(
-                Row::new("row-binary", "Binary")
-                    .help(panel::binary_help(&runtime.binary_env, &runtime.binary))
-                    .control(value(
-                        runtime
-                            .binary_value
-                            .clone()
-                            .unwrap_or_else(|| runtime.binary.clone()),
-                        true,
-                        cx,
-                    )),
-            );
-            rows.push(
-                Row::new("row-home", "Config directory")
-                    .help(panel::home_help(&runtime.home_env))
-                    .control(value(runtime.resolved_home.clone(), true, cx)),
-            );
-        }
-        if let Some(endpoint) = &entry.endpoint {
-            rows.push(Row::new("row-endpoint", "Endpoint").control(value(
-                endpoint.clone(),
-                true,
-                cx,
+            let binary = runtime
+                .binary_value
+                .clone()
+                .unwrap_or_else(|| runtime.binary.clone());
+            rows.push(Row::new("row-binary", "Binary").value(path_value(
+                self,
+                "binary",
+                binary,
+                "Copy the binary's path",
+            )));
+            rows.push(Row::new("row-home", "Config folder").value(path_value(
+                self,
+                "home",
+                runtime.resolved_home.clone(),
+                "Copy the folder's path",
             )));
         }
-        rows.push(Row::new("row-protocol", "Protocol").control(value(
-            entry.protocol.clone(),
-            false,
-            cx,
-        )));
-        if !entry.harness && entry.id != "codex" {
+        if let Some(endpoint) = &entry.endpoint {
+            rows.push(
+                Row::new("row-endpoint", "Endpoint")
+                    .value(id(endpoint.clone(), "Copy the address")),
+            );
+        }
+        rows.push(Row::new("row-protocol", "Protocol").value(Value::Text(entry.protocol.clone())));
+        if !entry.harness {
             rows.push(Row::new("row-loop", panel::LOOP.0).help(panel::LOOP.1));
         }
         for (index, (title, help)) in panel::runtime_notes(&entry.id).iter().enumerate() {
@@ -466,15 +857,15 @@ impl SettingsLayer {
 /// assistive technology, no copy, cut or keyboard selection; paste works),
 /// monospace, 300 px.
 pub(super) fn key_field(
-    input: &Entity<gpui_kit::component::input::InputState>,
+    input: &Entity<crate::view::input::InputState>,
     window: &Window,
     cx: &App,
 ) -> AnyElement {
-    use gpui_kit::base::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
-    use gpui_kit::component::input::{
+    use crate::view::input::{
         Copy, Cut, SelectAll, SelectToEnd, SelectToEndOfLine, SelectToNextWordEnd,
         SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine,
     };
+    use crate::view::input::{SelectDown, SelectLeft, SelectRight, SelectUp};
     let fonts = fonts(cx);
     let focused = input.read(cx).focus_handle(cx).is_focused(window);
     let refuse = |d: Stateful<Div>| {
@@ -515,7 +906,7 @@ pub(super) fn key_field(
         div().flex_1().min_w_0().child(
             Input::new(input)
                 .aria_label("API key")
-                .content_type(gpui_kit::component::input::InputContentType::Password)
+                .password()
                 .appearance(false)
                 .text_size(px(12.5)),
         ),

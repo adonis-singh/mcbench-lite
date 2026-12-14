@@ -91,6 +91,24 @@ pub fn read(path: &Path) -> Result<Vec<u8>, String> {
 // each texture's box in texels, and the half-texel the shader clamps
 // sampling inside a box by, per axis, in the square's coordinates (the
 // page's `pixelSize`, kept as the page computes it over its own image).
+// Precomputed face of a unit-grid cube block for direct-to-UnitQuad meshing
+// (bypasses Tile float round-trip, matrix transform, normal_of, and tint_map
+// hash lookups for 99.7%+ of blocks).
+#[derive(Clone, Copy, Debug)]
+pub struct FastFace {
+    pub dir: u8,
+    pub cull_dir: u8,
+    pub opaque_mip: u8,
+    pub w0_const: u32,
+    pub w1_const: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FastCube {
+    pub start: u32,
+    pub len: u16,
+}
+
 pub struct Atlas {
     pub side: u32,
     pub levels: Vec<Vec<u8>>,
@@ -98,6 +116,24 @@ pub struct Atlas {
     pub pixel: [f32; 2],
     // Mip levels are blended linearly (the block atlas) or not used.
     pub mipmapped: bool,
+    // Precomputed per-material lookup tables for compact UnitQuad rendering
+    // (populated by Assets::load for the block atlas before levels are freed).
+    pub material_boxes: Vec<Option<[u32; 4]>>,
+    pub material_rects: Vec<[f32; 4]>,
+    pub material_opaque: Vec<bool>,
+    // Lowest mip level where all texels in [lvl..levels.len()] have alpha == 255
+    // (0 = always opaque solid; 2 = opaque from mip 2 onward like leaves; 255 = never).
+    pub material_opaque_mip: Vec<u8>,
+    // Per block state: true iff the state renders as a non-offset, non-blended
+    // full unit cube whose 6 faces all have material_opaque_mip <= 2.
+    pub state_mip2_opaque: Vec<bool>,
+    // Per block state: direct-to-UnitQuad face slice into `fast_faces`, when
+    // every face of the state packs cleanly as an unblended UnitQuad.
+    pub fast_cubes: Vec<Option<FastCube>>,
+    pub fast_faces: Vec<FastFace>,
+    // Deduplicated RGB tints (index 0 is always [1.0, 1.0, 1.0, 1.0]).
+    pub tints: Vec<[f32; 4]>,
+    pub tint_map: HashMap<[u32; 3], u16>,
 }
 
 // see_build's block atlas as the GPU samples it: the image on a square of
@@ -161,6 +197,15 @@ pub fn block_atlas(png: &[u8], map: &[u8]) -> Result<Atlas, String> {
         boxes,
         pixel: [1.0 / side as f32; 2],
         mipmapped: true,
+        material_boxes: Vec::new(),
+        material_rects: vec![[0.0; 4]],
+        material_opaque: Vec::new(),
+        material_opaque_mip: Vec::new(),
+        state_mip2_opaque: Vec::new(),
+        fast_cubes: Vec::new(),
+        fast_faces: Vec::new(),
+        tints: vec![[1.0; 4]],
+        tint_map: HashMap::new(),
     })
 }
 
@@ -328,6 +373,15 @@ pub fn entity_atlas(json: &serde_json::Value, jar: &Path) -> Result<Atlas, Strin
         boxes,
         pixel: [width as f32 / (longest * s), height as f32 / (longest * s)],
         mipmapped: false,
+        material_boxes: Vec::new(),
+        material_rects: vec![[0.0; 4]],
+        material_opaque: Vec::new(),
+        material_opaque_mip: Vec::new(),
+        state_mip2_opaque: Vec::new(),
+        fast_cubes: Vec::new(),
+        fast_faces: Vec::new(),
+        tints: vec![[1.0; 4]],
+        tint_map: HashMap::new(),
     })
 }
 
@@ -480,7 +534,8 @@ impl Assets {
         let layers = String::from_utf8(read(&paths.render_layers)?)
             .map_err(|_| "The render layers are not UTF-8".to_string())?;
         let facts = facts(&table, &layers, &pack)?;
-        let atlas = block_atlas(&read(&paths.atlas)?, &read(&paths.atlas_map)?)?;
+        let mut atlas = block_atlas(&read(&paths.atlas)?, &read(&paths.atlas_map)?)?;
+        populate_unit_tables(&mut atlas, &names, &pack, &facts);
         let level = overworld(&paths.client_jar)?;
         Ok(Assets {
             pack,
@@ -514,4 +569,339 @@ impl Assets {
         let _ = self.entity.set(EntityAssets { capture, atlas });
         Ok(self.entity.get().expect("just set"))
     }
+}
+
+fn populate_unit_tables(atlas: &mut Atlas, names: &[String], pack: &Pack, facts: &[Facts]) {
+    let side_f = atlas.side as f32;
+    let mut box_opaque_mip: HashMap<[u32; 4], u8> = HashMap::new();
+    atlas.material_boxes = Vec::with_capacity(names.len());
+    atlas.material_rects = Vec::with_capacity(names.len().max(1));
+    atlas.material_opaque = Vec::with_capacity(names.len());
+    atlas.material_opaque_mip = Vec::with_capacity(names.len());
+    for name in names {
+        let b = atlas.boxes.get(name).copied();
+        atlas.material_boxes.push(b);
+        if let Some(b) = b {
+            atlas.material_rects.push([
+                b[0] as f32 / side_f,
+                b[1] as f32 / side_f,
+                b[2] as f32 / side_f,
+                b[3] as f32 / side_f,
+            ]);
+            let mip = *box_opaque_mip.entry(b).or_insert_with(|| {
+                let mut first_opaque: Option<u8> = None;
+                for (lvl, data) in atlas.levels.iter().enumerate() {
+                    let s = (atlas.side >> lvl) as usize;
+                    let x0 = (b[0] >> lvl) as usize;
+                    let y0 = (b[1] >> lvl) as usize;
+                    let x1 = ((b[2] >> lvl) as usize).max(x0 + 1).min(s);
+                    let y1 = ((b[3] >> lvl) as usize).max(y0 + 1).min(s);
+                    let mut all_opaque = true;
+                    'check: for y in y0..y1 {
+                        let row = y * s;
+                        for x in x0..x1 {
+                            if data[(row + x) * 4 + 3] < 255 {
+                                all_opaque = false;
+                                break 'check;
+                            }
+                        }
+                    }
+                    if all_opaque {
+                        if first_opaque.is_none() {
+                            first_opaque = Some(lvl as u8);
+                        }
+                    } else {
+                        first_opaque = None;
+                    }
+                }
+                first_opaque.unwrap_or(255)
+            });
+            atlas.material_opaque_mip.push(mip);
+            atlas.material_opaque.push(mip == 0);
+        } else {
+            atlas.material_rects.push([0.0; 4]);
+            atlas.material_opaque_mip.push(255);
+            atlas.material_opaque.push(false);
+        }
+    }
+    if atlas.material_rects.is_empty() {
+        atlas.material_rects.push([0.0; 4]);
+    }
+
+    // Identify block states that render as a full [0..1]^3 cube whose 6 faces
+    // are all 100% opaque from mip level 2 onward (solid blocks and all leaves).
+    let apply_mat = |p: [f32; 3], m: &[f32; 12]| -> [f32; 3] {
+        [
+            m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3],
+            m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7],
+            m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11],
+        ]
+    };
+    let mut state_mip2_opaque = vec![false; pack.states.len()];
+    for (s, st) in pack.states.iter().enumerate() {
+        if st.has(mcbench_renderer::pack::AIR)
+            || facts[s].model_blended
+            || facts[s].fluid_blended
+            || st.selection == mcbench_renderer::pack::NONE
+        {
+            continue;
+        }
+        if pack.renders[pack.render_of[s] as usize].offset != 0 {
+            continue;
+        }
+        let sel = &pack.selections[st.selection as usize];
+        if sel.multipart || sel.sets.len() != 1 {
+            continue;
+        }
+        let set = &pack.sets[sel.sets[0] as usize];
+        if set.variants.is_empty() {
+            continue;
+        }
+        let all_variants_ok = set.variants.iter().all(|&(_, vi)| {
+            let mcbench_renderer::pack::Variant::Model {
+                mesh,
+                transformed,
+                matrix: vmat,
+                ..
+            } = pack.variants[vi as usize]
+            else {
+                return false;
+            };
+            let mesh = &pack.meshes[mesh as usize];
+            mesh.elements.iter().any(|&ei| {
+                let elem = &pack.elements[ei as usize];
+                let emat = &pack.matrices[elem.matrix as usize];
+                let (mut mn, mut mx) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                for ci in 0..8 {
+                    let mut p = [
+                        if ci & 1 == 0 { elem.from[0] } else { elem.to[0] },
+                        if ci & 2 == 0 { elem.from[1] } else { elem.to[1] },
+                        if ci & 4 == 0 { elem.from[2] } else { elem.to[2] },
+                    ];
+                    p = apply_mat(p, emat);
+                    if transformed {
+                        p = apply_mat(p, &pack.matrices[vmat as usize]);
+                    }
+                    for k in 0..3 {
+                        mn[k] = mn[k].min(p[k]);
+                        mx[k] = mx[k].max(p[k]);
+                    }
+                }
+                let unit_cube = (0..3).all(|k| mn[k].abs() < 1e-4 && (mx[k] - 1.0).abs() < 1e-4);
+                if !unit_cube {
+                    return false;
+                }
+                let mut mask = 0u8;
+                for face in &elem.faces {
+                    if face.texture >= 0
+                        && atlas
+                            .material_opaque_mip
+                            .get(face.texture as usize)
+                            .copied()
+                            .unwrap_or(255)
+                            <= 2
+                    {
+                        mask |= 1u8 << face.direction;
+                    }
+                }
+                mask == 0x3f
+            })
+        });
+        state_mip2_opaque[s] = all_variants_ok;
+    }
+    atlas.state_mip2_opaque = state_mip2_opaque;
+
+    let mut tints = vec![[1.0f32; 4]];
+    let mut tint_map: HashMap<[u32; 3], u16> = HashMap::new();
+    tint_map.insert([1.0f32.to_bits(); 3], 0);
+    for &t in &pack.tints {
+        let key = [t[0].to_bits(), t[1].to_bits(), t[2].to_bits()];
+        if !tint_map.contains_key(&key) && tints.len() < 8192 {
+            let id = tints.len() as u16;
+            tints.push([t[0], t[1], t[2], 1.0]);
+            tint_map.insert(key, id);
+        }
+    }
+    atlas.tints = tints;
+    atlas.tint_map = tint_map;
+
+    // Precompute direct-to-UnitQuad face descriptors for every deterministic
+    // non-blended, non-fluid, non-offset block state whose faces all pack
+    // cleanly as UnitQuads (stone, wood, leaves, redstone lamps, grass, etc.).
+    const CORNERS: [[usize; 4]; 6] = [
+        [0, 2, 3, 1],
+        [5, 7, 6, 4],
+        [2, 0, 4, 6],
+        [1, 3, 7, 5],
+        [0, 1, 5, 4],
+        [3, 2, 6, 7],
+    ];
+    const DIRECTIONS: [[i32; 3]; 6] = [
+        [0, -1, 0],
+        [0, 1, 0],
+        [0, 0, -1],
+        [0, 0, 1],
+        [-1, 0, 0],
+        [1, 0, 0],
+    ];
+    let mut dir_of = [255u8; 27];
+    for (d, &[dx, dy, dz]) in DIRECTIONS.iter().enumerate() {
+        dir_of[((dx + 1) * 9 + (dy + 1) * 3 + dz + 1) as usize] = d as u8;
+    }
+    let mut fast_cubes: Vec<Option<FastCube>> = vec![None; pack.states.len()];
+    let mut fast_faces: Vec<FastFace> = Vec::with_capacity(pack.states.len() * 2);
+    let mut tmp_faces: Vec<FastFace> = Vec::with_capacity(16);
+    for (s, st) in pack.states.iter().enumerate() {
+        if st.has(mcbench_renderer::pack::AIR)
+            || facts[s].model_blended
+            || st.selection == mcbench_renderer::pack::NONE
+        {
+            continue;
+        }
+        let render = pack.render(s as u32);
+        if render.fluid != 0 || render.offset != 0 {
+            continue;
+        }
+        let sel = &pack.selections[st.selection as usize];
+        if sel.sets.is_empty() {
+            continue;
+        }
+        tmp_faces.clear();
+        let mut ok = true;
+        'sets: for &set_idx in &sel.sets {
+            let set = &pack.sets[set_idx as usize];
+            if set.variants.len() != 1 {
+                ok = false;
+                break 'sets;
+            }
+            let vi = set.variants[0].1;
+            match pack.variants[vi as usize] {
+                mcbench_renderer::pack::Variant::Empty => {}
+                mcbench_renderer::pack::Variant::Model {
+                    mesh,
+                    transformed,
+                    matrix: vmat,
+                    directions,
+                } => {
+                    let mesh = &pack.meshes[mesh as usize];
+                    let table = &pack.directions[directions as usize];
+                    for &ei in &mesh.elements {
+                        let elem = &pack.elements[ei as usize];
+                        let emat = &pack.matrices[elem.matrix as usize];
+                        let (lo, hi) = (elem.from, elem.to);
+                        let raw_corners = [
+                            [lo[0], lo[1], lo[2]],
+                            [lo[0], lo[1], hi[2]],
+                            [hi[0], lo[1], lo[2]],
+                            [hi[0], lo[1], hi[2]],
+                            [lo[0], hi[1], lo[2]],
+                            [lo[0], hi[1], hi[2]],
+                            [hi[0], hi[1], lo[2]],
+                            [hi[0], hi[1], hi[2]],
+                        ];
+                        let mut xformed = [[0.0f32; 3]; 8];
+                        for i in 0..8 {
+                            let mut p = apply_mat(raw_corners[i], emat);
+                            if transformed {
+                                p = apply_mat(p, &pack.matrices[vmat as usize]);
+                            }
+                            xformed[i] = p;
+                        }
+                        for face in &elem.faces {
+                            if face.texture < 0 {
+                                ok = false;
+                                break 'sets;
+                            }
+                            let tex = face.texture as u32;
+                            if atlas
+                                .material_boxes
+                                .get(tex as usize)
+                                .copied()
+                                .flatten()
+                                .is_none()
+                            {
+                                ok = false;
+                                break 'sets;
+                            }
+                            let opaque_mip = atlas
+                                .material_opaque_mip
+                                .get(tex as usize)
+                                .copied()
+                                .unwrap_or(255);
+                            if opaque_mip > 2 {
+                                ok = false;
+                                break 'sets;
+                            }
+                            let color = if face.tinted {
+                                pack.tints[st.tint as usize]
+                            } else {
+                                [1.0, 1.0, 1.0]
+                            };
+                            let tint_key =
+                                [color[0].to_bits(), color[1].to_bits(), color[2].to_bits()];
+                            let Some(&tint_id) = atlas.tint_map.get(&tint_key) else {
+                                ok = false;
+                                break 'sets;
+                            };
+                            let c = CORNERS[face.direction as usize].map(|ci| xformed[ci]);
+                            let raw_uv = [
+                                [face.uv[0], face.uv[1]],
+                                [face.uv[2], face.uv[3]],
+                                [face.uv[4], face.uv[5]],
+                                [face.uv[6], face.uv[7]],
+                            ];
+                            let normal = crate::scene::normal_of(&c);
+                            let Some((dir, uq, _)) = crate::scene::try_pack_unit_quad(
+                                &c,
+                                &raw_uv,
+                                normal,
+                                [0.0; 4],
+                                [[0.0; 2]; 4],
+                                [0, 0, 0],
+                                tex,
+                                tint_id,
+                            ) else {
+                                ok = false;
+                                break 'sets;
+                            };
+                            let cull_dir = if face.cullface == 255 {
+                                255u8
+                            } else {
+                                let d = DIRECTIONS[face.cullface as usize];
+                                let e = table[((d[0] + 1) * 9 + (d[1] + 1) * 3 + d[2] + 1) as usize];
+                                let cd = dir_of[((e[0] as i32 + 1) * 9
+                                    + (e[1] as i32 + 1) * 3
+                                    + (e[2] as i32 + 1))
+                                    as usize];
+                                if cd >= 6 {
+                                    ok = false;
+                                    break 'sets;
+                                }
+                                cd
+                            };
+                            tmp_faces.push(FastFace {
+                                dir,
+                                cull_dir,
+                                opaque_mip,
+                                w0_const: uq.w0 & !0xfff,
+                                w1_const: uq.w1,
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break 'sets;
+                }
+            }
+        }
+        if ok && !tmp_faces.is_empty() && tmp_faces.len() <= u16::MAX as usize {
+            let start = fast_faces.len() as u32;
+            let len = tmp_faces.len() as u16;
+            fast_faces.extend_from_slice(&tmp_faces);
+            fast_cubes[s] = Some(FastCube { start, len });
+        }
+    }
+    atlas.fast_cubes = fast_cubes;
+    atlas.fast_faces = fast_faces;
 }

@@ -76,6 +76,25 @@ pub struct Progress {
     pub message: String,
 }
 
+/// A stored harness-executed built-in tool call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredActivity {
+    /// The call's id.
+    pub id: String,
+    /// Normalized tool kind (`bash`, `read`, `edit`, `search`, `web_search`, etc.).
+    pub tool: String,
+    /// One-line summary.
+    pub summary: String,
+    /// Optional command or formatted input.
+    pub input: Option<String>,
+    /// Optional output text.
+    pub output: Option<String>,
+    /// `running`, `ok`, `failed`, or `cancelled`.
+    pub status: String,
+    /// Optional failure message.
+    pub error: Option<String>,
+}
+
 /// A stored message, by role.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StoredMessage {
@@ -87,6 +106,8 @@ pub enum StoredMessage {
         parts: Vec<UserPart>,
         /// The pictures the app fed back after `see_build`.
         see_build: bool,
+        /// Creation time in Unix epoch milliseconds.
+        created_at_ms: Option<i64>,
     },
     /// The model's message.
     Assistant {
@@ -100,8 +121,16 @@ pub enum StoredMessage {
         notices: Vec<(String, String)>,
         /// A harness's task list.
         plan: Option<Value>,
+        /// Harness-executed built-in tool calls.
+        activities: Vec<StoredActivity>,
         /// Its tool calls.
         tool_calls: Vec<StoredToolCall>,
+        /// Creation time in Unix epoch milliseconds.
+        created_at_ms: Option<i64>,
+        /// Wall-clock milliseconds from request telemetry, if present.
+        wall_ms: Option<u64>,
+        /// Whether the user stopped this turn.
+        stopped: bool,
     },
     /// A tool's result.
     Tool {
@@ -109,6 +138,10 @@ pub enum StoredMessage {
         tool_call_id: String,
         /// What the transcript shows of it.
         shown: Shown,
+        /// Creation time in Unix epoch milliseconds.
+        created_at_ms: Option<i64>,
+        /// Wall-clock milliseconds from tool telemetry, if present.
+        wall_ms: Option<u64>,
     },
     /// A turn's error.
     Error {
@@ -118,6 +151,8 @@ pub enum StoredMessage {
         content: String,
         /// Dismissed by the user.
         dismissed: bool,
+        /// Creation time in Unix epoch milliseconds.
+        created_at_ms: Option<i64>,
     },
 }
 
@@ -151,6 +186,7 @@ pub fn from_stored(messages: &[mcbench_store::StoredMessage]) -> Vec<StoredMessa
                             .collect(),
                     },
                     see_build: user.see_build,
+                    created_at_ms: super::turn::parse_iso_ms(&user.created_at),
                 },
                 Message::Assistant(assistant) => {
                     let tool_calls: Vec<StoredToolCall> = assistant
@@ -172,6 +208,20 @@ pub fn from_stored(messages: &[mcbench_store::StoredMessage]) -> Vec<StoredMessa
                             }
                         })
                         .collect();
+                    let activities: Vec<StoredActivity> = assistant
+                        .activities
+                        .iter()
+                        .flatten()
+                        .map(|a| StoredActivity {
+                            id: a.id.clone(),
+                            tool: a.tool.clone(),
+                            summary: a.summary.clone(),
+                            input: a.input.clone(),
+                            output: a.output.clone(),
+                            status: a.status.clone(),
+                            error: a.error.clone(),
+                        })
+                        .collect();
                     StoredMessage::Assistant {
                         id,
                         content: Some(assistant.content.clone()).filter(|c| !c.is_empty()),
@@ -183,7 +233,11 @@ pub fn from_stored(messages: &[mcbench_store::StoredMessage]) -> Vec<StoredMessa
                             .map(|n| (n.level.clone(), n.text.clone()))
                             .collect(),
                         plan: assistant.plan.as_ref().map(mcbench_store::to_json),
+                        activities,
                         tool_calls,
+                        created_at_ms: super::turn::parse_iso_ms(&assistant.created_at),
+                        wall_ms: assistant.telemetry.as_ref().map(|t| t.wall_ms),
+                        stopped: assistant.stopped,
                     }
                 }
                 Message::Tool(tool) => {
@@ -194,12 +248,15 @@ pub fn from_stored(messages: &[mcbench_store::StoredMessage]) -> Vec<StoredMessa
                     StoredMessage::Tool {
                         tool_call_id: tool.tool_call_id.clone(),
                         shown: shown_from(&mcbench_agent::tool_shown(name, &tool.content)),
+                        created_at_ms: super::turn::parse_iso_ms(&tool.created_at),
+                        wall_ms: tool.telemetry.as_ref().map(|t| t.wall_ms),
                     }
                 }
                 Message::Error(error) => StoredMessage::Error {
                     id,
                     content: error.content.clone(),
                     dismissed: error.dismissed,
+                    created_at_ms: super::turn::parse_iso_ms(&error.created_at),
                 },
             })
         })

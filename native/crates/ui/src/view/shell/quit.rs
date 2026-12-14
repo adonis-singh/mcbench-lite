@@ -24,7 +24,7 @@
 //! stays up when the builds end meanwhile, counting the builds of when it
 //! opened.
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::super::controls::{Button, Kind, fonts};
 use super::super::theme::{self, TextKind, colour, shadow};

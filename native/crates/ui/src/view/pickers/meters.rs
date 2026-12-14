@@ -13,7 +13,7 @@
 //! the chip a label named by its text, described by its tip. Both are focus
 //! stops, so a keyboard reaches what the pointer's tips say.
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::state::meters::{Chip, Context};
 use crate::view::controls::{focus_for, fonts, pointer_tip, tip};

@@ -10,8 +10,8 @@
 //! message names each prompt it came from (`promptLinks`) while its token or
 //! any of its boxes is in it. The prompt's files join the draft.
 
-use gpui_kit::component::input::{InlineField, InlineToken, InputContent};
-use gpui_kit::*;
+use crate::view::input::{InlineField, InlineToken, InputContent};
+use gpui::*;
 
 use super::ChatPane;
 use crate::state::prompts::{self, Segment};
@@ -136,6 +136,8 @@ impl ChatPane {
         let mut atoms: Vec<(std::ops::Range<usize>, Segment)> = state
             .tokens()
             .iter()
+            // slash agent: a skill's chip is its text (`$name`), no prompt.
+            .filter(|s| !s.token().id().starts_with(crate::state::slash::SKILL_TOKEN))
             .map(|s| {
                 let id = s.token().id().to_string();
                 (

@@ -167,8 +167,8 @@ pub fn asset(name: &str) -> Option<String> {
 
 /// A part of the bar drawn as a mask in `colour` (`size` px, turned by
 /// `turn` radians about its centre).
-pub fn mask(part: &str, colour: gpui_kit::Hsla, size: f32, turn: f32) -> gpui_kit::Svg {
-    use gpui_kit::{Styled as _, Transformation, px, radians, svg};
+pub fn mask(part: &str, colour: gpui::Hsla, size: f32, turn: f32) -> gpui::Svg {
+    use gpui::{Styled as _, Transformation, px, radians, svg};
     svg()
         .path(format!("{PREFIX}{part}.svg"))
         .size(px(size))

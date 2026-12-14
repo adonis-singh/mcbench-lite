@@ -18,8 +18,13 @@
 //! there, so no pseudo-terminal is needed: Claude Code 2.1.322 prints the
 //! address, then "Paste code here if prompted > ", and reads "code#state"
 //! lines from stdin; Codex 0.167.1 prints the address and a one-time code in
-//! colour, then waits for OpenAI to see the code entered. Cursor's SDK login
-//! is not here: Cursor is not in the native app.
+//! colour, then waits for OpenAI to see the code entered. The Antigravity
+//! CLI 1.5.17's `agy acp --login` (run in its box, where no display is)
+//! prints "Open this link in a browser to log in with Google:", the
+//! address, then "Then paste the authorization code, or the full URL of the
+//! page you land on, and press Enter:", and reads that line from stdin; its
+//! sign-out is the removal of its profile folder, which the app owns.
+//! Cursor's SDK login is not here: Cursor is not in the native app.
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -36,14 +41,15 @@ use crate::changes::{Changes, Watcher};
 pub const LIMIT: Duration = Duration::from_secs(10 * 60);
 const LAST_LINES: usize = 4;
 
-/// A login, which may serve several providers: ChatGPT sign-in and the
-/// Codex CLI share Codex's.
+/// A CLI subscription login.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Login {
     /// Claude Code's (`claude auth login`).
     Claude,
     /// Codex's (`codex login --device-auth`).
     Codex,
+    /// The Antigravity CLI's (`agy acp --login`, in its box).
+    Antigravity,
 }
 
 impl Login {
@@ -51,7 +57,8 @@ impl Login {
     pub fn of(provider: ProviderId) -> Result<Login, LoginError> {
         match provider {
             ProviderId::ClaudeCode => Ok(Login::Claude),
-            ProviderId::Codex | ProviderId::CodexCli => Ok(Login::Codex),
+            ProviderId::CodexCli => Ok(Login::Codex),
+            ProviderId::Antigravity => Ok(Login::Antigravity),
             other => Err(LoginError::new(
                 400,
                 format!("{} has no sign-in", other.key()),
@@ -65,7 +72,7 @@ impl Login {
     pub fn methods(self) -> Option<&'static [&'static str]> {
         match self {
             Login::Claude => Some(&["claudeai", "console"]),
-            Login::Codex => None,
+            Login::Codex | Login::Antigravity => None,
         }
     }
 
@@ -75,6 +82,18 @@ impl Login {
         match self {
             Login::Claude => claude_shown(output),
             Login::Codex => codex_shown(output),
+            Login::Antigravity => crate::harness::antigravity::login_shown(output),
+        }
+    }
+
+    /// Whether `line`, one trimmed line the person typed, is an answer the
+    /// login asks for at the address `url`: any for Claude Code's; for the
+    /// Antigravity CLI's, the code its page shows or that page's own address
+    /// for this sign-in ([`crate::harness::antigravity::login_answer`]).
+    fn answers(self, url: &str, line: &str) -> bool {
+        match self {
+            Login::Claude | Login::Codex => true,
+            Login::Antigravity => crate::harness::antigravity::login_answer(url, line),
         }
     }
 }
@@ -90,15 +109,38 @@ pub struct Command {
     pub env: Vec<(String, String)>,
 }
 
+/// Run once a login's process has ended: what its command needed while it
+/// ran goes (the Antigravity CLI's box's egress proxy).
+pub type Release = Box<dyn FnOnce() + Send>;
+
+/// How a login is ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Logout {
+    /// The CLI's own command (`claude auth logout`, `codex logout`).
+    Run(Command),
+    /// The folder that holds the login, which the app owns, emptied:
+    /// everything in it removed, the folder kept (the Antigravity CLI's
+    /// profile folder, which the macOS VM shares from its boot).
+    Empty(std::path::PathBuf),
+}
+
 /// The CLIs' side, which the harnesses know (`claude-code.js`
 /// `authCommand`, `storedLogin`; `codex-cli.js` `loginCommand`,
 /// `storedLogin`).
+#[async_trait::async_trait]
 pub trait LoginPrograms: Send + Sync {
     /// The login command (`claude auth login --<method>`, `codex login
-    /// --device-auth`), with `BROWSER=true`.
-    fn login(&self, login: Login, method: Option<&str>) -> Command;
-    /// The logout command (`claude auth logout`, `codex logout`).
-    fn logout(&self, login: Login) -> Command;
+    /// --device-auth`, with `BROWSER=true`; `agy acp --login` in its box,
+    /// which in the macOS VM waits for the VM until `end`, the sign-in's
+    /// end), and what to release when it has ended; or why it cannot start.
+    async fn login(
+        &self,
+        login: Login,
+        method: Option<&str>,
+        end: &CancellationToken,
+    ) -> Result<(Command, Release), String>;
+    /// How the login is ended.
+    fn logout(&self, login: Login) -> Logout;
     /// Whether the login is stored; a login file that cannot be read is
     /// the error today's `storedLogin` throws (its `JSON.parse` sentence).
     fn stored(&self, login: Login) -> Result<bool, String>;
@@ -383,7 +425,6 @@ impl SignIns {
                 format!("Choose a sign-in method: {}", methods.join(" or ")),
             ));
         }
-        let command = self.programs.login(login, method);
         let sign_in = Arc::new(SignIn {
             login,
             inner: Mutex::new(Inner {
@@ -418,7 +459,17 @@ impl SignIns {
                 _ = timed.timer.cancelled() => {}
             }
         });
-        run_cli(sign_in.clone(), command);
+        let (started, method) = (sign_in.clone(), method.map(str::to_owned));
+        tokio::spawn(async move {
+            let command = started
+                .programs
+                .login(login, method.as_deref(), &started.end)
+                .await;
+            match command {
+                Ok((command, release)) => run_cli(started, command, release),
+                Err(error) => started.finish(false, error),
+            }
+        });
         Ok(sign_in.view())
     }
 
@@ -446,6 +497,10 @@ impl SignIns {
             }
             if crate::api::js::trim(text).is_empty() || text.contains(['\r', '\n']) {
                 return Err(LoginError::new(400, "Paste the code as one line"));
+            }
+            let url = inner.view.url.clone().unwrap_or_default();
+            if !sign_in.login.answers(&url, crate::api::js::trim(text)) {
+                return Err(LoginError::new(400, NOT_AN_ANSWER));
             }
             inner.stdin.take()
         };
@@ -475,7 +530,31 @@ impl SignIns {
         if self.get(login).is_some_and(|s| s.running()) {
             return Err(LoginError::new(409, "Finish or cancel the sign-in first"));
         }
-        let command = self.programs.logout(login);
+        let command = match self.programs.logout(login) {
+            Logout::Run(command) => command,
+            Logout::Empty(folder) => {
+                let entries = match std::fs::read_dir(&folder) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => {
+                        return Err(LoginError::new(500, format!("{}: {e}", folder.display())));
+                    }
+                };
+                for entry in entries {
+                    let path = entry
+                        .map_err(|e| LoginError::new(500, format!("{}: {e}", folder.display())))?
+                        .path();
+                    let removed = if path.is_dir() && !path.is_symlink() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    removed
+                        .map_err(|e| LoginError::new(500, format!("rm {}: {e}", path.display())))?;
+                }
+                return Ok(());
+            }
+        };
         let output = tokio::process::Command::from(mcbench_spawn::command(&command.file))
             .args(&command.args)
             .env_clear()
@@ -525,8 +604,14 @@ fn spawn_error(file: &str, error: &std::io::Error) -> String {
     format!("spawn {file} {code}")
 }
 
-/// `runCli`: the login's process, its output read as it comes, its exit.
-fn run_cli(sign_in: Arc<SignIn>, command: Command) {
+/// What a person reads when the line they typed for the Antigravity CLI's
+/// sign-in is neither the code its page shows nor that page's address.
+pub const NOT_AN_ANSWER: &str =
+    "Paste the code the Antigravity page shows, or the address of that page";
+
+/// `runCli`: the login's process, its output read as it comes, its exit;
+/// `release` runs once it has exited.
+fn run_cli(sign_in: Arc<SignIn>, command: Command, release: Release) {
     let spawned = tokio::process::Command::from(mcbench_spawn::command(&command.file))
         .args(&command.args)
         .env_clear()
@@ -543,6 +628,7 @@ fn run_cli(sign_in: Arc<SignIn>, command: Command) {
                 command.file,
                 spawn_error(&command.file, &error)
             );
+            release();
             sign_in.finish(false, message);
             return;
         }
@@ -552,6 +638,7 @@ fn run_cli(sign_in: Arc<SignIn>, command: Command) {
         Ok(tree) => tree,
         Err(error) => {
             let _ = child.start_kill();
+            release();
             sign_in.finish(
                 false,
                 format!("{} could not be started: {error}", command.file),
@@ -597,6 +684,7 @@ fn run_cli(sign_in: Arc<SignIn>, command: Command) {
         for reader in readers {
             let _ = reader.await;
         }
+        release();
         let ended = match &status {
             Ok(status) => match status.code() {
                 Some(code) => format!("exit code {code}"),

@@ -133,6 +133,8 @@
 
 pub use mcbench_json::stringify_pretty;
 pub use mcbench_providers::{ModelFacts, ModelInfo, Provider, ToolSchema};
+// A CLI's own commands and skills, for the composer's menu.
+pub use mcbench_providers::harness::extras::{CliCommand, CliExtras, CliSkill, SkillSource};
 // Settings' sign-in and install views, for the interface (`mcbench_ui`
 // names them through this crate).
 pub use mcbench_providers::harness::install::{InstallView, Progress};

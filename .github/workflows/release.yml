@@ -95,7 +95,8 @@ jobs:
         with:
           node-version: "24"
       - run: rustup toolchain install 1.99.1 --profile minimal
-      - name: zstd 1.5.7, the version the lock records
+      - &install-zstd
+        name: zstd 1.5.7 for reproducible archives
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL -o zstd.tar.gz https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
@@ -146,6 +147,7 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
           rustup target add --toolchain 1.99.1 x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           mkdir "$RUNNER_TEMP/linux" && tar -xf "$RUNNER_TEMP/linux-payload/linux-payload-x86_64.tar" -C "$RUNNER_TEMP/linux" ./mcbench-build-child
+      - *install-zstd
       - run: native/packaging/sandbox-assets.sh check . "$RUNNER_TEMP/assets" --child "$RUNNER_TEMP/linux/mcbench-build-child"
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/target

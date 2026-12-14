@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::super::text_leaf::{HitMap, LeafA11y, TextLeaf};
 use super::super::{CopySelection, SelectAll, colour};

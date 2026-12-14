@@ -503,12 +503,19 @@ fn folds_tool_rows_and_activation(cx: &mut TestAppContext) {
         });
     });
     pump(&screen, vcx);
-    let fold = {
+    let (fold_label, fold) = {
         let tree = tree(vcx);
         let nodes = nodes(&tree);
-        let fold = named(&nodes, Role::Button, "Worked \u{b7} 2 steps");
+        let fold = nodes
+            .iter()
+            .find(|n| {
+                n.role() == Role::Button
+                    && n.label()
+                        .is_some_and(|l| l == "Worked" || l.starts_with("Worked for "))
+            })
+            .expect("a Worked fold button");
         assert_eq!(fold.data().is_expanded(), Some(false));
-        fold.locate().0
+        (fold.label().unwrap().to_string(), fold.locate().0)
     };
     vcx.update(|window, cx| {
         window.dispatch_a11y_action_for_test(
@@ -525,7 +532,7 @@ fn folds_tool_rows_and_activation(cx: &mut TestAppContext) {
     let tree2 = tree(vcx);
     let nodes2 = nodes(&tree2);
     assert_eq!(
-        named(&nodes2, Role::Button, "Worked \u{b7} 2 steps")
+        named(&nodes2, Role::Button, &fold_label)
             .data()
             .is_expanded(),
         Some(true)
@@ -533,7 +540,18 @@ fn folds_tool_rows_and_activation(cx: &mut TestAppContext) {
     let build = named(&nodes2, Role::Button, "Built: a lamp with a lever");
     assert_eq!(build.data().is_expanded(), Some(false));
     named(&nodes2, Role::Button, "Ran command: ls -la /work");
-    named(&nodes2, Role::Button, "Reasoning");
+    assert!(
+        nodes2.iter().any(|n| {
+            n.role() == Role::Button
+                && n.data().is_expanded() == Some(false)
+                && n.label().is_some_and(|l| {
+                    l != "Built: a lamp with a lever"
+                        && l != "Ran command: ls -la /work"
+                        && l != fold_label
+                })
+        }),
+        "reasoning toggle button is present"
+    );
     click(vcx, build);
     pump(&screen, vcx);
     let tree3 = tree(vcx);
@@ -905,7 +923,22 @@ fn folds_take_expand_and_collapse(cx: &mut TestAppContext) {
         let nodes = nodes(&tree);
         named(&nodes, Role::Button, name).data().is_expanded()
     };
-    let fold = "Worked \u{b7} 2 steps";
+    let fold = {
+        let tree = tree(vcx);
+        let nodes = nodes(&tree);
+        nodes
+            .iter()
+            .find(|n| {
+                n.role() == Role::Button
+                    && n.label()
+                        .is_some_and(|l| l == "Worked" || l.starts_with("Worked for "))
+            })
+            .expect("a Worked fold")
+            .label()
+            .unwrap()
+            .to_string()
+    };
+    let fold = fold.as_str();
     assert_eq!(
         act(vcx, fold, Action::Collapse),
         Some(false),

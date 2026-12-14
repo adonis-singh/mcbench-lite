@@ -17,8 +17,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::super::icons::Icon;
 use super::super::{MoveFirst, MoveLast, MoveNext, MovePrevious, OpenChat, colour, ring};
@@ -102,11 +102,7 @@ impl Sidebar {
         cx: &App,
     ) -> Vec<BuildRow> {
         let lists = self.lists.read(cx);
-        let chats: Vec<&crate::ListedChat> = lists
-            .all()
-            .iter()
-            .filter(|c| c.summary.bench_id.is_none())
-            .collect();
+        let chats = lists.build_listed();
         let found: Option<Vec<String>> = self
             .find
             .found
@@ -147,16 +143,20 @@ impl Sidebar {
     /// Tells the virtual list which rows changed: the rows kept at both
     /// ends keep their measured heights and the scroll position.
     fn splice_rows(&mut self, rows: Vec<BuildRow>, cx: &mut Context<Self>) {
-        let key = |r: &BuildRow| (r.id.clone(), r.snippet.is_some());
-        let old: Vec<_> = self.chats.rows.iter().map(key).collect();
-        let new: Vec<_> = rows.iter().map(key).collect();
-        if old != new {
-            let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let same_key =
+            |a: &BuildRow, b: &BuildRow| a.id == b.id && a.snippet.is_some() == b.snippet.is_some();
+        let old = &self.chats.rows;
+        let head = old
+            .iter()
+            .zip(&rows)
+            .take_while(|(a, b)| same_key(a, b))
+            .count();
+        if head != old.len() || head != rows.len() {
             let tail = old[head..]
                 .iter()
                 .rev()
-                .zip(new[head..].iter().rev())
-                .take_while(|(a, b)| a == b)
+                .zip(rows[head..].iter().rev())
+                .take_while(|(a, b)| same_key(a, b))
                 .count();
             let handles: Vec<Option<FocusHandle>> = rows[head..rows.len() - tail]
                 .iter()
@@ -188,24 +188,25 @@ impl Sidebar {
         let open = self.open_chat();
         let rows = self.build_rows(open.as_deref(), shown, cx);
         self.splice_rows(rows, cx);
-        if let Some(index) = open
+        let focused = window.focused(cx);
+        let focused_index = focused.as_ref().and_then(|focused| {
+            self.chats
+                .rows
+                .iter()
+                .position(|r| self.chats.focus.get(&r.id) == Some(focused))
+        });
+        if let Some(index) = focused_index {
+            self.chats.current = index;
+        } else if let Some(index) = open
             .as_ref()
             .and_then(|id| self.chats.rows.iter().position(|r| &r.id == id))
         {
-            // The open chat is the list's current row, unless focus is in
-            // the list (walking it moves the current row).
-            let walking = self.chats.focus.values().any(|h| h.is_focused(window));
+            let walking = focused
+                .as_ref()
+                .is_some_and(|focused| self.chats.focus.values().any(|h| h == focused));
             if !walking {
                 self.chats.current = index;
             }
-        }
-        if let Some(index) = self.chats.rows.iter().position(|r| {
-            self.chats
-                .focus
-                .get(&r.id)
-                .is_some_and(|h| h.is_focused(window))
-        }) {
-            self.chats.current = index;
         }
         self.chats.current = self
             .chats

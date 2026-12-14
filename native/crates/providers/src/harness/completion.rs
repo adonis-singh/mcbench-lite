@@ -70,6 +70,7 @@ pub fn reply_of(message: &Map<String, Value>) -> Reply {
         tool_calls,
         notices: message.get("notices").and_then(Value::as_array).cloned(),
         plan: message.get("plan").cloned(),
+        activities: message.get("activities").and_then(Value::as_array).cloned(),
         rate_limit: message.get("rateLimit").cloned(),
         context_tokens: message.get("contextTokens").and_then(Value::as_f64),
     }
@@ -130,6 +131,7 @@ pub fn delta_json(delta: &Delta) -> Value {
         Delta::Status(text) => json!({ "status": text }),
         Delta::Notice { level, text } => json!({ "notice": { "level": level, "text": text } }),
         Delta::Plan(items) => json!({ "plan": items }),
+        Delta::Activity(item) => json!({ "activity": item }),
     }
 }
 

@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::text_leaf::{HitMap, LeafA11y, TextLeaf};
 use super::{Activate, CopySelection, SelectAll, colour, ring};
@@ -60,7 +60,7 @@ impl FatalScreen {
     pub fn new(message: String, _: &mut Window, cx: &mut Context<Self>) -> Self {
         EXIT_STATUS.store(2, Ordering::SeqCst);
         let quit = cx.focus_handle().tab_stop(true);
-        let theme = cx.global::<gpui_kit::component::Theme>();
+        let resolved = super::fonts::resolved(cx);
         FatalScreen {
             message: message.into(),
             quit,
@@ -69,8 +69,8 @@ impl FatalScreen {
             frames: 0,
             hits: Rc::new(RefCell::new(HitMap::default())),
             fonts: super::markdown::Fonts {
-                ui: theme.font_family.clone(),
-                mono: theme.mono_font_family.clone(),
+                ui: resolved.ui,
+                mono: resolved.data,
             },
         }
     }
@@ -85,6 +85,7 @@ impl Render for FatalScreen {
         self.frames += 1;
         // par-shell: the dev binary's `--crash screen` (the error screen's
         // own process panicking ends it and starts nothing).
+        #[cfg(feature = "dev")]
         if self.frames > 2 && crate::dev::PANIC_WHILE_DRAWING.load(Ordering::SeqCst) {
             panic!("a panic on purpose in the error screen (--crash screen)");
         }

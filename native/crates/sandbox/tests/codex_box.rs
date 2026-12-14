@@ -59,6 +59,7 @@ async fn codex_runs_with_the_allow_list_proxy_as_its_only_network() {
         allowed_hosts: vec!["chatgpt.com".into(), "auth.openai.com".into()],
         proxy_log: log.clone(),
         command: command.to_vec(),
+        skills: Vec::new(),
     })
     .unwrap();
     let out = tokio::process::Command::new(&run.command)
@@ -98,7 +99,7 @@ async fn codex_runs_with_the_allow_list_proxy_as_its_only_network() {
 /// install folder is `<scratch>/install`.
 struct CodexBox {
     scratch: Scratch,
-    run: mcbench_sandbox::proxy::CodexCommand,
+    run: mcbench_sandbox::proxy::BoxCommand,
 }
 
 fn codex_box(
@@ -131,6 +132,7 @@ fn codex_box(
         allowed_hosts: vec!["chatgpt.com".into()],
         proxy_log: dir.join("egress.ndjson"),
         command: command.iter().map(|s| s.to_string()).collect(),
+        skills: Vec::new(),
     })
     .unwrap();
     CodexBox { scratch, run }

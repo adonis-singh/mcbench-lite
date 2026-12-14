@@ -1,10 +1,6 @@
-//! The API providers (`server/llm.js`, `codex.js`, `qwencloud.js` and the
-//! `openai-oauth` package the ChatGPT sign-in runs in-process): OpenRouter,
+//! The API providers (`server/llm.js` and `qwencloud.js`): OpenRouter,
 //! OpenAI, Groq, Google and QwenCloud on Chat Completions ([`chat`]),
-//! Anthropic on Messages ([`anthropic`]), and the ChatGPT sign-in on the
-//! Responses API ([`codex`], through [`oauth`], which holds what the OAuth
-//! bridge did: the login file, its token refresh, the Codex catalogue's
-//! model defaults and the request's headers).
+//! and Anthropic on Messages ([`anthropic`]).
 //!
 //! Every request is today's to the byte: the same address, method, headers
 //! (see [`http`] for the few that cannot be, and why), and a body written as
@@ -15,14 +11,11 @@
 
 pub mod anthropic;
 pub mod chat;
-pub mod codex;
 pub mod decode;
 pub mod http;
 pub mod js;
-pub mod oauth;
 pub mod qwencloud;
 pub mod sse;
-pub mod v8json;
 
 use std::sync::Arc;
 
@@ -58,13 +51,6 @@ pub struct Endpoints {
     pub catalog: String,
     /// Gemini's own model list (`GOOGLE_MODELS_URL`).
     pub google_models: String,
-    /// The ChatGPT sign-in's backend (`DEFAULT_CODEX_BASE_URL`).
-    pub codex: String,
-    /// OpenAI's token endpoint (`DEFAULT_OPENAI_OAUTH_ISSUER/oauth/token`).
-    pub codex_token: String,
-    /// npm's latest `@openai/codex`, whose version the backend's catalogue
-    /// is asked for (`CODEX_REGISTRY_URL`).
-    pub codex_registry: String,
 }
 
 impl Endpoints {
@@ -79,9 +65,6 @@ impl Endpoints {
             qwencloud: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into(),
             catalog: "https://openrouter.ai/api/v1/models".into(),
             google_models: "https://generativelanguage.googleapis.com/v1beta/models".into(),
-            codex: "https://chatgpt.com/backend-api/codex".into(),
-            codex_token: "https://auth.openai.com/oauth/token".into(),
-            codex_registry: "https://registry.npmjs.org/@openai/codex/latest".into(),
         }
     }
 
@@ -98,9 +81,6 @@ impl Endpoints {
             qwencloud: at(today.qwencloud),
             catalog: at(today.catalog),
             google_models: at(today.google_models),
-            codex: at(today.codex),
-            codex_token: at(today.codex_token),
-            codex_registry: at(today.codex_registry),
         }
     }
 
@@ -119,8 +99,8 @@ impl Endpoints {
 }
 
 /// What the API providers share for the app's life: the HTTP client, the
-/// addresses, the OpenRouter catalog and model lists, the Anthropic effort
-/// lookups and the ChatGPT sign-in's caches (all of them per process today).
+/// addresses, the OpenRouter catalog and model lists, and the Anthropic effort
+/// lookups (all of them per process today).
 pub struct Api {
     /// The HTTP client.
     pub http: reqwest::Client,
@@ -129,7 +109,6 @@ pub struct Api {
     /// The OpenRouter catalog and the model lists.
     pub catalog: Arc<Catalog>,
     pub(crate) adaptive: anthropic::Adaptive,
-    pub(crate) oauth: oauth::Bridge,
 }
 
 impl Api {
@@ -139,17 +118,16 @@ impl Api {
         Arc::new(Api {
             catalog: Arc::new(Catalog::new(http.clone(), endpoints.clone())),
             adaptive: anthropic::Adaptive::default(),
-            oauth: oauth::Bridge::default(),
             http,
             endpoints,
         })
     }
 
     /// The provider `config` describes: an API provider, or a panic for a
-    /// harness or Cursor, which this module does not build.
+    /// harness, Cursor, or removed direct Codex API, which this module does not build.
     pub fn provider(self: &Arc<Api>, config: ProviderConfig) -> Arc<dyn Provider> {
         assert!(
-            !config.id.is_harness(),
+            !config.id.is_harness() && config.id != ProviderId::Codex,
             "{} is not an API provider",
             config.id.key()
         );
@@ -208,9 +186,6 @@ impl Provider for ApiProvider {
                     anthropic::complete(&self.api, &self.config, request, &mut tracked, cancel)
                         .await
                 }
-                ProviderId::Codex => {
-                    codex::complete(&self.api, &self.config, request, &mut tracked, cancel).await
-                }
                 _ => chat::complete(&self.api, &self.config, request, &mut tracked, cancel).await,
             }
         };
@@ -250,6 +225,8 @@ pub struct Reply {
     pub notices: Option<Vec<Value>>,
     /// A harness's task list.
     pub plan: Option<Value>,
+    /// Harness-executed built-in tool calls.
+    pub activities: Option<Vec<Value>>,
     /// Claude Code's rate-limit object.
     pub rate_limit: Option<Value>,
     /// A harness's context tokens, when it can tell them.
@@ -349,6 +326,7 @@ impl Tracker {
                     telemetry: self.telemetry(usage, Outcome::Completed { context_tokens }),
                     notices: reply.notices,
                     plan: reply.plan,
+                    activities: reply.activities,
                     rate_limit: reply.rate_limit,
                     tool_calls: reply.tool_calls,
                 })
@@ -429,7 +407,7 @@ pub fn provider_error_message(api_key: &str, status: u16, answer: &str) -> Strin
         answer.replace(api_key, "[key]")
     };
     let mut message = js::slice_utf16(&text, 400);
-    if let Ok(parsed) = v8json::parse(&text) {
+    if let Ok(parsed) = mcbench_json::parse(&text) {
         let payload = match &parsed {
             Value::Array(items) => items.first(),
             other => Some(other),

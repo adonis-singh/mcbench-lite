@@ -6,8 +6,8 @@
 //! their marks, labels, values and notes (web addresses as links), and the
 //! last line or `Connect an AI while this runs`.
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::controls::{Button, fonts};
 use super::icons::{self, Icon};
@@ -15,6 +15,9 @@ use super::theme::{self, TextKind, colour};
 use super::{Activate, Opener, Press, ring};
 use crate::state::setup::{self, Part};
 use mcbench_setup::Step;
+
+/// The last line while an AI is connected: what to do next.
+pub const SEND_NOW: &str = "Send your first build now; it starts when the app is ready.";
 
 /// What the screen does.
 pub struct SetupActions {
@@ -136,13 +139,13 @@ pub fn setup_screen(
             div()
                 .id("setup-last")
                 .role(Role::Label)
-                .aria_label("You can send your first build now. It starts when the app is ready.")
-                .aria_value("You can send your first build now. It starts when the app is ready."),
+                .aria_label(SEND_NOW)
+                .aria_value(SEND_NOW),
             TextKind::EmptySub,
             &fonts,
         )
         .text_center()
-        .child("You can send your first build now. It starts when the app is ready.")
+        .child(SEND_NOW)
         .into_any_element()
     };
     div()
@@ -182,10 +185,7 @@ pub fn setup_screen(
                         )
                         .child(
                             theme::text(
-                                super::settings::text_label(
-                                    "setup-sub",
-                                    "The first start downloads and builds what the app needs. This happens once.",
-                                ),
+                                super::settings::text_label("setup-sub", "This happens once."),
                                 TextKind::EmptySub,
                                 &fonts,
                             )

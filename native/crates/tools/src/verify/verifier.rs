@@ -299,11 +299,14 @@ impl VerifierPool {
             tokio::select! {
                 biased;
                 Some((_, update)) = events_out.recv() => progress(update),
-                Some((_, answer)) = answers_out.recv() => {
+                answer = answers_out.recv() => {
                     while let Ok((_, update)) = events_out.try_recv() {
                         progress(update);
                     }
-                    return answer;
+                    return match answer {
+                        Some((_, answer)) => answer,
+                        None => Err(VerifyError::message("The Minecraft verifier stopped unexpectedly")),
+                    };
                 }
                 _ = cancel.cancelled(), if !submitted.started.load(Ordering::SeqCst) => {
                     return Err(VerifyError::message(ABORTED));
@@ -391,6 +394,22 @@ impl VerifierPool {
         };
         let started_flag = started.clone();
         tokio::spawn(async move {
+            struct LaneGuard {
+                lane: Arc<Lane>,
+                done: Option<oneshot::Sender<()>>,
+            }
+            impl Drop for LaneGuard {
+                fn drop(&mut self) {
+                    self.lane.pending.fetch_sub(1, Ordering::SeqCst);
+                    if let Some(done) = self.done.take() {
+                        let _ = done.send(());
+                    }
+                }
+            }
+            let _lane_guard = LaneGuard {
+                lane,
+                done: Some(done),
+            };
             if let Some(previous) = previous {
                 let _ = previous.await;
             }
@@ -413,8 +432,6 @@ impl VerifierPool {
                     run.execute().await;
                 }
             }
-            lane.pending.fetch_sub(1, Ordering::SeqCst);
-            let _ = done.send(());
         });
         Ok(Submitted { started })
     }

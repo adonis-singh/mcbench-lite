@@ -16,6 +16,7 @@ pub mod fatal;
 // linux-start: the font stacks with the app's own last entry.
 pub mod fonts;
 pub mod icons;
+pub mod input;
 pub mod keys;
 pub mod markdown;
 pub mod metrics;
@@ -37,7 +38,7 @@ pub mod world;
 
 use std::rc::Rc;
 
-use gpui_kit::*;
+use gpui::*;
 
 /// What a control does when activated.
 pub type Press = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -158,38 +159,37 @@ actions!(
     ]
 );
 
-/// Sets up the app for the chat screen: the component library, the dark
-/// theme, the caret, the keys. `run` and the in-process tests call it.
+fn sync_base_theme(mode: theme::Mode, cx: &mut App) {
+    let base = gpui_base::Theme::global_mut(cx);
+    base.appearance = match mode {
+        theme::Mode::Dark => gpui_base::ThemeAppearance::Dark,
+        theme::Mode::Light => gpui_base::ThemeAppearance::Light,
+    };
+    base.tokens.colors.foreground = colour::bone();
+    base.tokens.colors.muted_foreground = colour::dim();
+    base.tokens.colors.surface = colour::well();
+    base.tokens.colors.border = colour::line();
+    base.tokens.colors.accent = colour::selection();
+    base.cursor_blink = gpui_base::input::CursorBlink::default()
+        .with_idle_timeout(std::time::Duration::from_secs(10));
+}
+
+/// Sets up the app for the chat screen: fonts, `gpui_base`, the dark theme,
+/// the caret, and the keys. `run` and the in-process tests call it.
 pub fn setup(cx: &mut App) {
-    // The fonts first: the component library's theme looks up
-    // `.SystemUIFont` as it starts.
-    let fonts = fonts::install(cx);
-    gpui_kit::init(cx);
-    gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
-    // The caret blinks for 10 s after the last key, pointer press or focus
-    // change, then stays lit (GTK's gtk-cursor-blink-timeout), so a window
-    // nobody touches draws nothing.
-    gpui_kit::component::Theme::update(cx, |theme| {
-        // The page's stacks as this platform resolves them (theme.rs).
-        theme.font_family = fonts.ui.clone();
-        theme.mono_font_family = fonts.data.clone();
-        theme.cursor_blink = gpui_kit::component::input::CursorBlink::default()
-            .with_idle_timeout(std::time::Duration::from_secs(10));
-    });
+    let _ = fonts::install(cx);
+    gpui_base::init(cx);
+    sync_base_theme(theme::Mode::Dark, cx);
     bind_keys(cx);
     keys::install(cx);
     world::set_locker(cx, world::platform_locker());
 }
 
 /// Sets the theme (the stored preference; the page's `mcb-theme`) and
-/// redraws: the tokens of [`theme`] and gpui-kit's own components.
+/// redraws: the tokens of [`theme`] and `gpui_base`.
 pub fn set_theme(mode: theme::Mode, cx: &mut App) {
     theme::set_mode(mode);
-    let kit = match mode {
-        theme::Mode::Dark => gpui_kit::component::ThemeMode::Dark,
-        theme::Mode::Light => gpui_kit::component::ThemeMode::Light,
-    };
-    gpui_kit::component::Theme::change(kit, None, cx);
+    sync_base_theme(mode, cx);
     cx.refresh_windows();
 }
 

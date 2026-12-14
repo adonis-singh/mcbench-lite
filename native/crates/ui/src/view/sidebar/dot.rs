@@ -21,7 +21,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::state::sidebar::Dot;
 use crate::view::theme::{mix, sidebar as tokens};

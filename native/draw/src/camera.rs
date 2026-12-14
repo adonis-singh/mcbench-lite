@@ -224,3 +224,110 @@ pub fn fog_range(bounds_min: [i32; 3], bounds_max: [i32; 3]) -> [f32; 2] {
 pub fn to_f32(m: &Mat4) -> [f32; 16] {
     m.map(|v| v as f32)
 }
+
+// Converts an OpenGL clip-space projection matrix (z_ndc in [-1, 1], near=-1,
+// far=+1) into wgpu Reverse-Z clip space (z_ndc in [1, 0], near=1, far=0):
+// z' = 0.5 * (w - z). Works linearly for perspective, ortho, blended ortho, and
+// pick crop matrices, preserving 24-bit Depth32Float precision to 12,000 blocks
+// with zero per-vertex log2() in shaders.
+pub fn reverse_z(proj: &Mat4) -> Mat4 {
+    let mut out = *proj;
+    for c in 0..4 {
+        let z = proj[c * 4 + 2];
+        let w = proj[c * 4 + 3];
+        out[c * 4 + 2] = 0.5 * (w - z);
+    }
+    out
+}
+
+// Six inward-pointing half-spaces (a*x + b*y + c*z + d >= 0) extracted from
+// `proj * view` in page coordinates. Perspective mode accounts for shader.wgsl's
+// logarithmic depth (`0 <= clip.w <= MAX_CAMERA_DISTANCE`) so culling is exact
+// and never clips geometry that the GPU would draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Outside,
+    Intersect,
+    Inside,
+}
+
+pub struct Frustum {
+    planes: [[f64; 4]; 6],
+}
+
+impl Frustum {
+    pub fn from_view_proj(view: &Mat4, proj: &Mat4, linear: bool) -> Frustum {
+        let m = multiply(proj, view);
+        let row = |r: usize| [m[r], m[4 + r], m[8 + r], m[12 + r]];
+        let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+        let add = |a: [f64; 4], b: [f64; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+        let sub = |a: [f64; 4], b: [f64; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+        let norm = |p: [f64; 4]| {
+            let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            if len > 0.0 {
+                [p[0] / len, p[1] / len, p[2] / len, p[3] / len]
+            } else {
+                p
+            }
+        };
+        let near = if linear { add(r3, r2) } else { r3 };
+        let far = if linear {
+            sub(r3, r2)
+        } else {
+            [-r3[0], -r3[1], -r3[2], MAX_CAMERA_DISTANCE - r3[3]]
+        };
+        Frustum {
+            planes: [
+                norm(add(r3, r0)),
+                norm(sub(r3, r0)),
+                norm(add(r3, r1)),
+                norm(sub(r3, r1)),
+                norm(near),
+                norm(far),
+            ],
+        }
+    }
+
+    pub fn classify_aabb(&self, min: [f32; 3], max: [f32; 3]) -> Visibility {
+        if min[0] > max[0] || min[1] > max[1] || min[2] > max[2] {
+            return Visibility::Outside;
+        }
+        let mut all_inside = true;
+        for [a, b, c, d] in self.planes {
+            let (px, nx) = if a >= 0.0 {
+                (max[0] as f64, min[0] as f64)
+            } else {
+                (min[0] as f64, max[0] as f64)
+            };
+            let (py, ny) = if b >= 0.0 {
+                (max[1] as f64, min[1] as f64)
+            } else {
+                (min[1] as f64, max[1] as f64)
+            };
+            let (pz, nz) = if c >= 0.0 {
+                (max[2] as f64, min[2] as f64)
+            } else {
+                (min[2] as f64, max[2] as f64)
+            };
+            if a * px + b * py + c * pz + d < -1e-3 {
+                return Visibility::Outside;
+            }
+            if a * nx + b * ny + c * nz + d < 1e-3 {
+                all_inside = false;
+            }
+        }
+        if all_inside {
+            Visibility::Inside
+        } else {
+            Visibility::Intersect
+        }
+    }
+
+    pub fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        self.classify_aabb(min, max) != Visibility::Outside
+    }
+
+    pub fn planes_f32(&self) -> [[f32; 4]; 6] {
+        self.planes.map(|p| p.map(|v| v as f32))
+    }
+}

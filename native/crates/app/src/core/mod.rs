@@ -41,6 +41,7 @@
 pub mod backend;
 mod bench;
 mod commands;
+mod extras;
 pub use mcbench_headless::providers;
 pub mod live;
 pub mod preferences;
@@ -176,6 +177,8 @@ pub(crate) struct Inner {
     lock: Mutex<Option<InstanceLock>>,
     /// The shared builds and the publishes under way ([`share`]).
     pub(crate) sharing: share::Sharing,
+    /// The CLI extras the core reads again ([`extras`]).
+    extras: Mutex<extras::Watched>,
 }
 
 struct SetupRun {
@@ -286,6 +289,7 @@ impl Core {
                         store.storage(),
                     ))),
                 ));
+                providers.use_sandbox(Arc::clone(&sandbox) as Arc<dyn mcbench_sandbox::Sandbox>);
                 let app = Arc::new(AppBackend::new(
                     Arc::clone(&store),
                     Arc::clone(&providers),
@@ -394,6 +398,7 @@ impl Core {
             prompt_ended: tokio::sync::watch::channel(()).0,
             lock: Mutex::new(Some(lock)),
             sharing,
+            extras: Mutex::default(),
         });
         for cell in [&removed, &steps_core, &versions_cleared, &services_core] {
             let _ = cell.set(Arc::downgrade(&inner));
@@ -403,6 +408,7 @@ impl Core {
         core.watch_sign_ins_and_installs();
         core.watch_fatal(watch.fatal);
         core.publish_lists();
+        core.rescan_cli_extras();
         core.begin();
         Ok(core)
     }
@@ -481,6 +487,18 @@ impl Core {
             }
             core.0.list_changed.notify_one();
             core.0.started.send_replace(true);
+            // Defer SQLite incremental_vacuum and orphan chunk GC off startup
+            // so the window and first chat list appear immediately.
+            let maint = core.clone();
+            core.0.handle.spawn(async move {
+                if maint.0.stopping.is_cancelled() {
+                    return;
+                }
+                let result = maint.blocking(|core| core.0.store.maintain()).await;
+                if let Err(error) = result {
+                    eprintln!("[store] background maintenance failed: {error}");
+                }
+            });
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
@@ -558,7 +576,11 @@ impl Core {
             .await;
             match made {
                 Ok((data, textures)) => {
-                    app.prepare(data, textures);
+                    let app_prepare = Arc::clone(&app);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        app_prepare.prepare(data, textures);
+                    })
+                    .await;
                     let unprepared = match &*app.readiness().borrow() {
                         Some(Err(error)) => Some(error.clone()),
                         _ => None,
@@ -675,12 +697,16 @@ impl Core {
     /// the engines, the build child, the boxes and the CLIs stop.
     async fn stop_everything(&self) {
         self.0.stopping.cancel();
-        self.prompt_requests_ended().await;
-        self.0.sharing.ended().await;
         self.0.sign_ins.shutdown();
-        self.0.turns.shutdown().await;
-        self.0.live.stop().await;
+        tokio::join!(
+            self.prompt_requests_ended(),
+            self.0.sharing.ended(),
+            self.0.turns.shutdown(),
+            self.0.live.stop(),
+        );
         self.0.backend.shutdown().await;
+        self.blocking(|core| core.0.store.checkpoint_passive())
+            .await;
     }
 
     /// Stops the core as the app quits: everything it started ends, then
@@ -695,7 +721,7 @@ impl Core {
         }
         threads::forget(self.0.core_id);
         if let Some(runtime) = self.0.runtime.lock().expect("the runtime").take() {
-            runtime.shutdown_timeout(Duration::from_secs(1));
+            runtime.shutdown_background();
         }
         drop(self.0.lock.lock().expect("the data folder's lock").take());
     }
@@ -725,12 +751,15 @@ impl mcbench_ui::Core for Core {
         for update in pending {
             window.publish(update);
         }
+        let immediate = self.clone();
+        self.0.handle.spawn(async move {
+            immediate.publish_providers().await;
+            immediate.publish_favorites().await;
+        });
         let core = self.clone();
         self.0.handle.spawn(async move {
             core.started().await;
             core.publish_list_now().await;
-            core.publish_providers().await;
-            core.publish_favorites().await;
         });
     }
 
@@ -777,7 +806,7 @@ impl mcbench_ui::Core for Core {
             .and_then(|app| app.prepared())
             .ok_or("Minecraft's data is not ready yet")?;
         prepared
-            .icons
+            .icons()?
             .block_icon(id)?
             .ok_or_else(|| "Unknown block".to_string())
     }

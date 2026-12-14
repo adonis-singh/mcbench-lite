@@ -1303,6 +1303,9 @@ impl Shares {
     /// or false when the site has no such build. Refused while it is
     /// publishing.
     pub async fn remove(&self, repo: &str, id: &str) -> Result<bool, ShareError> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ShareError::Failed("Invalid share id".to_string()));
+        }
         if self.publishing(id) {
             return Err(ShareError::Busy("Wait for the build to finish publishing"));
         }

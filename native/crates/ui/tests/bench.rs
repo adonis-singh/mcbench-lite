@@ -335,13 +335,15 @@ fn an_empty_leaderboard_says_so(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_palette_opens_on_a_slash_and_enter_inserts_the_highlighted_prompt(cx: &mut TestAppContext) {
+fn the_palette_opens_from_the_prompts_button_and_enter_inserts_the_highlighted_prompt(
+    cx: &mut TestAppContext,
+) {
     let (shell, _core, vcx) = open_bench(cx, "bench-palette", Some(Place::NewBench), &[]);
     settle(&shell, vcx);
     let chat = vcx.update(|_, cx| shell.entity.read(cx).chat());
     vcx.update(|window, cx| chat.update(cx, |c, cx| c.focus_composer(window, cx)));
-    vcx.simulate_input("/");
-    settle(&shell, vcx);
+    // slash agent: `/` is the CLI's menu; the palette is the button's.
+    press(&shell, vcx, Role::Button, "Insert a saved prompt");
     assert!(labels(vcx, Role::Dialog).contains(&"Prompts".to_string()));
     let options = labels(vcx, Role::ListBoxOption);
     // Favorites first, then the recent ones.
@@ -1408,8 +1410,8 @@ fn a_press_in_the_composer_s_box_keeps_the_prompt_palette_open(cx: &mut TestAppC
     settle(&shell, vcx);
     let chat = vcx.update(|_, cx| shell.entity.read(cx).chat());
     vcx.update(|window, cx| chat.update(cx, |c, cx| c.focus_composer(window, cx)));
-    vcx.simulate_input("/");
-    settle(&shell, vcx);
+    // slash agent: the palette opens from the prompts button.
+    press(&shell, vcx, Role::Button, "Insert a saved prompt");
     assert!(labels(vcx, Role::Dialog).contains(&"Prompts".to_string()));
     // In the composer's own box (`composerBoxRef`): it stays.
     let tree1 = tree(vcx);

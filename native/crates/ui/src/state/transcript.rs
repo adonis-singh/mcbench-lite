@@ -47,6 +47,10 @@ pub struct ToolCall {
     pub diff: Option<Diff>,
     /// Its progress line while it runs.
     pub progress: Option<String>,
+    /// Timestamp (epoch ms) when the call completed, if known.
+    pub at_ms: Option<i64>,
+    /// Wall-clock duration in milliseconds from tool telemetry, if known.
+    pub wall_ms: Option<u64>,
 }
 
 /// Where a user message's file is.
@@ -104,6 +108,8 @@ pub enum Item {
         files: Vec<ShownFile>,
         /// Its selections in the viewer.
         selections: Vec<crate::Selection>,
+        /// Timestamp (epoch ms) when sent, if known.
+        at_ms: Option<i64>,
     },
     /// The model's text.
     Assistant {
@@ -113,6 +119,12 @@ pub enum Item {
         last: bool,
         /// Still streaming.
         live: bool,
+        /// Timestamp (epoch ms) when recorded, if known.
+        at_ms: Option<i64>,
+        /// Wall-clock duration in milliseconds from request telemetry, if known.
+        wall_ms: Option<u64>,
+        /// Whether the user stopped this turn.
+        stopped: bool,
     },
     /// The model's reasoning.
     Reasoning {
@@ -158,6 +170,22 @@ impl Item {
                 | Item::Plan(_)
         )
     }
+
+    fn at_ms(&self) -> Option<i64> {
+        match self {
+            Item::User { at_ms, .. } | Item::Assistant { at_ms, .. } => *at_ms,
+            Item::Tool(call) => call.at_ms,
+            _ => None,
+        }
+    }
+
+    fn wall_ms(&self) -> Option<u64> {
+        match self {
+            Item::Assistant { wall_ms, .. } => *wall_ms,
+            Item::Tool(call) => call.wall_ms,
+            _ => None,
+        }
+    }
 }
 
 /// The items of stored messages, as `web/app.js` `itemsFromMessages`
@@ -170,6 +198,7 @@ pub fn items_from_messages(messages: &[StoredMessage]) -> Vec<Item> {
                 id,
                 parts,
                 see_build,
+                created_at_ms,
             } => {
                 if *see_build {
                     items.push(Item::Shots {
@@ -218,6 +247,7 @@ pub fn items_from_messages(messages: &[StoredMessage]) -> Vec<Item> {
                                 _ => None,
                             })
                             .collect(),
+                        at_ms: *created_at_ms,
                     });
                 }
             }
@@ -225,6 +255,7 @@ pub fn items_from_messages(messages: &[StoredMessage]) -> Vec<Item> {
                 id,
                 content,
                 dismissed,
+                ..
             } => {
                 if !dismissed {
                     items.push(Item::Error {
@@ -238,7 +269,11 @@ pub fn items_from_messages(messages: &[StoredMessage]) -> Vec<Item> {
                 reasoning,
                 notices,
                 plan,
+                activities,
                 tool_calls,
+                created_at_ms,
+                wall_ms,
+                stopped,
                 ..
             } => {
                 for (level, text) in notices {
@@ -256,12 +291,43 @@ pub fn items_from_messages(messages: &[StoredMessage]) -> Vec<Item> {
                         live: false,
                     });
                 }
+                for activity in activities {
+                    let status = match activity.status.as_str() {
+                        "running" => ToolStatus::Running,
+                        "failed" => ToolStatus::Failed,
+                        "cancelled" => ToolStatus::Cancelled,
+                        _ => ToolStatus::Ok,
+                    };
+                    items.push(Item::Tool(ToolCall {
+                        call_id: activity.id.clone(),
+                        tool: activity.tool.clone(),
+                        summary: activity.summary.clone(),
+                        program: activity.input.clone(),
+                        status,
+                        args_raw: String::new(),
+                        output: activity.output.clone(),
+                        detail: activity.error.clone().unwrap_or_default(),
+                        diff: None,
+                        progress: None,
+                        at_ms: *created_at_ms,
+                        wall_ms: None,
+                    }));
+                }
                 if let Some(text) = content {
                     items.push(Item::Assistant {
                         text: text.clone(),
                         last: tool_calls.is_empty(),
                         live: false,
+                        at_ms: *created_at_ms,
+                        wall_ms: *wall_ms,
+                        stopped: *stopped,
                     });
+                } else if *stopped || tool_calls.is_empty() {
+                    // Carry timestamp/stopped metadata on an empty assistant turn
+                    // only when tool calls already exist or it was stopped.
+                    if *stopped && let Some(Item::Tool(last_call)) = items.last_mut() {
+                        last_call.at_ms = last_call.at_ms.or(*created_at_ms);
+                    }
                 }
                 for call in tool_calls {
                     items.push(Item::Tool(ToolCall {
@@ -275,12 +341,16 @@ pub fn items_from_messages(messages: &[StoredMessage]) -> Vec<Item> {
                         detail: String::new(),
                         diff: None,
                         progress: None,
+                        at_ms: *created_at_ms,
+                        wall_ms: *wall_ms,
                     }));
                 }
             }
             StoredMessage::Tool {
                 tool_call_id,
                 shown,
+                created_at_ms,
+                wall_ms,
             } => {
                 let found = items.iter_mut().rev().find_map(|item| match item {
                     Item::Tool(call) if &call.call_id == tool_call_id => Some(call),
@@ -288,6 +358,12 @@ pub fn items_from_messages(messages: &[StoredMessage]) -> Vec<Item> {
                 });
                 if let Some(call) = found {
                     finish(call, shown);
+                    if created_at_ms.is_some() {
+                        call.at_ms = *created_at_ms;
+                    }
+                    if let Some(w) = wall_ms {
+                        call.wall_ms = Some(call.wall_ms.unwrap_or(0) + *w);
+                    }
                 }
             }
         }
@@ -362,6 +438,8 @@ pub fn apply_event(items: &mut Vec<Item>, event: &TurnEvent) {
                         detail: String::new(),
                         diff: None,
                         progress: None,
+                        at_ms: None,
+                        wall_ms: None,
                     };
                     merge_tool_call_delta(&mut call, name.as_deref(), arguments);
                     items.push(Item::Tool(call));
@@ -424,12 +502,71 @@ pub fn apply_event(items: &mut Vec<Item>, event: &TurnEvent) {
                 None => items.push(Item::Plan(plan.clone())),
             }
         }
+        TurnEvent::Activity(activity) => apply_activity(items, activity),
         // The status line, the world and the turn's end are the screen's,
         // not the items'.
         TurnEvent::HarnessStatus(_)
         | TurnEvent::WorldChanged
         | TurnEvent::Snapshot
         | TurnEvent::Done => {}
+    }
+}
+
+fn apply_activity(items: &mut Vec<Item>, activity: &Value) {
+    let Some(id) = activity.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let status = match activity.get("status").and_then(Value::as_str) {
+        Some("ok" | "completed") => ToolStatus::Ok,
+        Some("failed") => ToolStatus::Failed,
+        Some("cancelled") => ToolStatus::Cancelled,
+        _ => ToolStatus::Running,
+    };
+    let str_field = |key: &str| {
+        activity
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let found = items.iter_mut().rev().find_map(|item| match item {
+        Item::Tool(call) if call.call_id == id => Some(call),
+        _ => None,
+    });
+    match found {
+        Some(call) => {
+            if let Some(tool) = str_field("tool") {
+                call.tool = tool.to_string();
+            }
+            if let Some(summary) = str_field("summary") {
+                call.summary = summary.to_string();
+            }
+            if let Some(input) = str_field("input") {
+                call.program = Some(input.to_string());
+            }
+            if let Some(output) = str_field("output") {
+                call.output = Some(output.to_string());
+            }
+            if let Some(error) = str_field("error") {
+                call.detail = error.to_string();
+            }
+            call.status = status;
+        }
+        None => {
+            items.push(Item::Tool(ToolCall {
+                call_id: id.to_string(),
+                tool: str_field("tool").unwrap_or("tool").to_string(),
+                summary: str_field("summary").unwrap_or("").to_string(),
+                program: str_field("input").map(str::to_string),
+                status,
+                args_raw: String::new(),
+                output: str_field("output").map(str::to_string),
+                detail: str_field("error").unwrap_or("").to_string(),
+                diff: None,
+                progress: None,
+                at_ms: None,
+                wall_ms: None,
+            }));
+        }
     }
 }
 
@@ -456,6 +593,9 @@ fn append_delta(items: &mut Vec<Item>, reasoning: bool, delta: &str) {
                 text: delta.to_string(),
                 last: false,
                 live: true,
+                at_ms: None,
+                wall_ms: None,
+                stopped: false,
             }
         }),
     }
@@ -469,7 +609,9 @@ fn finalize(items: &mut Vec<Item>, reasoning: bool, whole: &str, is_last: bool) 
                 *live = false;
                 return;
             }
-            Item::Assistant { text, last, live } if !reasoning && *live => {
+            Item::Assistant {
+                text, last, live, ..
+            } if !reasoning && *live => {
                 *text = whole.to_string();
                 *last = is_last;
                 *live = false;
@@ -489,6 +631,9 @@ fn finalize(items: &mut Vec<Item>, reasoning: bool, whole: &str, is_last: bool) 
                 text: whole.to_string(),
                 last: is_last,
                 live: false,
+                at_ms: None,
+                wall_ms: None,
+                stopped: false,
             }
         });
     }
@@ -547,70 +692,107 @@ fn unwrap_arguments(mut args: Value) -> Value {
     args
 }
 
-fn string_end(raw: &[char], start: usize) -> Option<usize> {
+/// Finds the closing `"` of a JSON string starting at byte `start` (which must
+/// point at the opening `"`). Works directly on UTF-8 bytes because `\` (0x5c)
+/// and `"` (0x22) never appear as UTF-8 continuation bytes; after `\` we advance
+/// past the escaped UTF-8 scalar value.
+fn string_end_bytes(raw: &str, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
     let mut index = start + 1;
-    while index < raw.len() {
-        match raw[index] {
-            '\\' => index += 1,
-            '"' => return Some(index),
-            _ => {}
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                index += 1;
+                if index < bytes.len() {
+                    let ch = raw[index..].chars().next()?;
+                    index += ch.len_utf8();
+                }
+            }
+            b'"' => return Some(index),
+            _ => index += 1,
         }
-        index += 1;
     }
     None
 }
 
-/// A top-level string field of a JSON object still streaming in.
+/// A top-level string field of a JSON object still streaming in (single O(N)
+/// byte scan, zero intermediate allocations).
 fn extract_string(raw: &str, key: &str) -> Option<String> {
-    let chars: Vec<char> = raw.chars().collect();
+    let bytes = raw.as_bytes();
     let mut depth = 0i32;
     let mut index = 0;
-    while index < chars.len() {
-        let c = chars[index];
-        if c == '{' || c == '[' {
-            depth += 1;
-        } else if c == '}' || c == ']' {
-            depth -= 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' | b'[' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                index += 1;
+            }
+            b'"' => {
+                let end = string_end_bytes(raw, index)?;
+                if depth == 1 && &raw[index + 1..end] == key {
+                    let trimmed = raw[end + 1..].trim_start();
+                    if let Some(after_colon) = trimmed.strip_prefix(':') {
+                        let value_start = after_colon.trim_start();
+                        if let Some(rest) = value_start.strip_prefix('"') {
+                            return Some(streamed_string(rest));
+                        }
+                    }
+                }
+                index = end + 1;
+            }
+            _ => index += 1,
         }
-        if c != '"' {
-            index += 1;
-            continue;
-        }
-        let end = string_end(&chars, index)?;
-        let after: String = chars[end + 1..].iter().collect();
-        let trimmed = after.trim_start();
-        let is_value = trimmed.starts_with(':') && trimmed[1..].trim_start().starts_with('"');
-        let name: String = chars[index + 1..end].iter().collect();
-        if depth == 1 && is_value && name == key {
-            let colon = trimmed[1..].trim_start();
-            return Some(streamed_string(&colon[1..]));
-        }
-        index = end + 1;
     }
     None
 }
 
 fn streamed_string(rest: &str) -> String {
-    let with_quote: Vec<char> = std::iter::once('"').chain(rest.chars()).collect();
-    let mut body: String = match string_end(&with_quote, 0) {
-        Some(end) => with_quote[1..end].iter().collect(),
-        None => {
-            let mut body = rest.to_string();
-            let trailing = body.chars().rev().take_while(|c| *c == '\\').count();
-            if trailing % 2 == 1 {
-                body.pop();
-            }
-            if let Some(at) = body.rfind("\\u") {
-                let tail = &body[at + 2..];
-                if tail.len() < 4 && tail.chars().all(|c| c.is_ascii_hexdigit()) {
-                    body.truncate(at);
+    let bytes = rest.as_bytes();
+    let mut index = 0;
+    let mut closing = None;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                index += 1;
+                if index < bytes.len()
+                    && let Some(ch) = rest[index..].chars().next()
+                {
+                    index += ch.len_utf8();
                 }
             }
-            body
+            b'"' => {
+                closing = Some(index);
+                break;
+            }
+            _ => index += 1,
+        }
+    }
+    let body = match closing {
+        Some(end) => &rest[..end],
+        None => {
+            let mut end = rest.len();
+            let trailing = rest.bytes().rev().take_while(|&b| b == b'\\').count();
+            if trailing % 2 == 1 {
+                end -= 1;
+            }
+            let sliced = &rest[..end];
+            if let Some(at) = sliced.rfind("\\u") {
+                let tail = &sliced[at + 2..];
+                if tail.len() < 4 && tail.chars().all(|c| c.is_ascii_hexdigit()) {
+                    &sliced[..at]
+                } else {
+                    sliced
+                }
+            } else {
+                sliced
+            }
         }
     };
-    body = unescape_json(&body);
-    body
+    unescape_json(body)
 }
 
 fn unescape_json(value: &str) -> String {
@@ -657,8 +839,15 @@ pub struct StackedCall {
 pub enum Entry {
     /// A shown item: user, assistant, reasoning, error, notice, plan, shots.
     Item(Item),
-    /// A settled turn's work, folded ("Worked · N steps").
-    Activity(Vec<Item>),
+    /// A settled turn's work, folded ("Worked for Xm Ys" / "Worked").
+    Activity {
+        /// The folded work items in order.
+        items: Vec<Item>,
+        /// Turn duration in milliseconds when measurable.
+        elapsed_ms: Option<i64>,
+        /// Whether the user stopped this turn.
+        stopped: bool,
+    },
     /// A running turn's uninterrupted tool calls, the latest shown.
     ToolStack(Vec<StackedCall>),
 }
@@ -675,7 +864,7 @@ impl Entry {
             Entry::Item(Item::Error { .. }) => "error",
             Entry::Item(Item::Notice { .. }) => "notice",
             Entry::Item(Item::Plan(_)) => "plan",
-            Entry::Activity(_) => "activity",
+            Entry::Activity { .. } => "activity",
             Entry::ToolStack(_) => "tool-stack",
         }
     }
@@ -703,9 +892,15 @@ pub fn group_items(items: &[Item], busy: bool) -> Vec<Entry> {
     }
     let count = grouped.len();
     let mut entries = Vec::new();
+    let mut last_user_at: Option<i64> = None;
     for (index, raw) in grouped.into_iter().enumerate() {
         match raw {
-            Raw::One(item) => entries.push(Entry::Item(item.clone())),
+            Raw::One(item) => {
+                if let Item::User { at_ms, .. } = item {
+                    last_user_at = *at_ms;
+                }
+                entries.push(Entry::Item(item.clone()));
+            }
             Raw::Activity(children) => {
                 let last_plan = children.iter().rposition(|i| matches!(i, Item::Plan(_)));
                 let children: Vec<Item> = children
@@ -720,7 +915,7 @@ pub fn group_items(items: &[Item], busy: bool) -> Vec<Entry> {
                 if busy && index == count - 1 && !has_final {
                     live_entries(children, &mut entries);
                 } else {
-                    settled_entries(children, &mut entries);
+                    settled_entries(children, last_user_at, &mut entries);
                 }
             }
         }
@@ -755,10 +950,23 @@ fn live_entries(children: Vec<Item>, entries: &mut Vec<Entry>) {
     }
 }
 
-fn settled_entries(children: Vec<Item>, entries: &mut Vec<Entry>) {
+fn settled_entries(children: Vec<Item>, user_at: Option<i64>, entries: &mut Vec<Entry>) {
     let final_index = children
         .iter()
         .rposition(|i| matches!(i, Item::Assistant { last: true, .. }));
+    let stopped = children
+        .iter()
+        .any(|i| matches!(i, Item::Assistant { stopped: true, .. }));
+    let earliest_child = children.iter().filter_map(Item::at_ms).min();
+    let latest_child = children.iter().filter_map(Item::at_ms).max();
+    let start = user_at.or(earliest_child);
+    let elapsed_ms = match (start, latest_child) {
+        (Some(s), Some(e)) if e > s => Some(e - s),
+        _ => {
+            let sum: u64 = children.iter().filter_map(Item::wall_ms).sum();
+            (sum > 0).then_some(sum as i64)
+        }
+    };
     let surfaced = |item: &Item| match item {
         Item::Plan(_) => true,
         Item::Notice { level, .. } => level != "info",
@@ -777,7 +985,11 @@ fn settled_entries(children: Vec<Item>, entries: &mut Vec<Entry>) {
         }
     }
     if !work.is_empty() {
-        entries.push(Entry::Activity(work));
+        entries.push(Entry::Activity {
+            items: work,
+            elapsed_ms,
+            stopped,
+        });
     }
     entries.extend(shown.into_iter().map(Entry::Item));
     if let Some(last) = last {
@@ -959,6 +1171,72 @@ pub fn tool_row_text(call: &ToolCall) -> (String, String) {
             .to_string(),
             replace(&p.view_image, &summary),
         ),
+        "read" => (
+            if active {
+                "Reading"
+            } else if failed {
+                "Read failed"
+            } else {
+                "Read"
+            }
+            .to_string(),
+            summary,
+        ),
+        "edit" => (
+            if active {
+                "Editing"
+            } else if failed {
+                "Edit failed"
+            } else {
+                "Edited"
+            }
+            .to_string(),
+            summary,
+        ),
+        "search" => (
+            if active {
+                "Searching"
+            } else if failed {
+                "Search failed"
+            } else {
+                "Searched"
+            }
+            .to_string(),
+            summary,
+        ),
+        "web_search" => (
+            if active {
+                "Searching web"
+            } else if failed {
+                "Web search failed"
+            } else {
+                "Searched web"
+            }
+            .to_string(),
+            summary,
+        ),
+        "agent" => (
+            if active {
+                "Running subagent"
+            } else if failed {
+                "Subagent failed"
+            } else {
+                "Ran subagent"
+            }
+            .to_string(),
+            summary,
+        ),
+        "think" => (
+            if active {
+                "Thinking"
+            } else if failed {
+                "Thought failed"
+            } else {
+                "Thought"
+            }
+            .to_string(),
+            summary,
+        ),
         "" => ("Tool".to_string(), summary),
         other => (other.to_string(), summary),
     };
@@ -978,6 +1256,29 @@ pub fn writing_lines(call: &ToolCall) -> Option<usize> {
     (call.status == ToolStatus::Writing).then(|| program.split('\n').count())
 }
 // end of par-chat's block
+
+/// Single-line preview of a reasoning trace (T3 Code `liveThoughtLine`):
+/// takes the first non-empty line, strips markdown emphasis/heading markers,
+/// collapses whitespace, and trims to a clean compact preview.
+pub fn thought_preview(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let stripped = line
+        .trim_start_matches(['#', '>', '-', '*', ' '])
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    let collapsed: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 110;
+    if collapsed.chars().count() <= MAX_CHARS {
+        Some(collapsed)
+    } else {
+        let head: String = collapsed.chars().take(MAX_CHARS - 1).collect();
+        Some(format!("{}\u{2026}", head.trim_end()))
+    }
+}
 
 /// `DiffStat`: `+added+changed` and `-removed+changed`, each shown when not zero.
 pub fn diff_stat(diff: &Diff) -> (u64, u64) {
@@ -1010,7 +1311,10 @@ mod tests {
             vec![Item::Assistant {
                 text: "Hello".into(),
                 last: false,
-                live: true
+                live: true,
+                at_ms: None,
+                wall_ms: None,
+                stopped: false,
             }]
         );
         apply_event(
@@ -1025,7 +1329,10 @@ mod tests {
             vec![Item::Assistant {
                 text: "Hello.".into(),
                 last: true,
-                live: false
+                live: false,
+                at_ms: None,
+                wall_ms: None,
+                stopped: false,
             }]
         );
     }
@@ -1114,6 +1421,7 @@ mod tests {
                 message_id: None,
                 files: Vec::new(),
                 selections: Vec::new(),
+                at_ms: Some(1_000),
             },
             Item::Reasoning {
                 text: "think".into(),
@@ -1130,16 +1438,28 @@ mod tests {
                 detail: String::new(),
                 diff: None,
                 progress: None,
+                at_ms: Some(4_000),
+                wall_ms: None,
             }),
             Item::Assistant {
                 text: "done".into(),
                 last: true,
                 live: false,
+                at_ms: Some(6_500),
+                wall_ms: None,
+                stopped: false,
             },
         ];
         let entries = group_items(&items, false);
         assert_eq!(entries.len(), 3);
-        assert!(matches!(&entries[1], Entry::Activity(work) if work.len() == 2));
+        assert!(matches!(
+            &entries[1],
+            Entry::Activity {
+                items: work,
+                elapsed_ms: Some(5_500),
+                stopped: false,
+            } if work.len() == 2
+        ));
         assert!(matches!(&entries[2], Entry::Item(Item::Assistant { .. })));
         assert_eq!(
             entry_keys(&entries),
@@ -1210,6 +1530,7 @@ mod page_cases {
             message_id: None,
             files: Vec::new(),
             selections: Vec::new(),
+            at_ms: None,
         }
     }
 
@@ -1225,6 +1546,8 @@ mod page_cases {
             detail: String::new(),
             diff: None,
             progress: None,
+            at_ms: None,
+            wall_ms: None,
         })
     }
 
@@ -1240,6 +1563,9 @@ mod page_cases {
             text: text.into(),
             last,
             live: false,
+            at_ms: None,
+            wall_ms: None,
+            stopped: false,
         }
     }
 
@@ -1378,7 +1704,7 @@ mod page_cases {
             false,
         );
         assert_eq!(kinds(&entries), ["user", "activity", "assistant"]);
-        assert!(matches!(&entries[1], Entry::Activity(c) if c.len() == 4));
+        assert!(matches!(&entries[1], Entry::Activity { items: c, .. } if c.len() == 4));
         assert!(
             matches!(&entries[2], Entry::Item(Item::Assistant { text, .. }) if text == "The build is complete!")
         );
@@ -1542,7 +1868,10 @@ mod page_cases {
             vec![Item::Assistant {
                 text: "Hello".into(),
                 last: false,
-                live: true
+                live: true,
+                at_ms: None,
+                wall_ms: None,
+                stopped: false,
             }]
         );
         apply_event(
@@ -1557,7 +1886,10 @@ mod page_cases {
             vec![Item::Assistant {
                 text: "Hello!".into(),
                 last: true,
-                live: false
+                live: false,
+                at_ms: None,
+                wall_ms: None,
+                stopped: false,
             }]
         );
         items.push(reasoning("r", true));
@@ -1580,16 +1912,19 @@ mod page_cases {
                 id: Some("1".into()),
                 parts: vec![UserPart::Text("Build".into())],
                 see_build: false,
+                created_at_ms: None,
             },
             StoredMessage::Error {
                 id: Some("2".into()),
                 content: "Rate limited".into(),
                 dismissed: true,
+                created_at_ms: None,
             },
             StoredMessage::Error {
                 id: Some("3".into()),
                 content: "Out of credits".into(),
                 dismissed: false,
+                created_at_ms: None,
             },
         ];
         let items = items_from_messages(&messages);
@@ -1618,6 +1953,8 @@ mod page_cases {
             detail: String::new(),
             diff: None,
             progress: None,
+            at_ms: None,
+            wall_ms: None,
         }
     }
 
@@ -1749,5 +2086,129 @@ mod page_cases {
         );
         writing.status = ToolStatus::Running;
         assert_eq!(writing_lines(&writing), None);
+    }
+
+    #[test]
+    fn harness_activity_events_stream_merge_and_render_semantic_labels() {
+        let mut items = vec![Item::User {
+            text: "Build a redstone clock".into(),
+            message_id: None,
+            files: Vec::new(),
+            selections: Vec::new(),
+            at_ms: Some(1_000),
+        }];
+        apply_event(
+            &mut items,
+            &TurnEvent::Activity(serde_json::json!({
+                "id": "a1",
+                "tool": "read",
+                "summary": "src/main.rs",
+                "status": "running"
+            })),
+        );
+        let Item::Tool(running) = &items[1] else {
+            panic!("activity becomes a tool item")
+        };
+        assert_eq!(
+            tool_row_text(running),
+            ("Reading".into(), "src/main.rs".into())
+        );
+        apply_event(
+            &mut items,
+            &TurnEvent::Activity(serde_json::json!({
+                "id": "a1",
+                "tool": "read",
+                "summary": "src/main.rs",
+                "output": "fn main() {}",
+                "status": "ok"
+            })),
+        );
+        assert_eq!(items.len(), 2, "updates merge by id");
+        let Item::Tool(done) = &items[1] else {
+            panic!("a tool")
+        };
+        assert_eq!(done.status, ToolStatus::Ok);
+        assert_eq!(done.output.as_deref(), Some("fn main() {}"));
+        assert_eq!(tool_row_text(done), ("Read".into(), "src/main.rs".into()));
+        assert_eq!(row("edit", "foo.rs"), ("Edited".into(), "foo.rs".into()));
+        assert_eq!(row("search", "TODO"), ("Searched".into(), "TODO".into()));
+        assert_eq!(
+            row("web_search", "minecraft comparator"),
+            ("Searched web".into(), "minecraft comparator".into())
+        );
+        assert_eq!(
+            row("agent", "audit"),
+            ("Ran subagent".into(), "audit".into())
+        );
+        assert_eq!(
+            thought_preview("\n## **Planning** the `clock`\nsecond line").as_deref(),
+            Some("Planning the clock")
+        );
+    }
+
+    #[test]
+    fn settled_work_folds_report_elapsed_duration_and_stopped_turns() {
+        let messages = [
+            (
+                "m1",
+                serde_json::json!({"role":"user","content":"Go","createdAt":"2026-12-08T10:00:00.000Z"}),
+            ),
+            (
+                "m2",
+                serde_json::json!({
+                    "role":"assistant",
+                    "content":"Done.",
+                    "reasoning":"First thought",
+                    "activities":[{
+                        "id":"act1",
+                        "tool":"bash",
+                        "summary":"ls -la",
+                        "input":"ls -la",
+                        "output":"ok",
+                        "status":"ok"
+                    }],
+                    "createdAt":"2026-12-08T10:05:54.000Z"
+                }),
+            ),
+        ];
+        let stored: Vec<mcbench_store::StoredMessage> = messages
+            .iter()
+            .enumerate()
+            .map(|(n, (id, payload))| {
+                mcbench_store::StoredMessage::from_payload(
+                    id,
+                    n.checked_sub(1).map(|p| messages[p].0),
+                    n as u32,
+                    payload.to_string(),
+                )
+                .expect("stored")
+            })
+            .collect();
+        let items = items_from_messages(&super::super::seam::from_stored(&stored));
+        let entries = group_items(&items, false);
+        let keys = entry_keys(&entries);
+        let mut parsed = super::super::rows::Parsed::default();
+        let branches = std::collections::HashMap::new();
+        let ctx = super::super::rows::Context {
+            branches: &branches,
+            busy: false,
+            changing: false,
+            edited: None,
+            copied: None,
+            read_only: false,
+            several: true,
+        };
+        let rows = super::super::rows::rows(
+            &entries,
+            &keys,
+            &std::collections::HashSet::new(),
+            &mut parsed,
+            &ctx,
+        );
+        let super::super::rows::Piece::Fold { label, kind, .. } = &rows[1].pieces[0] else {
+            panic!("expected fold piece")
+        };
+        assert_eq!(*kind, super::super::rows::FoldKind::TurnSummary);
+        assert_eq!(label, "Worked for 5m 54s");
     }
 }

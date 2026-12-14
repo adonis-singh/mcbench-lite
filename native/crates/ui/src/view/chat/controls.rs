@@ -5,7 +5,7 @@
 //! which also holds the message's choice (`state::choice`) that a send
 //! reads.
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::view::pickers::footer::FooterPickers;
 

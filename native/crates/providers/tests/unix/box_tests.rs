@@ -22,6 +22,7 @@ use super::{Test, tests};
 pub fn all() -> Vec<Test> {
     tests![
         box_tests::a_codex_turn_in_its_box_reaches_mcbenchs_tools_and_only_the_allowed_hosts,
+        box_tests::the_persons_codex_skills_are_bound_read_only_into_the_boxs_codex_home,
         box_tests::the_wsl_verbs_box_reaches_mcbenchs_tools_on_linux,
         box_tests::a_command_in_codexs_box_reaches_nothing_of_codex_or_the_app_through_proc,
         box_tests::a_forged_thread_started_never_reaches_the_next_turns_command,
@@ -170,6 +171,7 @@ async fn wsl_verbs_box() {
                 ]
                 .map(String::from)
                 .into(),
+                skills: Vec::new(),
             };
             // The proxy beside the box, as the verb starts it (the Linux
             // route's start of it; its systemd command line is not used).
@@ -364,6 +366,106 @@ async fn in_its_box() {
     assert!(start["codex_home"]["config.toml"]["text"].as_str().unwrap().contains("mcp_servers.mcbench.command = \"/run/mcbench-relay\"\nmcp_servers.mcbench.args = [\"tool-bridge\", \"/run/mcbench/mcp.sock\"]"));
 }
 
+/// The person's Codex skills (here the login folder's `skills/castle`)
+/// reach a chat's box as `/codex-home/skills/<folder>`, bound read-only: a
+/// command in the box reads the skill and cannot write to it. A Bench
+/// round's box (a turn that is no chat's) has none of them.
+pub async fn the_persons_codex_skills_are_bound_read_only_into_the_boxs_codex_home() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("MCBENCH_SANDBOX_ROOTFS").is_some() {
+        skills_in_the_box().await;
+        return;
+    }
+    println!(
+        "  skipped: needs Linux and MCBENCH_SANDBOX_ROOTFS, MCBENCH_SANDBOX_ROOTFS_SHA256, MCBENCH_SANDBOX_AGENT_STATIC"
+    );
+}
+
+#[cfg(target_os = "linux")]
+async fn skills_in_the_box() {
+    let var = |key: &str| std::env::var(key).unwrap_or_else(|_| panic!("{key} is needed"));
+    let dir = scratch("box-skills");
+    let unpacked = mcbench_sandbox::linux::rootfs::unpack(
+        std::path::Path::new(&var("MCBENCH_SANDBOX_ROOTFS")),
+        &var("MCBENCH_SANDBOX_ROOTFS_SHA256"),
+        &dir.join("rootfs"),
+    )
+    .unwrap();
+    let files = SandboxFiles {
+        rootfs: unpacked.rootfs,
+        image_env: unpacked.image.env,
+        relay: var("MCBENCH_SANDBOX_AGENT_STATIC").into(),
+    };
+    let look = "cat /codex-home/skills/castle/SKILL.md; touch /codex-home/skills/castle/x 2>&1; echo touched $?; ls /codex-home/skills";
+    let script = json!({ "mode": "codex", "spawns": [{ "turns": [[
+        { "emit": { "type": "thread.started", "thread_id": "01a1f500-0000-7000-8000-0000000000e7" } },
+        { "command": ["sh", "-c", look] },
+    ]] }] });
+    let fake = Fake::new(&dir.join("install"), "codex", &script);
+    std::fs::write(
+        dir.join("install/codex-package.json"),
+        r#"{"entrypoint":"bin/codex"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("login/skills/castle")).unwrap();
+    std::fs::write(dir.join("login/auth.json"), "{}").unwrap();
+    std::fs::write(
+        dir.join("login/skills/castle/SKILL.md"),
+        "---\nname: castle\ndescription: Builds a castle.\n---\n",
+    )
+    .unwrap();
+    let provider = codex(
+        &dir.join("data"),
+        &fake.program,
+        &dir.join("login"),
+        Some(Launch::sandboxed(files)),
+    );
+    // Each chat's fake records in its own CODEX_HOME, so each starts as
+    // the script's first spawn.
+    let look_as = |chat: bool| {
+        let mut req = Req::new(json!([{ "role": "user", "content": "Look." }]));
+        req.conversation = Some((if chat { "c1" } else { "r1" }.to_owned(), None));
+        req.model = "gpt-6-astra".to_owned();
+        req.chat = chat;
+        let provider = &provider;
+        async move {
+            as_json(
+                &complete_codex(
+                    provider,
+                    &req.build(),
+                    &Deltas::default(),
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.message)),
+            )["content"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    // A Bench round's box binds none of the person's skills, as before.
+    let round = look_as(false).await;
+    println!("  inside a round's box:\n{round}");
+    assert!(
+        !round.contains("name: castle") && !round.lines().any(|l| l == "castle"),
+        "a round's box has the person's skill"
+    );
+    let text = look_as(true).await;
+    println!("  inside the box:\n{text}");
+    assert!(text.contains("name: castle"), "the skill is not in the box");
+    assert!(
+        text.contains("Read-only file system"),
+        "the skill can be written"
+    );
+    assert!(text.contains("touched 1"));
+    assert!(
+        text.lines().any(|l| l == "castle"),
+        "no castle in /codex-home/skills"
+    );
+    assert!(!dir.join("login/skills/castle/x").exists());
+}
+
 /// A forged `thread.started` on the real Codex, in its box (the setup of
 /// [`real_codex_in_its_box`]): a model's apply_patch makes Codex write a
 /// `thread.started` whose id is a Codex option (`-cfeatures.shell_tool=true`)
@@ -447,9 +549,9 @@ fn literal(event: Value) -> String {
     serde_json::to_string(&serde_json::to_string(&event).unwrap()).unwrap()
 }
 
-/// A file served once on 127.0.0.1 (the pinned package, for the install).
-#[cfg(target_os = "linux")]
-fn serve_once(file: std::path::PathBuf) -> String {
+/// A file served once on 127.0.0.1 (the pinned package, for the install;
+/// on Linux and for the macOS VM's agy).
+pub fn serve_once(file: std::path::PathBuf) -> String {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/file", listener.local_addr().unwrap());
@@ -585,6 +687,7 @@ async fn real_codex_in_its_box(
                 allowed_hosts: codex_cli::ALLOWED_HOSTS.map(String::from).into(),
                 proxy_log: spec.dir.join("egress.ndjson"),
                 command: ["sh", "-c", WITH_FAKE_MODEL].map(String::from).into(),
+                skills: Vec::new(),
             };
             let boxed = mcbench_sandbox::proxy::codex_command(&run)?;
             let server = mcbench_providers::bridge::serve(
@@ -783,10 +886,9 @@ async fn own_descriptors() {
         streamed.chars().take(600).collect::<String>(),
         after.saturating_sub(before)
     );
-    if c3
-        .as_ref()
-        .is_err_and(|e| e.contains("Unexpected token 'x'") || e.contains("64 MiB"))
-    {
+    if c3.as_ref().is_err_and(|e| {
+        e.contains("expected value") || e.contains("expected ident") || e.contains("64 MiB")
+    }) {
         open.push(format!(
             "c3: a line the patch wrote to Codex's /proc/self/fd/1 reached the app's reader: {}",
             short(&c3)

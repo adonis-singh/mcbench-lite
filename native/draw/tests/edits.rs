@@ -30,7 +30,7 @@ impl Rng {
 
 fn kept(blueprint: Vec<u8>, y_offset: i32) -> Kept {
     Kept {
-        blueprint,
+        blueprint: blueprint.into(),
         y_offset,
         entities: Vec::new(),
         used: 0,

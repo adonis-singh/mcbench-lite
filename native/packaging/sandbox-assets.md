@@ -11,6 +11,8 @@ The release also holds `passt-<version>.tar.gz`, the source of the pasta inside 
 
 ## Building
 
+Use zstd 1.5.7 when building or checking the guest bases. The lock covers the compressed bytes, which differ with Ubuntu 24.04's zstd 1.5.5. The release workflow builds 1.5.7 for both the Minecraft data and the sandbox checks.
+
 ```
 native/packaging/sandbox-assets.sh build <repository> <out> [<releases address>]
 native/packaging/sandbox-assets.sh build --only guest-base <repository> <out> [<releases address>]

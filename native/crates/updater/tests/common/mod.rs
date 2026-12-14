@@ -1,11 +1,15 @@
 //! What the updater's integration tests share: a file server on
-//! 127.0.0.1 and the app's HTTP client.
+//! 127.0.0.1, the app's HTTP client, and a Linux install on a scratch
+//! folder.
 
 // Each test file includes this module and uses a part of it.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use mcbench_updater::{Installed, Target};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -93,4 +97,22 @@ pub async fn serve(files: HashMap<String, Vec<u8>>) -> String {
 /// run the updater over the settings it has in the app.
 pub fn client() -> reqwest::Client {
     mcbench_setup::fetch::client()
+}
+
+/// A Linux `script` install of version 1.0.0 under `root`
+/// (`lib/mcbench-lite/` with the program and the sandbox agent, both
+/// `old`, `install-source` and `version`), and its logs folder.
+pub fn linux_install(root: &Path) -> (Installed, PathBuf) {
+    let payload = root.join("lib/mcbench-lite");
+    std::fs::create_dir_all(&payload).unwrap();
+    for name in ["mcbench-lite", "mcbench-sandbox-agent"] {
+        std::fs::write(payload.join(name), "old").unwrap();
+    }
+    std::fs::write(payload.join("install-source"), "script\n").unwrap();
+    std::fs::write(payload.join("version"), "1.0.0\n").unwrap();
+    let logs = root.join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    let installed =
+        Installed::locate(&payload.join("mcbench-lite"), Target::LinuxX86_64, None).unwrap();
+    (installed, logs)
 }

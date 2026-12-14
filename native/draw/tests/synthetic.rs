@@ -128,7 +128,7 @@ fn pictures_match_the_references() {
     let renderer = Renderer::new(&gpu, &assets.atlas, COLOR);
     let font = Font::new().unwrap();
     let kept = Kept {
-        blueprint: synthetic::blueprint(&synthetic::world()),
+        blueprint: synthetic::blueprint(&synthetic::world()).into(),
         y_offset: synthetic::Y_OFFSET,
         entities: Vec::new(),
         used: 0,

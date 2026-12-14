@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::state::favorites::{Favorites, Key, Phase, Saved};
 use crate::state::models::{Catalogue, usable};
@@ -135,13 +135,19 @@ impl Catalog {
             }
             Update::Models { provider, models } => {
                 self.asked.remove(&provider);
-                self.catalogues.insert(
-                    provider,
-                    match models {
-                        Ok(models) => Catalogue::Ready(models),
-                        Err(error) => Catalogue::Failed(error),
-                    },
-                );
+                match models {
+                    Ok(models) => {
+                        for model in &models {
+                            let key = (provider.clone(), model.id.clone());
+                            self.facts_asked.remove(&key);
+                            self.facts.insert(key, Ok(model.facts.clone()));
+                        }
+                        self.catalogues.insert(provider, Catalogue::Ready(models));
+                    }
+                    Err(error) => {
+                        self.catalogues.insert(provider, Catalogue::Failed(error));
+                    }
+                }
             }
             Update::ModelInfo {
                 provider,

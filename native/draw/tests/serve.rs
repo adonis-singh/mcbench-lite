@@ -93,11 +93,7 @@ fn hello_world_shots_drop_and_errors() {
     );
     assert_eq!(
         r["limits"]["memoryLimit"],
-        if r["adapter"]["software"] == true {
-            768u64 << 20
-        } else {
-            1u64 << 30
-        }
+        mcbench_draw::store::default_bytes(r["adapter"]["software"] == true)
     );
     assert_eq!(
         h.ask(json!({ "id": 2, "type": "hello", "assets": {} }), &[])

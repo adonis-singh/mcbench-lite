@@ -180,7 +180,7 @@ fn tell(failure: Failure, rel: &str) -> String {
         Failure::Message(message) => message,
         Failure::Os(error) => match uv_error(&error) {
             Some((name, message)) => format!("{}: {message} ({name})", work_path(rel)),
-            None => panic!("an OS error with no libuv name reached the /work bridge: {error}"),
+            None => format!("{}: {error}", work_path(rel)),
         },
     }
 }
@@ -248,6 +248,11 @@ fn lexists(file: &Path) -> Result<bool> {
 }
 
 fn resolve_inner(workspace: &Workspace, rel: &str, write: bool) -> Result<PathBuf> {
+    if rel.contains('\0') {
+        return Err(Failure::Message(format!(
+            "Invalid NUL byte in /work path: {rel}"
+        )));
+    }
     let root = std::fs::canonicalize(work_dir(workspace).map_err(Failure::Message)?)?;
     let file = resolve(&root, strip_work(rel));
     if !inside(&root, &file) {
@@ -339,7 +344,7 @@ fn open(file: &Path, flags: i32, mode: u32) -> std::io::Result<std::fs::File> {
         .write(access == libc::O_WRONLY)
         .create(flags & libc::O_CREAT != 0)
         .create_new(flags & libc::O_EXCL != 0)
-        .custom_flags(flags & (libc::O_NOFOLLOW))
+        .custom_flags((flags & libc::O_NOFOLLOW) | libc::O_NONBLOCK)
         .mode(mode)
         .open(file)
 }
@@ -460,7 +465,13 @@ pub fn read_work_file(
             Err(error) => return Err(error.into()),
         };
         checked(workspace, rel, &fd, &file)?;
-        let size = fd.metadata()?.len();
+        let meta = fd.metadata()?;
+        if !meta.is_file() {
+            return Err(Failure::Message(format!(
+                "Not a regular file in /work: {rel}"
+            )));
+        }
+        let size = meta.len();
         if let Some(max) = max_bytes
             && size > max
         {
@@ -468,8 +479,20 @@ pub fn read_work_file(
                 "{rel} is {size} bytes (max {max})"
             )));
         }
-        let mut data = Vec::with_capacity(size as usize);
-        fd.read_to_end(&mut data)?;
+        let cap = max_bytes
+            .map_or(size, |max| size.min(max))
+            .min(16 * 1024 * 1024) as usize;
+        let mut data = Vec::with_capacity(cap);
+        if let Some(max) = max_bytes {
+            fd.take(max.saturating_add(1)).read_to_end(&mut data)?;
+            if data.len() as u64 > max {
+                return Err(Failure::Message(format!(
+                    "{rel} exceeds max size ({max} bytes)"
+                )));
+            }
+        } else {
+            fd.read_to_end(&mut data)?;
+        }
         Ok(data)
     })
 }

@@ -1,8 +1,8 @@
-# Sourced by every winvm script on adipc. Everything lives under $R.
+# Sourced by every winvm script on linux-host. Everything lives under $R.
 #
 # Two VMs can run at once, one per slot, named by WINVM_SLOT (no default):
 #   check  native/check.sh --windows only; it owns the shared cache disk
-#          ~/mcbench-native-scratch/check-windows/cache.qcow2
+#          ~/mcbench-scratch/check-windows/cache.qcow2
 #   hold   every other use (long passes by other sessions, an agent's own overlay)
 # check.sh uses the check slot; everything else takes the hold slot; each slot
 # has its own LOCK. Each slot has its own LOCK ($R/LOCK-<slot>), its own state
@@ -30,7 +30,7 @@
 # The repository's copy is native/tools/winvm/env.sh; native/check.sh fails
 # when the installed one differs from it.
 set -euo pipefail
-R=$HOME/mcbench-native-scratch/winvm
+R=$HOME/mcbench-scratch/winvm
 case "${WINVM_SLOT:-}" in
   check) SSH_PORT=3155; CORES=28-31; MEM=${WINVM_MEM:-16G} ;;
   hold) SSH_PORT=3156; CORES=20-23; MEM=${WINVM_MEM:-12G} ;;
@@ -79,7 +79,7 @@ vm_running() { vm_lock_held; [ -f "$SLOTDIR/qemu.pid" ] && kill -0 "$(cat "$SLOT
 
 # Preconditions of vm_start; each fails at once with a sentence.
 #
-# Memory: adipc is the owner's desktop and kiosk, so a VM starts only when
+# Memory: linux-host is the owner's desktop and kiosk, so a VM starts only when
 # MemAvailable is at least the slot's MEM plus 8 GiB.
 vm_memory_free() {
   local avail_kib need_kib
@@ -91,7 +91,7 @@ vm_memory_free() {
   need_kib=$(( need_kib + 8 * 1024 * 1024 ))
   avail_kib=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
   if [ "$avail_kib" -lt "$need_kib" ]; then
-    echo "winvm: refused: adipc has $(awk -v k="$avail_kib" 'BEGIN { printf "%.1f", k / 1048576 }') GB available, and the $SLOT slot's VM needs $MEM plus 8 GB left for the owner's desktop; stop the other VM or wait" >&2
+    echo "winvm: refused: linux-host has $(awk -v k="$avail_kib" 'BEGIN { printf "%.1f", k / 1048576 }') GB available, and the $SLOT slot's VM needs $MEM plus 8 GB left for the owner's desktop; stop the other VM or wait" >&2
     exit 1
   fi
 }
@@ -100,7 +100,7 @@ vm_memory_free() {
 # word of every argument is resolved with realpath, and an existing file is
 # also compared by device and inode, which a symlink or a hard link keeps),
 # directly or as a backing file of a disk it opens.
-CHECK_CACHE=$HOME/mcbench-native-scratch/check-windows/cache.qcow2
+CHECK_CACHE=$HOME/mcbench-scratch/check-windows/cache.qcow2
 vm_not_check_cache() {
   local cache_path cache_id word file
   cache_path=$(realpath -m "$CHECK_CACHE")
@@ -124,7 +124,7 @@ for image in json.load(sys.stdin): print(image["filename"])' 2>/dev/null
 
 # vm_scope WHAT COMMAND...: runs COMMAND in a systemd user scope of its own,
 # mcbench-winvm-<slot>-<what>-<caller's pid>.scope in mcbench-vm.slice, a child of
-# mcbench.slice: the slice whose CPU quota bounds all this work on adipc, so
+# mcbench.slice: the slice whose CPU quota bounds all this work on linux-host, so
 # a VM's use counts in that total instead of being reserved outside it. A
 # program that makes itself a daemon stays in the scope, which ends with its
 # last process and is collected then, also when that process was killed.

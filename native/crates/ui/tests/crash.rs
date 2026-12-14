@@ -1,6 +1,6 @@
 //! The crash module, by crashing a child process on purpose: a panic, a
 //! segmentation fault and an abort each leave a record and a quiet exit
-//! status. Linux only (adipc, and later the VMs): never on the Mac host,
+//! status. Linux only (linux-host, and later the VMs): never on the Mac host,
 //! where a crash could reach the system's crash reporter.
 #![cfg(target_os = "linux")]
 

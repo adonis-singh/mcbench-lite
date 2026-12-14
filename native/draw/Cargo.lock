@@ -580,6 +580,9 @@ dependencies = [
  "mcbench-render",
  "mcbench-renderer",
  "mimalloc",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "objc2-io-surface",
  "objc2-metal",
  "pollster",
  "rayon",
@@ -592,9 +595,12 @@ dependencies = [
 
 [[package]]
 name = "mcbench-render"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
+ "objc2-core-foundation",
+ "objc2-core-video",
  "serde",
+ "wgpu",
 ]
 
 [[package]]
@@ -748,6 +754,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-video"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d425caf1df73233f29fd8a5c3e5edbc30d2d4307870f802d18f00d83dc5141a6"
+dependencies = [
+ "bitflags",
+ "objc2-core-foundation",
+ "objc2-io-surface",
+]
+
+[[package]]
 name = "objc2-encode"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -785,6 +802,7 @@ dependencies = [
  "block2",
  "objc2",
  "objc2-foundation",
+ "objc2-io-surface",
 ]
 
 [[package]]
@@ -1610,7 +1628,6 @@ dependencies = [
  "typed-path",
  "windows-sys",
  "zeroize",
- "zopfli",
 ]
 
 [[package]]
@@ -1624,18 +1641,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zopfli"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
-dependencies = [
- "bumpalo",
- "crc32fast",
- "log",
- "simd-adler32",
-]
 
 [[package]]
 name = "zune-core"

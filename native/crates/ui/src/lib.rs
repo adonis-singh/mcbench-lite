@@ -78,10 +78,10 @@
 //! | a layer (palette, lightbox, drawer, full-screen viewer, share) | `view::keys::open_layer(cx, Layer::…, close)` when it opens, `close_layer` when it closes ([`view::keys`]) |
 //! | a shortcut's action | `view::keys::on_bind(cx, BindAction::…, run)`; the keymap is data ([`state::keymap`]) |
 //! | a seam command or update | [`Command`] or [`Update`] here, with the route it replaces (a seam change: proposed to stage three first) |
-//! | a stand-in answer | a match arm in [`dev::standin::StandIn`]'s `send`, its data in both sources (fixture and exported folder) |
+//! | a stand-in answer | a match arm in `dev::standin::StandIn`'s `send`, its data in both sources (fixture and exported folder) |
 //! | a colour, shadow, radius or kind of text | [`view::theme`], the one place a colour is written |
 //! | an icon or logo | [`view::icons`] |
-//! | a control | [`view::controls`]; every control in [`dev::gallery`] (`mcbench-ui-dev --gallery`) |
+//! | a control | [`view::controls`]; every control in `dev::gallery` (`mcbench-ui-dev --gallery`) |
 //! | a contract row and its test | `ACCESSIBILITY.md`; a test file with `mod common;` (`tests/common`) |
 //!
 //! ## Open
@@ -114,6 +114,7 @@
 //! tick.
 
 pub mod crash;
+#[cfg(feature = "dev")]
 pub mod dev;
 #[cfg(feature = "proof-hooks")]
 pub mod proof;
@@ -126,15 +127,16 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use gpui_kit::{
-    AppContext as _, Bounds, Point as GpuiPoint, Size, WindowBounds, WindowOptions, px,
-};
+use gpui::{AppContext as _, Bounds, Point as GpuiPoint, Size, WindowBounds, WindowOptions, px};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use mcbench_agent::{ConversationList, ListedChat, ModelFacts, ModelInfo, TurnEvent};
+pub use mcbench_agent::{
+    CliCommand, CliExtras, CliSkill, ConversationList, ListedChat, ModelFacts, ModelInfo,
+    SkillSource, TurnEvent,
+};
 pub use mcbench_setup::Step;
 pub use mcbench_store::{
     Archive, ArchivedBench, ArchivedConversation, AttachmentFile, ConversationHeader,
@@ -580,6 +582,8 @@ pub struct Preferences {
     // browser's storage; the owner: "Keep Day/Night").
     /// The live view draws night (`TimeOfDay::Night`); day by default.
     pub night: bool,
+    /// Show keybind control hints while moving/flying in the 3D viewer.
+    pub viewer_controls: bool,
     // bench agent: what the page keeps of Bench and the prompt editor.
     /// `mcb-bench-models`: the new bench's line-up.
     pub bench_models: Vec<BenchChoice>,
@@ -617,6 +621,7 @@ impl Preferences {
             "openBenches": self.open_benches,
             "promptsOpen": self.prompts_open,
             "night": self.night,
+            "viewerControls": self.viewer_controls,
             "benchModels": self.bench_models.iter().map(choice_json).collect::<Vec<_>>(),
             "benchBlind": self.bench_blind,
             "benchResolution": self.bench_resolution.value(),
@@ -733,6 +738,13 @@ impl Preferences {
                 Value::as_bool,
             ),
             night: one(object, "night", &mut noted, d.night, Value::as_bool),
+            viewer_controls: one(
+                object,
+                "viewerControls",
+                &mut noted,
+                d.viewer_controls,
+                Value::as_bool,
+            ),
             bench_models: list(object, "benchModels", &mut noted, d.bench_models, choice),
             bench_blind: one(
                 object,
@@ -876,6 +888,7 @@ impl Default for Preferences {
             open_benches: Vec::new(),
             prompts_open: true,
             night: false,
+            viewer_controls: true,
             bench_models: Vec::new(),
             bench_blind: true,
             bench_resolution: Resolution::Standard,
@@ -1254,6 +1267,26 @@ pub enum Command {
     /// `Update::Providers`, `Ok` or `Err`; it publishes neither the
     /// favourites nor the settings.
     ReadProviders,
+    // extras (stage three, 2026-11-26): SEAM ADDITION, the composer's `/`
+    // and `$` menu (`stage4-slash-menu-t3code.md`, "Decided 2026-11-26").
+    /// Reads a CLI provider's own commands and skills for a chat: ends in
+    /// exactly one `Update::CliExtras` for the same provider and workspace,
+    /// `Ok` or `Err` with the core's sentence. The core then reads the last
+    /// provider and chat asked about again every five minutes and when a
+    /// turn of that CLI lists other commands, and publishes another
+    /// `Update::CliExtras` when they changed; asking about another chat is
+    /// a new read. The lists hold only what the window may offer: what
+    /// mcbench never runs is left out, and a message that starts with one
+    /// of those commands is refused when it is sent (its turn's error is the
+    /// core's sentence).
+    ReadCliExtras {
+        /// `claude-code`, `codex-cli` or `antigravity`; any other provider
+        /// is refused.
+        provider: String,
+        /// The chat, whose folder is the CLI's working folder; none for a
+        /// chat not yet made.
+        workspace: Option<String>,
+    },
     // share agent (stage four's parity pass), SEAM ADDITION agreed with the
     // core's owner 2026-11-18 (`ui-seam-share.md`): the Share panel's
     // commands, by subject (a Build chat or a bench). Settings' list keeps
@@ -1783,6 +1816,17 @@ pub enum Update {
     /// (`Provider and model are required`, or the store's), which the
     /// window shows as a notice.
     ChatCreated(Result<String, String>),
+    // extras (stage three, 2026-11-26), SEAM ADDITION.
+    /// `Command::ReadCliExtras`' end, and the core's rescans.
+    CliExtras {
+        /// The provider asked about.
+        provider: String,
+        /// The chat asked about.
+        workspace: Option<String>,
+        /// Its commands (`/name`) and skills (`$name`), or the failure's
+        /// text.
+        extras: Result<CliExtras, String>,
+    },
     // share agent (stage four's parity pass), SEAM ADDITION agreed with the
     // core's owner 2026-11-18 (`ui-seam-share.md`).
     /// `Command::ReadShare`'s end.
@@ -1942,6 +1986,9 @@ pub const APP_ID: &str = "mcbench-lite";
 
 /// How [`run`] opens the window.
 pub struct Options {
+    /// Delivers the Linux window device to the renderer startup task.
+    #[cfg(target_os = "linux")]
+    pub window_gpu: Option<std::sync::mpsc::Sender<Option<mcbench_render::live::WindowGpu>>>,
     /// The window's size in logical pixels.
     pub size: (f32, f32),
     /// The window's origin, when given (`--origin`).
@@ -1986,6 +2033,8 @@ impl Options {
     /// The app's options: links open in the browser.
     pub fn app() -> Self {
         Options {
+            #[cfg(target_os = "linux")]
+            window_gpu: None,
             size: (1280., 820.),
             origin: None,
             size_given: false,
@@ -2011,13 +2060,13 @@ impl Options {
     /// and frame pacing while inactive.
     fn window_options(
         &self,
-        bounds: Bounds<gpui_kit::Pixels>,
-        display_id: Option<gpui_kit::DisplayId>,
+        bounds: Bounds<gpui::Pixels>,
+        display_id: Option<gpui::DisplayId>,
     ) -> WindowOptions {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             display_id,
-            titlebar: Some(gpui_kit::TitlebarOptions {
+            titlebar: Some(gpui::TitlebarOptions {
                 title: Some(view::shell::APP_NAME.into()),
                 ..Default::default()
             }),
@@ -2035,10 +2084,26 @@ struct Channel(futures::channel::mpsc::UnboundedSender<Update>);
 
 impl Window for Channel {
     fn publish(&self, update: Update) {
-        self.0
-            .unbounded_send(update)
-            .expect("the window's channel is open while the core runs");
+        let _ = self.0.unbounded_send(update);
     }
+}
+
+/// Opens a window wrapped in a [`gpui_base::Root`] and returns its handle and root view.
+fn open_window<V: gpui::Render>(
+    options: WindowOptions,
+    cx: &mut gpui::App,
+    build: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> gpui::Entity<V>,
+) -> gpui::Result<(gpui::AnyWindowHandle, gpui::Entity<V>)> {
+    let mut built = None;
+    let window = cx.open_window(options, |window, cx| {
+        let view = build(window, cx);
+        built = Some(view.clone());
+        cx.new(|cx| gpui_base::Root::new(view, window, cx))
+    })?;
+    Ok((
+        window.into(),
+        built.expect("open_window ran its build closure"),
+    ))
 }
 
 /// Opens the window on the main thread and runs until the user quits:
@@ -2051,9 +2116,9 @@ pub fn run(core: Arc<dyn Core>, options: Options) -> ! {
         "crash::install runs before mcbench_ui::run"
     );
     let (sender, mut receiver) = futures::channel::mpsc::unbounded::<Update>();
-    let app = gpui_kit::application()
+    let app = gpui_platform::application()
         .with_assets(view::icons::Assets)
-        .with_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
+        .with_quit_mode(gpui::QuitMode::LastWindowClosed);
     let preferences = core.preferences();
     #[cfg(feature = "proof-hooks")]
     let panic_after = proof::panic_after(std::env::var(proof::PANIC_AFTER).ok().as_deref());
@@ -2075,9 +2140,9 @@ pub fn run(core: Arc<dyn Core>, options: Options) -> ! {
         view::keys::set_keymap(cx, state::keymap::Keymap::merged(&preferences.binds));
         let (bounds, display_id) = window_place(&options, &preferences, cx);
         let window_options = options.window_options(bounds, display_id);
-        let metrics = Rc::new(std::cell::RefCell::new(view::metrics::Metrics::new(
-            options.started,
-        )));
+        let metrics = Rc::new(std::cell::RefCell::new(
+            view::metrics::Metrics::with_recording(options.started, options.log.is_some()),
+        ));
         let shell_options = view::shell::ShellOptions {
             core: core.clone(),
             log: options.log.clone(),
@@ -2105,7 +2170,11 @@ pub fn run(core: Arc<dyn Core>, options: Options) -> ! {
             })
             .detach();
         }
-        let (handle, screen) = gpui_kit::open_window(window_options, cx, |window, cx| {
+        let (handle, screen) = open_window(window_options, cx, |window, cx| {
+            #[cfg(target_os = "linux")]
+            if let Some(send) = options.window_gpu {
+                let _ = send.send(view::world::frame::window_gpu(window));
+            }
             cx.new(|cx| view::shell::Shell::new(shell_options, window, cx))
         })
         .unwrap_or_else(|error| no_window(error));
@@ -2135,13 +2204,24 @@ pub fn run(core: Arc<dyn Core>, options: Options) -> ! {
         let drain = screen.clone();
         cx.spawn(async move |cx| {
             use futures::StreamExt as _;
-            while let Some(update) = receiver.next().await {
+            while let Some(first) = receiver.next().await {
+                let mut batch = vec![first];
+                while batch.len() < 64 {
+                    match receiver.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
                 // pane agent: the core keeps publishing while the app quits
                 // (a running world's ticks every 250 ms); once the window
                 // has closed, the updates have no screen and the drain ends.
                 if handle
                     .update(cx, |_, window, cx| {
-                        drain.update(cx, |screen, cx| screen.apply(update, window, cx))
+                        drain.update(cx, |screen, cx| {
+                            for update in batch {
+                                screen.apply(update, window, cx);
+                            }
+                        })
                     })
                     .is_err()
                 {
@@ -2174,7 +2254,7 @@ pub fn run(core: Arc<dyn Core>, options: Options) -> ! {
 /// a quit belongs before GPUI's `quit` (quit-ask: the shell's `Quit`,
 /// `CloseWindow` and close-request handlers, `view::shell::quit`), never
 /// here.
-pub fn stop_core_on_quit(core: Arc<dyn Core>, cx: &mut gpui_kit::App) {
+pub fn stop_core_on_quit(core: Arc<dyn Core>, cx: &mut gpui::App) {
     cx.on_app_quit(move |_| {
         let core = core.clone();
         async move { core.shutdown() }
@@ -2198,7 +2278,7 @@ fn no_window(error: impl std::fmt::Display) -> ! {
 /// GPUI reports them (GPUI reports nothing on macOS, where it draws only
 /// through Metal); then the two font families the stacks resolved to
 /// ([`view::fonts`]).
-fn log_renderer(log: &ActionLog, handle: gpui_kit::AnyWindowHandle, cx: &mut gpui_kit::App) {
+fn log_renderer(log: &ActionLog, handle: gpui::AnyWindowHandle, cx: &mut gpui::App) {
     let specs = handle
         .update(cx, |_, window, _| window.gpu_specs())
         .expect("the window just opened");
@@ -2234,8 +2314,8 @@ fn log_renderer(log: &ActionLog, handle: gpui_kit::AnyWindowHandle, cx: &mut gpu
 fn window_place(
     options: &Options,
     preferences: &Preferences,
-    cx: &gpui_kit::App,
-) -> (Bounds<gpui_kit::Pixels>, Option<gpui_kit::DisplayId>) {
+    cx: &gpui::App,
+) -> (Bounds<gpui::Pixels>, Option<gpui::DisplayId>) {
     let given = |origin: Option<(f32, f32)>, (w, h): (f32, f32)| Bounds {
         origin: origin
             .map(|(x, y)| GpuiPoint::new(px(x), px(y)))
@@ -2267,7 +2347,7 @@ fn window_place(
             Some(primary.id()),
         );
     };
-    let mut displays: Vec<(String, state::layout::Rect, gpui_kit::DisplayId)> = cx
+    let mut displays: Vec<(String, state::layout::Rect, gpui::DisplayId)> = cx
         .displays()
         .into_iter()
         .map(|d| {
@@ -2304,7 +2384,7 @@ fn window_place(
 
 /// A display's identity for the preferences: its UUID where the platform
 /// gives one, else its id.
-pub fn display_name(display: &dyn gpui_kit::PlatformDisplay) -> String {
+pub fn display_name(display: &dyn gpui::PlatformDisplay) -> String {
     match display.uuid() {
         Ok(uuid) => uuid.to_string(),
         Err(_) => format!("display-{:?}", display.id()),
@@ -2313,14 +2393,15 @@ pub fn display_name(display: &dyn gpui_kit::PlatformDisplay) -> String {
 
 /// Opens the controls gallery ([`dev::gallery`]) and runs until the user
 /// quits: the dev binary's `--gallery`, for the platform checks.
+#[cfg(feature = "dev")]
 pub fn run_gallery(options: Options) -> ! {
     assert!(
         crash::installed(),
         "crash::install runs before mcbench_ui::run_gallery"
     );
-    let app = gpui_kit::application()
+    let app = gpui_platform::application()
         .with_assets(view::icons::Assets)
-        .with_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
+        .with_quit_mode(gpui::QuitMode::LastWindowClosed);
     app.run(move |cx| {
         view::setup(cx);
         view::set_menus(cx);
@@ -2334,7 +2415,7 @@ pub fn run_gallery(options: Options) -> ! {
         };
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(gpui_kit::TitlebarOptions {
+            titlebar: Some(gpui::TitlebarOptions {
                 title: Some(format!("Gallery \u{b7} {}", view::shell::APP_NAME).into()),
                 ..Default::default()
             }),
@@ -2342,7 +2423,7 @@ pub fn run_gallery(options: Options) -> ! {
             ..Default::default()
         };
         let log = options.log.clone();
-        let (handle, _) = gpui_kit::open_window(window_options, cx, |_, cx| {
+        let (handle, _) = open_window(window_options, cx, |_, cx| {
             cx.new(|cx| dev::gallery::Gallery::new(log, cx))
         })
         .unwrap_or_else(|error| no_window(error));
@@ -2370,9 +2451,9 @@ pub fn fatal(message: String, options: Options) -> ! {
         crash::installed(),
         "crash::install runs before mcbench_ui::fatal"
     );
-    let app = gpui_kit::application()
+    let app = gpui_platform::application()
         .with_assets(view::icons::Assets)
-        .with_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
+        .with_quit_mode(gpui::QuitMode::LastWindowClosed);
     app.run(move |cx| {
         view::setup(cx);
         view::set_menus(cx);
@@ -2386,14 +2467,14 @@ pub fn fatal(message: String, options: Options) -> ! {
         };
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(gpui_kit::TitlebarOptions {
+            titlebar: Some(gpui::TitlebarOptions {
                 title: Some(format!("{} \u{2014} stopped", view::shell::APP_NAME).into()),
                 ..Default::default()
             }),
             app_id: Some(APP_ID.to_string()),
             ..Default::default()
         };
-        let (handle, _) = gpui_kit::open_window(window_options, cx, |window, cx| {
+        let (handle, _) = open_window(window_options, cx, |window, cx| {
             cx.new(|cx| view::fatal::FatalScreen::new(message, window, cx))
         })
         .unwrap_or_else(|error| no_window(error));

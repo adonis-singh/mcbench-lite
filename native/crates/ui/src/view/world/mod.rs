@@ -24,9 +24,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use crate::view::input::{Input, InputEvent, InputState};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::chat::ChatPane;
 use super::controls::fonts;
@@ -189,8 +189,9 @@ pub enum Back {
 /// What a pick was for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Purpose {
-    /// A click on a block.
-    Click,
+    /// A click on a block (tagged with `click_epoch` so a double-click or mode
+    /// switch cancels any still-in-flight Click-1 pick).
+    Click(u64),
     /// A selection's first block.
     SelectStart,
     /// A selection drag's move.
@@ -251,18 +252,24 @@ pub struct Pane {
     state: Option<LiveState>,
     view: Option<ViewKey>,
     painted: Option<(ViewKey, u64)>,
+    last_anchors: Vec<Option<[f32; 2]>>,
     title: String,
     selectable_chat: Option<String>,
     bench: Option<(String, usize)>,
     bench_mode: bool,
     preparing: bool,
     night: bool,
+    viewer_controls: bool,
     full: bool,
-    keyboard: bool,
     held: u16,
     key_bits: HashMap<String, u16>,
     mode: CameraMode,
     drag: Option<Drag>,
+    click_epoch: u64,
+    /// Whether the pointer was unlocked on Click 1 of the current click
+    /// sequence, so Click 2 of a double-click still toggles fullscreen cleanly
+    /// even if Click 1 acquired pointer lock in Player or Spectator mode.
+    was_unlocked_on_down: bool,
     selecting: bool,
     select: Option<SelectDrag>,
     marked: Option<[i32; 3]>,
@@ -368,7 +375,10 @@ impl Pane {
                 }
             })
         };
-        let blur = cx.on_blur(&focus, window, |pane, _, _| pane.release_keys());
+        let blur = cx.on_blur(&focus, window, |pane, window, cx| {
+            pane.free_pointer(window, cx);
+            pane.release_keys();
+        });
 
         Pane {
             core,
@@ -384,18 +394,21 @@ impl Pane {
             state: None,
             view: None,
             painted: None,
+            last_anchors: Vec::new(),
             title: String::new(),
             selectable_chat: None,
             bench: None,
             bench_mode: false,
             preparing: false,
             night,
+            viewer_controls: true,
             full: false,
-            keyboard: false,
             held: 0,
             key_bits: HashMap::new(),
             mode: CameraMode::Perspective,
             drag: None,
+            click_epoch: 0,
+            was_unlocked_on_down: false,
             selecting: false,
             select: None,
             marked_opened: None,
@@ -512,9 +525,12 @@ impl Pane {
     /// Leaving a view: the selection tool, the marked block, player mode.
     fn leave_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigations += 1;
+        self.click_epoch += 1;
+        self.was_unlocked_on_down = false;
         self.selecting = false;
         self.select = None;
         self.marked = None;
+        self.closing = None;
         self.free_pointer(window, cx);
         self.release_keys();
         if let Some(player) = self.player.take() {
@@ -708,8 +724,13 @@ impl Pane {
         let store = self.store.borrow();
         let Some(shown) = &store.shown else { return };
         let now = (shown.view.clone(), shown.revision);
+        let anchors_changed = shown.anchors != self.last_anchors;
+        let new_anchors = anchors_changed.then(|| shown.anchors.clone());
         drop(store);
         self.adopt_look();
+        if let Some(anchors) = new_anchors {
+            self.last_anchors = anchors;
+        }
         if self.painted.as_ref() != Some(&now) {
             self.log(
                 "pane frame",
@@ -717,8 +738,8 @@ impl Pane {
             );
             self.painted = Some(now);
             cx.notify();
-        } else if !self.members.is_empty() || self.drafts_shown() {
-            // Labels move with the frame they belong to.
+        } else if anchors_changed && (!self.members.is_empty() || self.drafts_shown()) {
+            // Labels move only when projected anchors changed.
             cx.notify();
         }
     }
@@ -1063,18 +1084,20 @@ impl Pane {
     }
 
     /// Fill the window, or back beside the chat (the `viewer` layer).
-    pub fn set_full(&mut self, full: bool, cx: &mut Context<Self>) {
+    pub fn set_full(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
         if full == self.full {
             return;
         }
         self.full = full;
         self.log("fill", serde_json::json!({ "full": full }));
         if full {
+            window.focus(&self.focus, cx);
             let this = cx.entity().downgrade();
-            super::keys::open_layer(cx, Layer::Viewer, move |_, cx| {
-                let _ = this.update(cx, |pane, cx| pane.set_full(false, cx));
+            super::keys::open_layer(cx, Layer::Viewer, move |window, cx| {
+                let _ = this.update(cx, |pane, cx| pane.set_full(false, window, cx));
             });
         } else {
+            self.free_pointer(window, cx);
             super::keys::close_layer(cx, Layer::Viewer);
         }
         cx.notify();
@@ -1112,15 +1135,18 @@ impl Pane {
     fn set_mode(&mut self, mode: CameraMode, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self.pane() else { return };
         if mode == CameraMode::Player {
-            return self.enter_player(cx);
+            return self.enter_player(window, cx);
         }
         self.free_pointer(window, cx);
         self.release_keys();
+        self.click_epoch += 1;
+        self.was_unlocked_on_down = false;
         if self.player.take().is_some() {
             self.core.send(Command::Viewer(ViewerInput::LeavePlayer));
         }
         self.mode = mode;
         pane.camera(CameraInput::Mode(mode));
+        window.focus(&self.focus, cx);
         self.log(
             "camera mode",
             serde_json::json!({ "mode": format!("{mode:?}") }),
@@ -1144,11 +1170,12 @@ impl Pane {
         self.show_note(note.into(), cx);
     }
 
-    fn enter_player(&mut self, cx: &mut Context<Self>) {
+    fn enter_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(pane), Some(view)) = (self.pane(), self.view.clone()) else {
             return;
         };
         if self.player.is_some() {
+            window.focus(&self.focus, cx);
             return;
         }
         let running = self
@@ -1158,6 +1185,12 @@ impl Pane {
         if !running {
             return self.show_note(live::NEEDS_RUNNING.into(), cx);
         }
+        self.free_pointer(window, cx);
+        self.click_epoch += 1;
+        self.was_unlocked_on_down = false;
+        self.marked = None;
+        self.closing = None;
+        self.sync_overlays(cx);
         let camera = pane.camera_state();
         let (yaw, pitch) = live::start_look(camera.rotation, camera.angle);
         self.core.send(Command::Viewer(ViewerInput::EnterPlayer {
@@ -1176,11 +1209,40 @@ impl Pane {
             ..Player::default()
         });
         self.release_keys();
+        window.focus(&self.focus, cx);
         self.log("player", serde_json::json!({ "on": true }));
         cx.notify();
     }
 
-    fn export(&mut self, world: bool, cx: &mut Context<Self>) {
+    /// Shows or hides the keybind control hints in the 3D viewer.
+    pub fn set_viewer_controls(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.viewer_controls != show {
+            self.viewer_controls = show;
+            cx.notify();
+        }
+    }
+
+    /// Whether the current chat build can be downloaded as a `.schem` file.
+    pub(crate) fn can_export_schematic(&self) -> bool {
+        self.selectable_chat.is_some()
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.view.as_ref() == self.view.as_ref() && s.blocks > 0)
+    }
+
+    /// Whether the current live world can be exported as a Minecraft world `.zip`.
+    pub(crate) fn can_export_world(&self) -> bool {
+        self.view.is_some()
+            && self.state.as_ref().is_some_and(|s| {
+                s.view.as_ref() == self.view.as_ref()
+                    && s.phase == LivePhase::Shown
+                    && s.blocks > 0
+                    && s.running.is_some()
+            })
+    }
+
+    pub(crate) fn export(&mut self, world: bool, cx: &mut Context<Self>) {
         let name = live::export_name(
             (!self.title.is_empty() && self.bench.is_none()).then_some(self.title.as_str()),
             self.bench.as_ref().map(|(t, r)| (t.as_str(), *r)),
@@ -1287,7 +1349,12 @@ impl Pane {
             return;
         }
         match purpose {
-            Purpose::Click | Purpose::Use => {
+            Purpose::Click(_) | Purpose::Use => {
+                if let Purpose::Click(epoch) = purpose
+                    && epoch != self.click_epoch
+                {
+                    return;
+                }
                 let Some(block) = pick.block else { return };
                 if purpose == Purpose::Use {
                     // The block at the crosshair, its distance from the eye
@@ -1314,7 +1381,7 @@ impl Pane {
                     yaw,
                 }));
                 self.log("click", serde_json::json!({ "block": block }));
-                if self.player.is_none() {
+                if self.player.is_none() && self.mode != CameraMode::Spectator {
                     self.marked = Some(block);
                     self.marked_opened = Some(Instant::now());
                     self.closing = None;
@@ -1387,13 +1454,30 @@ impl Pane {
         };
         self.close_popup(cx);
         window.focus(&self.focus, cx);
-        self.keyboard = false;
         let Some(pane) = self.pane() else { return };
-        // A double click fills the window or leaves it in any mode, player
-        // mode included (`web/bluemap-bridge.js` 951-955).
-        if self.player.is_some() && event.click_count == 2 && event.button == MouseButton::Left {
+        if event.button == MouseButton::Left && event.click_count == 1 {
+            self.was_unlocked_on_down = !self.locked;
+        }
+        // A double click toggles fullscreen cleanly in every mode when the
+        // pointer started unlocked (even if Click 1 acquired pointer lock in
+        // Player or Spectator mode), without falling through to a drag, zoom,
+        // or stray click popup.
+        let double_click = event.button == MouseButton::Left
+            && event.click_count >= 2
+            && event.click_count.is_multiple_of(2)
+            && !self.selecting
+            && (!self.locked || self.was_unlocked_on_down);
+        if double_click {
+            self.click_epoch += 1;
+            self.marked = None;
+            self.closing = None;
+            self.drag = None;
+            self.was_unlocked_on_down = false;
+            self.free_pointer(window, cx);
+            self.sync_overlays(cx);
             let full = !self.full;
-            self.set_full(full, cx);
+            self.set_full(full, window, cx);
+            return;
         }
         if self.player.is_some() {
             match event.button {
@@ -1408,12 +1492,8 @@ impl Pane {
             cx.notify();
             return;
         }
-        if event.click_count == 2 && event.button == MouseButton::Left {
-            if let Some((seq, at)) = self.store.borrow().in_frame(at) {
-                pane.camera(CameraInput::DoubleClick { seq, at });
-            }
-            let full = !self.full;
-            self.set_full(full, cx);
+        if self.locked {
+            return;
         }
         pane.camera(CameraInput::PointerDown);
         if self.selecting && event.button == MouseButton::Left {
@@ -1518,11 +1598,12 @@ impl Pane {
                 self.sync_overlays(cx);
             }
             (Some(DragButton::Left), MouseButton::Left) if live::is_click(0, ms, drag.down, at) => {
-                self.pick(Purpose::Click, at);
-                // In spectator the click also takes the pointer
-                // (FreeFlightControls.js 146-165).
-                if self.mode == CameraMode::Spectator && !self.locked {
-                    self.take_pointer(window, cx);
+                if self.mode == CameraMode::Spectator {
+                    if !self.locked {
+                        self.take_pointer(window, cx);
+                    }
+                } else {
+                    self.pick(Purpose::Click(self.click_epoch), at);
                 }
             }
             (Some(DragButton::Right), MouseButton::Right)
@@ -1650,10 +1731,9 @@ impl Pane {
             return;
         }
         if key == "enter" && mods == Mods::default() {
-            // Enter uses the block at the centre (keyboard focus marks it).
-            self.keyboard = true;
+            // Enter uses the block at the centre.
             if let Some(centre) = self.centre() {
-                self.pick(Purpose::Click, centre);
+                self.pick(Purpose::Click(self.click_epoch), centre);
             }
             cx.stop_propagation();
             cx.notify();
@@ -1672,7 +1752,6 @@ impl Pane {
         }
         if let Some(bit) = live::camera_key(key, mods, self.kind()) {
             cx.stop_propagation();
-            self.keyboard = true;
             if event.is_held {
                 return;
             }
@@ -2018,6 +2097,14 @@ fn ray(c: &crate::CameraState, at: [f32; 2], pane: [u32; 2]) -> ([f64; 3], [f64;
     ];
     let t = (c.v_fov.to_radians() / 2.0).tan();
     let (w, h) = (pane[0].max(1) as f64, pane[1].max(1) as f64);
+    if c.mode == CameraMode::Flat {
+        let half_h = c.distance.max(0.0001) * t;
+        let half_w = half_h * (w / h);
+        let ox = (2.0 * at[0] as f64 / w - 1.0) * half_w;
+        let oy = (1.0 - 2.0 * at[1] as f64 / h) * half_h;
+        let origin = [0, 1, 2].map(|a| c.eye[a] + right[a] * ox + up[a] * oy);
+        return (origin, forward);
+    }
     let nx = (2.0 * at[0] as f64 / w - 1.0) * t * (w / h);
     let ny = (1.0 - 2.0 * at[1] as f64 / h) * t;
     (
@@ -2079,6 +2166,7 @@ fn bar_button(
     let element = super::ring(
         div()
             .id(id)
+            .occlude()
             .role(Role::Button)
             .aria_label(name.clone())
             .when_some(pressed, |d, p| {
@@ -2122,7 +2210,7 @@ fn day_night_picture() -> AnyElement {
         .size(px(28.8))
         .child(div().absolute().inset_0().child(bluemap::mask(
             "day-night-moon",
-            gpui_kit::rgb(0xffff00).into(),
+            gpui::rgb(0xffff00).into(),
             28.8,
             0.,
         )))
@@ -2224,10 +2312,6 @@ impl Render for Pane {
             chrome.cover.as_ref().map(|(t, _)| t.as_str()),
         );
         let has_world = self.pane().is_some() && chrome.cover.is_none();
-        let playable = has_world
-            && state
-                .as_ref()
-                .is_some_and(|s| s.phase == LivePhase::Shown && s.running.is_some());
 
         // The cover and the banner.
         let offer_button = |id: &'static str, cx: &mut Context<Self>| {
@@ -2370,27 +2454,32 @@ impl Render for Pane {
         // the pane's top, 8 px in; at 575.98 px wide and narrower it spans
         // the pane on `--theme-bg` and hides Day/Night, the view switch and
         // Reset, as BlueMap's `thin-hide`. BlueMap's menu is not carried.
-        let pane_width = self
-            .store
-            .borrow()
-            .bounds
-            .map_or(f32::from(window.viewport_size().width), |(b, _)| {
-                f32::from(b.size.width)
-            });
+        let pane_width = if self.full {
+            f32::from(window.viewport_size().width)
+        } else {
+            self.store
+                .borrow()
+                .bounds
+                .map_or(f32::from(window.viewport_size().width), |(b, _)| {
+                    f32::from(b.size.width)
+                })
+        };
         let narrow = pane_width <= bluemap::NARROW;
         let mut bar = div()
             .id("live-bar")
             .role(Role::Toolbar)
             .aria_label(live::WORLD_CONTROLS)
-            // A press on a control is not also a press on the world under it.
-            .occlude()
             .absolute()
             .flex()
             .items_center()
             .h(px(32.))
             .map(|d| {
                 if narrow {
-                    d.top_0().left_0().right_0().bg(colour::live_bar())
+                    d.occlude()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bg(colour::live_bar())
                 } else {
                     d.top(px(8.)).left(px(8.)).right(px(8.))
                 }
@@ -2466,12 +2555,22 @@ impl Render for Pane {
                     window,
                     cx,
                     |p, w, cx| {
-                        if p.player.is_some() {
-                            p.set_mode(CameraMode::Perspective, w, cx);
+                        p.free_pointer(w, cx);
+                        p.release_keys();
+                        p.click_epoch += 1;
+                        p.was_unlocked_on_down = false;
+                        if p.player.take().is_some() {
+                            p.core.send(Command::Viewer(ViewerInput::LeavePlayer));
                         }
+                        p.mode = CameraMode::Perspective;
                         if let Some(pane) = p.pane() {
                             pane.camera(CameraInput::Reset);
+                            if let Some([min, max]) = p.state.as_ref().and_then(|s| s.bounds) {
+                                pane.camera(CameraInput::Frame { min, max, ms: 0 });
+                            }
                         }
+                        w.focus(&p.focus, cx);
+                        cx.notify();
                     },
                 ));
                 if !narrow {
@@ -2486,6 +2585,8 @@ impl Render for Pane {
             bar = bar
                 .child(
                     div()
+                        .id("live-bar-pos")
+                        .occlude()
                         .flex()
                         .w_full()
                         .flex_shrink_1()
@@ -2508,10 +2609,11 @@ impl Render for Pane {
                         true,
                         window,
                         cx,
-                        |p, _, _| {
+                        |p, w, cx| {
                             if let Some(pane) = p.pane() {
                                 pane.camera(CameraInput::FaceNorth);
                             }
+                            w.focus(&p.focus, cx);
                         },
                     )
                 });
@@ -2527,33 +2629,6 @@ impl Render for Pane {
                     window,
                     cx,
                     |p, _, cx| p.toggle_select(cx),
-                ));
-                let has_blocks = state.as_ref().is_some_and(|s| s.blocks > 0);
-                if has_blocks {
-                    bar = bar.child(bar_button(
-                        "live-download",
-                        bluemap::mask(BarIcon::Download.name(), colour::live_bar_dim(), 28.8, 0.)
-                            .into_any_element(),
-                        live::DOWNLOAD,
-                        None,
-                        true,
-                        window,
-                        cx,
-                        |p, _, cx| p.export(false, cx),
-                    ));
-                }
-            }
-            if playable {
-                bar = bar.child(bar_button(
-                    "live-export",
-                    bluemap::mask(BarIcon::Export.name(), colour::live_bar_dim(), 28.8, 0.)
-                        .into_any_element(),
-                    live::EXPORT,
-                    None,
-                    true,
-                    window,
-                    cx,
-                    |p, _, cx| p.export(true, cx),
                 ));
             }
         } else {
@@ -2579,9 +2654,9 @@ impl Render for Pane {
             has_world,
             window,
             cx,
-            |p, _, cx| {
+            |p, w, cx| {
                 let full = !p.full;
-                p.set_full(full, cx)
+                p.set_full(full, w, cx)
             },
         ));
         let floor = self.facts.floor.clone().filter(|_| has_world);
@@ -2607,10 +2682,11 @@ impl Render for Pane {
                         false,
                         window,
                         cx,
-                        |p, _, _| {
+                        |p, w, cx| {
                             if let Some(pane) = p.pane() {
                                 pane.camera(CameraInput::ZoomStep(-3));
                             }
+                            w.focus(&p.focus, cx);
                         },
                     ))
                     .child(bar_button(
@@ -2622,10 +2698,11 @@ impl Render for Pane {
                         false,
                         window,
                         cx,
-                        |p, _, _| {
+                        |p, w, cx| {
                             if let Some(pane) = p.pane() {
                                 pane.camera(CameraInput::ZoomStep(3));
                             }
+                            w.focus(&p.focus, cx);
                         },
                     ))
             });
@@ -2725,10 +2802,10 @@ impl Render for Pane {
             .and_then(|(i, origin)| store.anchor(i).map(|p| p - origin));
         drop(store);
 
-        // The marked block's label (BlueMap's popup), with copy, centred on
-        // the centre of the block's top face (a CSS2DObject's element is
-        // centred on its point), fading in over 300 ms and, once closed,
-        // out over 300 ms.
+        // The marked block's label (BlueMap's popup), with copy, placed clear
+        // of the clicked point (above the block's top face, or below near the
+        // top bar) so it never swallows Click 2 of a double-click, fading in
+        // and out over 300 ms.
         let shown = self
             .marked
             .map(|b| (b, true, self.marked_opened))
@@ -2740,7 +2817,7 @@ impl Render for Pane {
                 let text = format!("{} {} {}", b[0], b[1], b[2]);
                 let label = div()
                     .id("live-marked-box")
-                    .occlude()
+                    .when(opening, |d| d.occlude())
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -2761,12 +2838,15 @@ impl Render for Pane {
                         text,
                         "Copy to Clipboard",
                     ));
-                // A box twice the label's widest around the point, the label
-                // centred in it: the point is the label's centre.
+                let top = if at.y < px(76.) {
+                    at.y + px(28.) - px(POPUP_HALF_H)
+                } else {
+                    at.y - px(28.) - px(POPUP_HALF_H)
+                };
                 div()
                     .absolute()
                     .left(at.x - px(POPUP_HALF_W))
-                    .top(at.y - px(POPUP_HALF_H))
+                    .top(top)
                     .w(px(2. * POPUP_HALF_W))
                     .h(px(2. * POPUP_HALF_H))
                     .flex()
@@ -2783,67 +2863,131 @@ impl Render for Pane {
                     .into_any_element()
             });
 
-        // Player mode's HUD.
+        // Player mode's HUD (classic crisp Minecraft '+' crosshair with a 1 px
+        // dark contrast outline) and optional locked-mouse control hints.
         let locked = self.locked;
-        let hud = self.player.as_ref().map(|_| {
-            let hint = if locked {
-                live::HINT_TAKEN
-            } else {
-                live::HINT_FREE
-            };
-            div()
-                .absolute()
-                .inset_0()
-                .when(locked, |d| {
-                    d.child(
+        let show_controls = self.viewer_controls;
+        let hud = if self.player.is_some() {
+            let outline = hsla(0., 0., 0., 0.62);
+            let core = colour::live_mark();
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(
                         div()
+                            .debug_selector(|| "live-crosshair".into())
                             .absolute()
                             .top(relative(0.5))
                             .left(relative(0.5))
-                            .ml(px(-8.))
-                            .mt(px(-8.))
-                            .size(px(16.))
+                            .ml(px(-9.))
+                            .mt(px(-9.))
+                            .size(px(18.))
+                            .opacity(if locked { 1.0 } else { 0.55 })
+                            // 1 px dark outline (three non-overlapping pieces).
                             .child(
                                 div()
                                     .absolute()
                                     .left(px(7.))
                                     .top_0()
-                                    .w(px(2.))
-                                    .h(px(16.))
-                                    .bg(colour::live_mark()),
+                                    .w(px(4.))
+                                    .h(px(18.))
+                                    .bg(outline),
                             )
                             .child(
                                 div()
                                     .absolute()
-                                    .top(px(7.))
                                     .left_0()
+                                    .top(px(7.))
+                                    .w(px(7.))
+                                    .h(px(4.))
+                                    .bg(outline),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(11.))
+                                    .top(px(7.))
+                                    .w(px(7.))
+                                    .h(px(4.))
+                                    .bg(outline),
+                            )
+                            // Crisp 2 px white '+' core (three non-overlapping pieces).
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(8.))
+                                    .top(px(1.))
+                                    .w(px(2.))
+                                    .h(px(16.))
+                                    .bg(core),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(1.))
+                                    .top(px(8.))
+                                    .w(px(7.))
                                     .h(px(2.))
-                                    .w(px(16.))
-                                    .bg(colour::live_mark()),
+                                    .bg(core),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(10.))
+                                    .top(px(8.))
+                                    .w(px(7.))
+                                    .h(px(2.))
+                                    .bg(core),
                             ),
                     )
-                })
-                .child(
-                    div()
-                        .absolute()
-                        .bottom(px(64.))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .child(
-                            theme::text(div(), TextKind::LiveHud, &fonts)
-                                .id("live-hint")
-                                .role(Role::Status)
-                                .aria_label(hint)
-                                .px(px(10.))
-                                .py(px(5.))
-                                .rounded(px(7.))
-                                .bg(colour::live_hud())
-                                .child(hint),
-                        ),
-                )
-        });
+                    .when(locked && show_controls, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom(px(64.))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    theme::text(div(), TextKind::LiveHud, &fonts)
+                                        .id("live-hint")
+                                        .role(Role::Status)
+                                        .aria_label(live::HINT_TAKEN)
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(7.))
+                                        .bg(colour::live_hud())
+                                        .child(live::HINT_TAKEN),
+                                ),
+                        )
+                    }),
+            )
+        } else if self.mode == CameraMode::Spectator && locked && show_controls {
+            Some(
+                div()
+                    .absolute()
+                    .bottom(px(64.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        theme::text(div(), TextKind::LiveHud, &fonts)
+                            .id("live-hint")
+                            .role(Role::Status)
+                            .aria_label(live::SPECTATOR_HINT_TAKEN)
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(7.))
+                            .bg(colour::live_hud())
+                            .child(live::SPECTATOR_HINT_TAKEN),
+                    ),
+            )
+        } else {
+            None
+        };
         let note = self.note.as_ref().map(|(text, _)| {
             div()
                 .absolute()
@@ -2864,27 +3008,8 @@ impl Render for Pane {
                         .child(text.clone()),
                 )
         });
-        let centre_mark =
-            (self.keyboard && self.player.is_none() && has_world && self.focus.is_focused(window))
-                .then(|| {
-                    div()
-                        .absolute()
-                        .top(relative(0.5))
-                        .left(relative(0.5))
-                        .ml(px(-5.))
-                        .mt(px(-5.))
-                        .size(px(10.))
-                        .border_2()
-                        .border_color(colour::live_mark())
-                        .rounded(px(5.))
-                });
 
         let selecting = self.selecting;
-        // The page's ring is an outline (`:focus-visible`, 2 px gold),
-        // which takes no room: here it is drawn over the frame's edge, and
-        // the frame fills the box (a border would inset it and show the
-        // black under it).
-        let ring = self.focus.is_focused(window) && window.last_input_was_keyboard();
         let world = div()
             .id("live-pane")
             .role(Role::Canvas)
@@ -2923,16 +3048,7 @@ impl Render for Pane {
             .on_modifiers_changed(
                 cx.listener(|p, e: &ModifiersChangedEvent, w, cx| p.modifiers(e, w, cx)),
             )
-            .child(self.frames.clone())
-            .when(ring, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_2()
-                        .border_color(colour::gold()),
-                )
-            });
+            .child(self.frames.clone());
 
         let tooltip = if full { live::EXIT_FULL } else { live::EXPAND };
         let content = div()
@@ -2945,7 +3061,6 @@ impl Render for Pane {
             .child(world)
             .children(labels)
             .children(markers)
-            .children(centre_mark)
             .children(hud)
             .children(note)
             .children(marked)
@@ -2971,15 +3086,21 @@ impl Render for Pane {
             .children(toolbar);
         if full {
             // Over everything, from the window's top left (`.viewer.full`:
-            // fixed, inset 0, z-index 15).
+            // fixed, inset 0, z-index 15), occluding the chat and sidebar
+            // underneath so clicks and scrolls stay in the viewer.
             let size = window.viewport_size();
             div()
                 .size_full()
                 .child(
                     deferred(
-                        anchored()
-                            .position(point(px(0.), px(0.)))
-                            .child(div().w(size.width).h(size.height).child(content)),
+                        anchored().position(point(px(0.), px(0.))).child(
+                            div()
+                                .id("viewer-full")
+                                .occlude()
+                                .w(size.width)
+                                .h(size.height)
+                                .child(content),
+                        ),
                     )
                     .with_priority(1),
                 )

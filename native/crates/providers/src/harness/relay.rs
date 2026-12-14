@@ -92,6 +92,7 @@ pub(crate) struct Relay {
     usage: Option<Value>,
     notices: Vec<Value>,
     plan: Option<Value>,
+    activities: Vec<Value>,
     rate_limit: Option<Value>,
     context_tokens: Option<Value>,
     drafts: Vec<(String, Draft)>,
@@ -119,6 +120,7 @@ impl Relay {
             usage: None,
             notices: Vec::new(),
             plan: None,
+            activities: Vec::new(),
             rate_limit: None,
             context_tokens: None,
             drafts: Vec::new(),
@@ -303,6 +305,51 @@ impl Relay {
         }
     }
 
+    /// Whether a harness-executed built-in tool call with `id` has been
+    /// recorded in the current message.
+    pub(crate) fn has_activity(&self, id: &str) -> bool {
+        self.activities
+            .iter()
+            .any(|item| item.get("id").and_then(Value::as_str) == Some(id))
+    }
+
+    /// Records or updates a harness-executed built-in tool call (`id` unique
+    /// within the message; merges non-empty fields on update) and streams it
+    /// to the waiting completion.
+    pub(crate) fn record_activity(&mut self, activity: Value) {
+        if self.state != State::Running {
+            return;
+        }
+        let Some(id) = activity.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let merged = if let Some(existing) = self
+            .activities
+            .iter_mut()
+            .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        {
+            if let (Some(dst), Some(src)) = (existing.as_object_mut(), activity.as_object()) {
+                for (key, value) in src {
+                    let keep_existing = match value {
+                        Value::Null => true,
+                        Value::String(s) if s.is_empty() && key != "status" => true,
+                        _ => false,
+                    };
+                    if !keep_existing {
+                        dst.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            existing.clone()
+        } else {
+            self.activities.push(activity.clone());
+            activity
+        };
+        if let Some(w) = &self.waiter {
+            w.delta(Delta::Activity(merged));
+        }
+    }
+
     /// Usage-limit state.
     pub(crate) fn set_rate_limit(&mut self, info: Option<Value>) {
         if self.state == State::Running {
@@ -413,6 +460,12 @@ impl Relay {
         if let Some(plan) = self.plan.take() {
             entry.insert("plan".to_owned(), plan);
         }
+        if !self.activities.is_empty() {
+            entry.insert(
+                "activities".to_owned(),
+                Value::Array(std::mem::take(&mut self.activities)),
+            );
+        }
         if let Some(rate_limit) = &self.rate_limit
             && crate::bridge::truthy(Some(rate_limit))
         {
@@ -507,4 +560,55 @@ impl Relay {
     pub(crate) fn take_close(&mut self) -> Option<bool> {
         self.close.take()
     }
+}
+
+const ACTIVITY_TEXT_LIMIT: usize = 8_000;
+
+/// Truncates a tool input/output string cleanly on a UTF-8 boundary.
+pub(crate) fn truncate_activity(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= ACTIVITY_TEXT_LIMIT {
+        return trimmed.to_owned();
+    }
+    let mut end = ACTIVITY_TEXT_LIMIT;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n…", &trimmed[..end])
+}
+
+/// Builds a normalized harness-executed tool activity JSON object.
+pub(crate) fn activity_entry(
+    id: &str,
+    tool: &str,
+    summary: &str,
+    input: Option<String>,
+    output: Option<String>,
+    status: &str,
+    error: Option<String>,
+) -> Value {
+    let mut map = Map::new();
+    map.insert("id".to_owned(), json!(id));
+    map.insert("tool".to_owned(), json!(tool));
+    map.insert("summary".to_owned(), json!(summary));
+    if let Some(input) = input
+        .map(|s| truncate_activity(&s))
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("input".to_owned(), json!(input));
+    }
+    if let Some(output) = output
+        .map(|s| truncate_activity(&s))
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("output".to_owned(), json!(output));
+    }
+    map.insert("status".to_owned(), json!(status));
+    if let Some(error) = error
+        .map(|s| truncate_activity(&s))
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("error".to_owned(), json!(error));
+    }
+    Value::Object(map)
 }

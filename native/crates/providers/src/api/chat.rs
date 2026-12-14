@@ -87,7 +87,7 @@ pub fn body(id: ProviderId, request: &CompletionRequest) -> Result<Value, Provid
         body.insert("tools".into(), Value::Array(super::tools_json(request)));
     }
     if id == ProviderId::QwenCloud {
-        for (key, value) in qwencloud::request_options(&request.model, request.effort.as_deref())? {
+        for (key, value) in qwencloud::request_options(request.effort.as_deref()) {
             body.insert(key, value);
         }
     } else if let Some(effort) = &request.effort {

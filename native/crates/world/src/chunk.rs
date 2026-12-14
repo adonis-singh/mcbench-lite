@@ -116,6 +116,61 @@ impl Chunk {
         }
     }
 
+    /// Builds a chunk directly from stored `[index, palette index]` pairs with
+    /// one version stamp instead of touching per block.
+    pub(crate) fn from_pairs(
+        pairs: &[(u16, u16)],
+        hash: &str,
+        persisted: Arc<str>,
+    ) -> Result<Chunk, String> {
+        let mut count = 0usize;
+        let cells = if pairs.len() > DENSE_THRESHOLD {
+            let mut dense = air_cells();
+            for &(index, value) in pairs {
+                let idx = index as usize;
+                if idx >= CHUNK_VOLUME {
+                    return Err(format!(
+                        "Chunk file {hash} names cell {index}, past a chunk's {CHUNK_VOLUME}"
+                    ));
+                }
+                let prev = dense[idx];
+                if prev != value {
+                    dense[idx] = value;
+                    if prev == 0 {
+                        count += 1;
+                    } else if value == 0 {
+                        count -= 1;
+                    }
+                }
+            }
+            Cells::Dense(dense)
+        } else {
+            let mut sparse = Sparse::with_capacity_and_hasher(pairs.len(), IntBuild::default());
+            for &(index, value) in pairs {
+                if index as usize >= CHUNK_VOLUME {
+                    return Err(format!(
+                        "Chunk file {hash} names cell {index}, past a chunk's {CHUNK_VOLUME}"
+                    ));
+                }
+                if value == 0 {
+                    if sparse.shift_remove(&index).is_some() {
+                        count -= 1;
+                    }
+                } else if sparse.insert(index, value).is_none() {
+                    count += 1;
+                }
+            }
+            Cells::Sparse(sparse)
+        };
+        Ok(Chunk {
+            cells,
+            count,
+            version: stamp(),
+            persisted: Mutex::new(Some(persisted)),
+            bbox: OnceLock::new(),
+        })
+    }
+
     /// Its cells.
     pub fn cells(&self) -> &Cells {
         &self.cells

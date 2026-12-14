@@ -455,7 +455,7 @@ async fn windows_a_turn_calls_one_mcbench_tool_through_the_named_pipe_with_every
  {
     let dir = Scratch::new("windows-turn");
     let program = stand_in_at(&dir.join("cli"), "turn");
-    let provider = ClaudeCode::new(config(&dir.join("data"), &program), None);
+    let provider = ClaudeCode::new(config(&dir.join("data"), &program));
     let messages = json!([{ "role": "system", "content": "You build." }, { "role": "user", "content": "Build a hut." }]);
     let cancel = CancellationToken::new();
     // A chat's turn, as the app sends one: the process stays for the call's
@@ -587,7 +587,7 @@ async fn windows_a_turn_calls_one_mcbench_tool_through_the_named_pipe_with_every
 async fn windows_stopping_a_turn_ends_claude_code_and_every_child_of_it() {
     let dir = Scratch::new("windows-stop");
     let program = stand_in_at(&dir.join("cli"), "hang");
-    let provider = Arc::new(ClaudeCode::new(config(&dir.join("data"), &program), None));
+    let provider = Arc::new(ClaudeCode::new(config(&dir.join("data"), &program)));
     let cancel = CancellationToken::new();
     let turn = {
         let provider = provider.clone();
@@ -624,7 +624,7 @@ async fn windows_a_dropped_run_ends_claude_code_and_every_child_of_it() {
             .unwrap();
         let cli = program.parent().unwrap().to_path_buf();
         let pids = runtime.block_on(async move {
-            let provider = Arc::new(ClaudeCode::new(config(&data, &program), None));
+            let provider = Arc::new(ClaudeCode::new(config(&data, &program)));
             let turn = provider.clone();
             tokio::spawn(async move {
                 let messages = json!([{ "role": "user", "content": "Build a hut." }]);
@@ -658,6 +658,11 @@ fn logins(binary: &Path) -> Logins {
             bridge: BridgeCommand {
                 program: std::env::current_exe().unwrap(),
             },
+            launch: None,
+        },
+        antigravity: mcbench_providers::harness::antigravity::AgyConfig {
+            data_dir: PathBuf::from("C:\\unused"),
+            install: PathBuf::from("C:\\unused"),
             launch: None,
         },
     }

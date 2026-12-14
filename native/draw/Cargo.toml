@@ -20,11 +20,11 @@ path = "src/main.rs"
 mcbench-renderer = { path = "../../renderer" }
 # The renderer's seam (the trait the core calls, the live view's types).
 mcbench-render = { path = "../crates/render" }
-wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "parking_lot", "metal", "vulkan", "gles", "dx12"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "parking_lot"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 jpeg-encoder = "0.7.1"
 fontdue = "0.9.5"
-zip = { version = "9.6.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
@@ -38,19 +38,26 @@ libc = "0.2.191"
 # macOS's allocator: mimalloc returns freed memory to the system, which
 # macOS's own malloc keeps charged to the process (src/main.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["metal"] }
 mimalloc = { version = "0.1.52", default-features = false }
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
-# Metal's allocated size (src/gpu.rs, Gpu::allocated): the objc2-metal wgpu-hal 30.0.2 uses.
-objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
+# Metal's allocated size (src/gpu.rs, Gpu::allocated) and zero-copy IOSurface
+# live frames (src/live/view.rs): the objc2 crates wgpu-hal 30.0.2 already uses.
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "objc2-io-surface"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVReturn", "objc2-io-surface"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
 
 # The software floor on Linux: SwiftShader opened directly (src/floor.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["vulkan", "gles"] }
 ash = "0.38"
 
 # WARP's buffers of quads in cached memory (src/warp.rs), and the process's
 # memory (src/memory.rs): the windows crate wgpu-hal 30.0.2 uses.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Memory"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["dx12", "vulkan"] }
+windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Memory"] }
 
 [dev-dependencies]
 # The engine, for the live view's tests: real tick patches of a lever and a lamp.

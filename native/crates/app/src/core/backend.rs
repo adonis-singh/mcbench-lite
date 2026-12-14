@@ -64,9 +64,19 @@ pub struct Prepared {
     pub services: Arc<Services>,
     /// The tools (`see_build` draws with the live view's renderer).
     pub tools: Tools,
-    /// Every block's icon (`mcbench_setup::icon`), made from the bake's
-    /// atlas when first asked for.
-    pub icons: mcbench_setup::icon::Icons,
+    /// Every block's icon (`mcbench_setup::icon`), initialized lazily on first
+    /// `block_icon` request so startup never decodes `atlas.png`.
+    icons: OnceLock<Result<mcbench_setup::icon::Icons, String>>,
+}
+
+impl Prepared {
+    /// Initializes and returns the block icon maker on first use.
+    pub fn icons(&self) -> Result<&mcbench_setup::icon::Icons, String> {
+        match self.icons.get_or_init(|| icons(&self.data, &self.textures)) {
+            Ok(icons) => Ok(icons),
+            Err(error) => Err(error.clone()),
+        }
+    }
 }
 
 /// The icons' maker over the shipped data and the bake
@@ -242,14 +252,13 @@ impl AppBackend {
                 Arc::clone(&self.renderer),
             );
             let tools = Tools::new(Arc::clone(&services));
-            let icons = icons(&data, &textures)?;
             Ok(Prepared {
                 data,
                 textures,
                 engines,
                 services,
                 tools,
-                icons,
+                icons: OnceLock::new(),
             })
         })();
         self.ready.send_replace(Some(made.map(Arc::new)));
@@ -319,12 +328,15 @@ impl Backend for AppBackend {
         let prepared = self
             .ready
             .send_replace(Some(Err("The app has stopped".into())));
-        if let Some(Ok(prepared)) = prepared {
-            prepared.services.verifier.stop().await;
-            prepared.engines.settler.pool().stop().await;
-        }
-        self.sandbox.shutdown().await;
-        self.providers.shutdown().await;
+        let engines = async {
+            if let Some(Ok(prepared)) = prepared {
+                tokio::join!(
+                    prepared.services.verifier.stop(),
+                    prepared.engines.settler.pool().stop(),
+                );
+            }
+        };
+        tokio::join!(engines, self.sandbox.shutdown(), self.providers.shutdown(),);
     }
 }
 

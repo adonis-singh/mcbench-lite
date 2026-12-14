@@ -6,9 +6,9 @@
 //! settings without its overlay or its `settings` key layer; the pieces are
 //! drawn inline.
 
-use gpui_kit::*;
+use gpui::*;
 
-use super::parts::{Row, field, section, value};
+use super::parts::{Row, Value, field, section};
 use super::provider::key_field;
 use super::{Pane, SettingsLayer};
 use crate::state::keymap::BindAction;
@@ -45,12 +45,26 @@ impl SettingsLayer {
             .expect("gallery_open ran before render_gallery");
         let fonts = fonts(cx);
         let _ = &fonts;
+        let active_logins = self.active_login_ids();
+        let configured: Vec<crate::ProviderSettings> =
+            panel::configured_providers(&draft, self.os, &active_logins, &self.added_providers)
+                .into_iter()
+                .cloned()
+                .collect();
         let nav = div()
-            .h(px(700.))
-            .w(px(300.))
+            .h(px(520.))
             .rounded(px(10.))
+            .border_1()
+            .border_color(crate::view::theme::colour::line())
             .overflow_hidden()
-            .child(self.render_nav(&draft, &Pane::Provider("claude-code".into()), window, cx));
+            .flex()
+            .child(self.render_nav(
+                &draft,
+                &Pane::Providers(Some("claude-code".into())),
+                window,
+                cx,
+            ))
+            .child(self.render_provider_master(&configured, "claude-code", window, cx));
         let repo = self.repo.clone().expect("the repository field");
         let log = self.log.clone();
         let kinds = section(
@@ -72,10 +86,14 @@ impl SettingsLayer {
                     ))
                     .render(cx),
                 Row::new("g-value", "A row with a value")
-                    .control(value("Claude Code CLI over MCP".into(), false, cx))
+                    .value(Value::Text("Claude Code CLI over MCP".into()))
                     .render(cx),
-                Row::new("g-mono", "A row with a monospace value")
-                    .control(value("stand-in/claude".into(), true, cx))
+                Row::new("g-mono", "A row with a path")
+                    .value(Value::Id {
+                        text: "stand-in/claude".into(),
+                        copy: "Copy the path",
+                        log: None,
+                    })
                     .render(cx),
                 Row::new("g-field", "A row with a text field")
                     .control(field(

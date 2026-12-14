@@ -71,7 +71,7 @@
 //! The chunk representation and its sharing: today's, a sparse
 //! insertion-ordered map up to 512 blocks and 4096 `u16` past it, each chunk
 //! an `Arc` shared by the worlds that hold it and copied on a world's first
-//! write to it (`Arc::make_mut`). Measured against Node in-process on adipc
+//! write to it (`Arc::make_mut`). Measured against Node in-process on linux-host
 //! (2026-11-17, load 7.2 to 7.9, medians of 5 alternated runs) on the
 //! 2,752,373- and 2,139,980-block chats: loading 2.5 to 2.8 times faster,
 //! clone and one set 3.2 to 3.8, persist 1.4 to 3.9, blueprint 10.5 to

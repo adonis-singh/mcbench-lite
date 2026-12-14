@@ -136,8 +136,7 @@ fn setup(test: &str) -> Option<Setup> {
 
 fn setup_with(test: &str, commands: &str, min: [i32; 3], max: [i32; 3]) -> Option<Setup> {
     let data = common::data(test)?;
-    let mut session = engine()?;
-    let blueprint = session.place(commands, true).unwrap();
+    let session = engine()?;
     let draw = Draw::open(
         Paths::of_data(&data).unwrap(),
         common::choice(),
@@ -145,6 +144,18 @@ fn setup_with(test: &str, commands: &str, min: [i32; 3], max: [i32; 3]) -> Optio
         STAGE,
     )
     .unwrap();
+    Some(setup_draw(test, commands, min, max, session, draw))
+}
+
+fn setup_draw(
+    test: &str,
+    commands: &str,
+    min: [i32; 3],
+    max: [i32; 3],
+    mut session: Session,
+    draw: Draw,
+) -> Setup {
+    let blueprint = session.place(commands, true).unwrap();
     eprintln!(
         "{test}: {} ({}){}",
         draw.report().adapter.name,
@@ -177,12 +188,12 @@ fn setup_with(test: &str, commands: &str, min: [i32; 3], max: [i32; 3]) -> Optio
         bounds: Clip { min, max },
         framing: Framing::AtOnce,
     }));
-    Some(Setup {
+    Setup {
         draw,
         session,
         window,
         size,
-    })
+    }
 }
 
 fn frame_size(size: PaneSize) -> [u32; 2] {
@@ -729,6 +740,126 @@ fn pull_lever(session: &mut Session, view: &str, revision: u64) -> Vec<LivePatch
             }
         })
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_textures_match_stock_across_ticks_picks_and_resize() {
+    use mcbench_draw::gpu::Gpu;
+    use mcbench_render::live::WindowGpu;
+
+    let Some(mut stock) = setup("stock presentation") else {
+        return;
+    };
+    let data = common::data("shared presentation").unwrap();
+    let paths = Paths::of_data(&data).unwrap();
+    let assets = serde_json::from_value(serde_json::to_value(paths).unwrap()).unwrap();
+    let gpu = Gpu::open(&common::choice()).unwrap();
+    let health = gpu.health.clone();
+    let shared = WindowGpu {
+        adapter: gpu.adapter.clone(),
+        device: gpu.device.clone(),
+        queue: gpu.queue.clone(),
+        status: Box::new(move || {
+            let h = health.lock().unwrap();
+            (h.lost.is_some(), h.error.clone())
+        }),
+    };
+    let draw = Draw::for_window(&assets, shared).unwrap();
+    let mut direct = setup_draw(
+        "shared presentation",
+        COMMANDS,
+        MIN,
+        MAX,
+        engine().unwrap(),
+        draw,
+    );
+    let pair = |stock: &Setup, direct: &Setup| {
+        let a = stock.window.settle().0;
+        let b = direct.window.settle().0;
+        assert!(a.texture().is_none() && b.texture().is_some());
+        assert_eq!(a.size, b.size);
+        assert_eq!(a.camera, b.camera);
+        assert_eq!(a.anchors, b.anchors);
+        assert_eq!(a.revision, b.revision);
+        assert_eq!(a.time, b.time);
+        assert!(a.bgra() == b.bgra(), "pixel mismatch on {:?}", a.time);
+        (a, b)
+    };
+    pair(&stock, &direct);
+    for s in [&stock, &direct] {
+        s.window.pane.camera(CameraInput::Frame {
+            min: LEVER,
+            max: LAMP,
+            ms: 0,
+        });
+        s.window.pane.overlays(Overlays {
+            anchors: vec![[3.5, 65.0, 0.5]],
+            ..Default::default()
+        });
+    }
+    let (a, b) = pair(&stock, &direct);
+    let at = pane_at(&a, stock.size, a.anchors[0].unwrap());
+    for (s, seq) in [(&stock, a.seq), (&direct, b.seq)] {
+        let picked = s.window.pick(seq, at);
+        assert_eq!((picked.block, picked.face), (Some(LAMP), Some([0, 1, 0])));
+    }
+    // Hold the original texture through a lighting change, several draws
+    // and an odd-width resize. Read the texture itself, not its cached rows.
+    let held = b.texture().unwrap().clone();
+    for s in [&mut stock, &mut direct] {
+        for patch in pull_lever(&mut s.session, "c", 1) {
+            s.draw.live_patch(patch);
+        }
+    }
+    let (on, _) = pair(&stock, &direct);
+    assert!(a.bgra() != on.bgra());
+    // The model's separate offscreen capture shares the live device, but
+    // must see the same post-tick world and return the same PNG.
+    let shot = |s: &Setup| {
+        let camera = serde_json::from_str(r#"{"width":192,"height":128,"camera":{"yaw":0.6,"pitch":0.5,"focus":[3,1,0],"focusDist":9,"fov":70},"clip":null,"grid":null}"#).unwrap();
+        s.draw
+            .shots(
+                "live:c",
+                &[camera],
+                2,
+                mcbench_render::PictureFormat::Png,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap()
+            .remove(0)
+            .bytes
+    };
+    assert!(shot(&stock) == shot(&direct));
+    for time in [TimeOfDay::Night, TimeOfDay::Day] {
+        for s in [&stock, &direct] {
+            s.window.pane.time_of_day(time);
+        }
+        pair(&stock, &direct);
+    }
+    for s in [&stock, &direct] {
+        s.window.pane.resize(PaneSize {
+            width: 713,
+            height: 465,
+            scale: 1.0,
+        });
+    }
+    let (_, resized) = pair(&stock, &direct);
+    assert_eq!(
+        resized.size,
+        frame_size(PaneSize {
+            width: 713,
+            height: 465,
+            scale: 1.0
+        })
+    );
+    for s in [&stock, &direct] {
+        s.window.pane.resize(s.size);
+    }
+    pair(&stock, &direct);
+    assert!(held.read() == a.bgra());
+    assert!(direct.window.pane.take().is_none());
+    gpu.check().unwrap();
 }
 
 #[test]
@@ -1947,4 +2078,73 @@ fn the_renderer_holds_no_atlas_pixels_and_small_allocator_blocks() {
             "the device reserves {device} bytes for one small world"
         );
     }
+}
+
+// Flat (top-down orthographic) view renders true block colours without
+// distance-fog washout, keeps live framebuffer alpha opaque over translucent
+// glass, picks blocks accurately, and stays top-down when framing a build.
+#[test]
+fn flat_view_renders_unfogged_blocks_opaque_alpha_and_picks() {
+    let Some(s) = setup("flat_view_renders_unfogged_blocks_opaque_alpha_and_picks") else {
+        return;
+    };
+    let w = &s.window;
+    w.settle();
+    w.pane.camera(CameraInput::Frame {
+        min: LAMP,
+        max: LAMP,
+        ms: 0,
+    });
+    let lamp_top = [
+        LAMP[0] as f64 + 0.5,
+        LAMP[1] as f64 + 1.0,
+        LAMP[2] as f64 + 0.5,
+    ];
+    let glass_top = [1.5, 65.0, -1.5];
+    w.pane.overlays(Overlays {
+        anchors: vec![lamp_top, glass_top],
+        ..Default::default()
+    });
+    w.pane.camera(CameraInput::Mode(CameraMode::Flat));
+    let (flat, _) = w.settle();
+    assert_eq!(
+        (flat.camera.mode, flat.camera.angle),
+        (CameraMode::Flat, 0.0)
+    );
+    // Framing while in Flat mode stays straight top-down.
+    w.pane.camera(CameraInput::Frame {
+        min: [-2, 63, -2],
+        max: [4, 64, 2],
+        ms: 0,
+    });
+    let (flat, _) = w.settle();
+    assert_eq!(
+        (flat.camera.mode, flat.camera.angle),
+        (CameraMode::Flat, 0.0)
+    );
+    let sample = |anchor: usize| -> [u8; 4] {
+        let p = flat.anchors[anchor].expect("anchor in front");
+        let x = (p[0].round() as u32).min(flat.size[0] - 1);
+        let y = (p[1].round() as u32).min(flat.size[1] - 1);
+        let i = ((y * flat.size[0] + x) * 4) as usize;
+        let px = flat.bgra();
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    let lamp_px = sample(0);
+    let glass_px = sample(1);
+    // FOG_COLOR in BGRA8 is roughly [240, 214, 189, 255]; an unlit redstone
+    // lamp is warm brown (R > B, much darker than fog).
+    assert!(
+        lamp_px[2] > lamp_px[0] && lamp_px[0] < 140,
+        "flat lamp pixel should be warm brown, not blue fog: {lamp_px:?}"
+    );
+    assert_eq!(lamp_px[3], 255, "opaque block keeps alpha 255: {lamp_px:?}");
+    assert_eq!(
+        glass_px[3], 255,
+        "translucent glass keeps live framebuffer alpha opaque: {glass_px:?}"
+    );
+    // Picking in Flat mode hits the lamp block directly.
+    let lamp_at = pane_at(&flat, s.size, flat.anchors[0].expect("lamp anchor"));
+    let pick = w.pick(flat.seq, lamp_at);
+    assert_eq!(pick.block, Some(LAMP), "flat pick: {pick:?}");
 }

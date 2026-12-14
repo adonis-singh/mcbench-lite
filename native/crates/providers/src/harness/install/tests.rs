@@ -242,7 +242,7 @@ async fn the_page_names_a_cli_never_a_path() {
             cli.start(name).unwrap_err(),
             InstallRefused {
                 status: 400,
-                message: format!("No CLI named {name} can be installed: claude or codex")
+                message: format!("No CLI named {name} can be installed: claude, codex or agy")
             }
         );
     }
@@ -401,6 +401,70 @@ fn package() -> Vec<u8> {
     archive.into_inner().unwrap().finish().unwrap()
 }
 
+/// A download whose publisher gives its sha512 is kept only when both its
+/// sha512 and its sha256 are the pinned ones; the Antigravity CLI runs from
+/// the tools folder's install of its build for this platform (on macOS the
+/// VM's Linux one, `platform_of`) alone, whatever PATH holds.
+#[tokio::test]
+async fn a_download_is_kept_only_with_its_pinned_sha512_too_and_a_boxed_cli_runs_from_the_tools_folder()
+ {
+    let root = scratch("sha512");
+    // The install the app makes: on macOS the VM's Linux build.
+    let target = platform_of("agy", &platform());
+    let body = b"#!/bin/sh\necho 1.5.17\n".to_vec();
+    let (server, origin) = serve(vec![("/file", body.clone())], Default::default()).await;
+    let long: String = sha2::Sha512::digest(&body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut agy = local_pin(&origin, "agy", Unpack::File, "/file", &body, "antigravity");
+    agy.platforms[0].0 = target.clone();
+    agy.platforms[0].1.sha512 = Some("0".repeat(128));
+    assert_eq!(
+        install(&agy, &root.join("tools"), &target, &|_| {})
+            .await
+            .unwrap_err(),
+        format!(
+            "{origin}/file downloaded with sha512 {long}, but mcbench-lite expects {}. It was not kept.",
+            "0".repeat(128)
+        )
+    );
+    agy.platforms[0].1.sha512 = Some(long);
+    let program = install(&agy, &root.join("tools"), &target, &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(program, root.join("tools/agy-9.9.9/antigravity"));
+    server.abort();
+    // On PATH, an `agy` is not the one the app runs.
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let file = bin.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+    std::fs::write(&file, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut boxed = agy.clone();
+    boxed.boxed = true;
+    let lookup = nothing_on_path(&bin);
+    assert!(lookup.on_path("agy"));
+    assert_eq!(
+        cli_program(&boxed, &root.join("tools"), &platform(), &lookup),
+        program
+    );
+    assert!(cli_installed(
+        &boxed,
+        &root.join("tools"),
+        &platform(),
+        &lookup
+    ));
+    assert!(!cli_installed(
+        &boxed,
+        &root.join("none"),
+        &platform(),
+        &lookup
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn local_pin(origin: &str, name: &str, unpack: Unpack, path: &str, body: &[u8], bin: &str) -> Pin {
     Pin {
         name: name.to_owned(),
@@ -412,10 +476,12 @@ fn local_pin(origin: &str, name: &str, unpack: Unpack, path: &str, body: &[u8], 
             Asset {
                 url: format!("{origin}{path}"),
                 sha256: sha(body),
+                sha512: None,
                 bytes: body.len() as u64,
                 bin: bin.to_owned(),
             },
         )],
+        boxed: false,
     }
 }
 
@@ -863,6 +929,80 @@ mod execute_only {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // The real pinned Antigravity CLI 1.5.17, installed by `install` from the
+    // package `MCBENCH_AGY_PACKAGE` names (served locally, checked against
+    // the pin's sha512 and sha256): its program, a Go program of one file,
+    // is 0111; `antigravity acp` with a fresh profile (no sign-in; telemetry
+    // and the update check off) waits on its stdin, not dumpable, and exits
+    // when its stdin ends. Only `initialize` is sent: agy answers it with
+    // no network.
+    #[tokio::test]
+    #[ignore = "needs MCBENCH_AGY_PACKAGE=<the pinned Linux agy tar.gz>"]
+    async fn the_pinned_agy_installs_execute_only_and_runs_undumpable() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let package = std::fs::read(
+            std::env::var("MCBENCH_AGY_PACKAGE")
+                .expect("MCBENCH_AGY_PACKAGE=<the pinned Linux agy tar.gz> is needed"),
+        )
+        .expect("MCBENCH_AGY_PACKAGE names a readable file");
+        let root = scratch("execute-only-agy");
+        let mut agy = pin("agy");
+        let (server, origin) = serve(vec![("/agy", package.clone())], Default::default()).await;
+        for (_, asset) in &mut agy.platforms {
+            asset.url = format!("{origin}/agy");
+        }
+        let installed = install(&agy, &root.join("tools"), "linux-x64", &|_| {})
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(installed, root.join("tools/agy-1.5.17/antigravity"));
+        assert_eq!(mode(&installed), 0o111, "installed execute-only");
+        let home = root.join("profile");
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        let mut child = tokio::process::Command::new(&installed)
+            .args(crate::harness::antigravity::acp_args(
+                &home.join(".gemini").to_string_lossy(),
+                false,
+            ))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("TMPDIR", root.join("tmp"))
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .current_dir(&root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"mcbench-lite\",\"version\":\"test\"}}}\n")
+            .await
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(120), lines.next_line())
+            .await
+            .expect("agy answers initialize")
+            .unwrap()
+            .unwrap();
+        let (owner, opened) = reach(child.id().unwrap());
+        println!(
+            "agy acp (pid {}): /proc/<pid>/fd owner {owner}, its fd/1 opened: {opened}; initialize: {answer}",
+            child.id().unwrap()
+        );
+        drop(stdin);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait())
+            .await
+            .expect("agy ends with its stdin")
+            .unwrap();
+        println!("agy acp exited {status}");
+        assert!(answer.contains("\"version\":\"1.5.17\""), "{answer}");
+        assert_eq!(owner, 0, "agy is not dumpable");
+        assert!(opened.contains("Permission denied"), "{opened}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The patch the apply_patch tests give Codex: one file of the
     /// workspace changed, and what it holds before and after.
     const PATCH: &str = "*** Begin Patch\n*** Update File: hello.txt\n@@\n-hello\n+hello from the box\n*** End Patch";
@@ -922,6 +1062,7 @@ mod execute_only {
             command: ["/opt/codex/bin/codex", "--codex-run-as-apply-patch", PATCH]
                 .map(String::from)
                 .into(),
+            skills: Vec::new(),
         })
         .unwrap();
         let out = tokio::process::Command::new(&run.command)

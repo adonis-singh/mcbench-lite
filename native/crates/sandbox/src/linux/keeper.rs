@@ -59,7 +59,7 @@ pub const LIMITS: [(&str, &str); 4] = [
 ///
 /// | Limit | Value | Why |
 /// |---|---|---|
-/// | `RLIMIT_NOFILE` | 65536 | today's container's `ulimit -n` on adipc (the one recorded Docker run, `tests/diff/RESULTS.md`), which came from its systemd's `DefaultLimitNOFILESoft` |
+/// | `RLIMIT_NOFILE` | 65536 | today's container's `ulimit -n` on linux-host (the one recorded Docker run, `tests/diff/RESULTS.md`), which came from its systemd's `DefaultLimitNOFILESoft` |
 /// | `RLIMIT_CORE` | 1 byte | no core dump: below a page no core file is written, and 1 is the kernel's value for "no dump" through a pipe handler (a limit of 0 still pipes the core to systemd-coredump, and bash then prints "(core dumped)"); `ulimit -c` shows 0 |
 ///
 /// The hard limits are set too, so a command cannot raise them; a host
@@ -645,13 +645,26 @@ fn enter_and_exec(
 /// Makes `fd` the exec'd program's fd 3 (bubblewrap's `--info-fd 3`): a
 /// dup2, or, when it already is 3, its close-on-exec cleared (dup2 of a
 /// descriptor onto itself leaves the flag). Async-signal-safe.
-fn as_fd_3(fd: RawFd) -> bool {
-    // SAFETY: dup2 and fcntl on a descriptor the caller holds.
+fn as_fds_3_and_4(fd3: RawFd, mut fd4: RawFd) -> bool {
+    // SAFETY: dup/dup2/fcntl on descriptors the caller holds.
     unsafe {
-        if fd == 3 {
-            libc::fcntl(3, libc::F_SETFD, 0) == 0
+        if fd4 == 3 {
+            fd4 = libc::fcntl(fd4, libc::F_DUPFD_CLOEXEC, 5);
+            if fd4 < 0 {
+                return false;
+            }
+        }
+        if fd3 == 3 {
+            if libc::fcntl(3, libc::F_SETFD, 0) != 0 {
+                return false;
+            }
+        } else if libc::dup2(fd3, 3) != 3 {
+            return false;
+        }
+        if fd4 == 4 {
+            libc::fcntl(4, libc::F_SETFD, 0) == 0
         } else {
-            libc::dup2(fd, 3) == 3
+            libc::dup2(fd4, 4) == 4
         }
     }
 }
@@ -816,6 +829,10 @@ fn start(spec: &Spec, cgroups: &Cgroups) -> Result<(Child, i32), String> {
     let info_path = spec.run.join("info");
     let info = std::fs::File::create(&info_path).map_err(|e| e.to_string())?;
     let info_fd = info.as_raw_fd();
+    let seccomp_path = spec.run.join("seccomp.bpf");
+    std::fs::write(&seccomp_path, super::refused::bytes()).map_err(|e| e.to_string())?;
+    let seccomp = std::fs::File::open(&seccomp_path).map_err(|e| e.to_string())?;
+    let seccomp_fd = seccomp.as_raw_fd();
     // The box's first program: bubblewrap, or pasta for the networked box
     // (the rules' runner and bubblewrap run under it).
     let mut argv: Vec<String> = match &spec.network {
@@ -823,6 +840,8 @@ fn start(spec: &Spec, cgroups: &Cgroups) -> Result<(Child, i32), String> {
             spec.bwrap.to_string_lossy().into_owned(),
             "--info-fd".into(),
             "3".into(),
+            "--seccomp".into(),
+            "4".into(),
         ]
         .into_iter()
         .chain(spec.box_args.iter().cloned())
@@ -870,7 +889,7 @@ fn start(spec: &Spec, cgroups: &Cgroups) -> Result<(Child, i32), String> {
             // async-signal-safe.
             unsafe {
                 command.pre_exec(move || {
-                    if !move_into(boxed, "0") || !as_fd_3(info_fd) {
+                    if !move_into(boxed, "0") || !as_fds_3_and_4(info_fd, seccomp_fd) {
                         return Err(std::io::Error::last_os_error());
                     }
                     Ok(())
@@ -899,6 +918,7 @@ fn start(spec: &Spec, cgroups: &Cgroups) -> Result<(Child, i32), String> {
         .spawn()
         .map_err(|e| format!("{}: {e}", command.get_program().to_string_lossy()))?;
     drop(info);
+    drop(seccomp);
     let deadline = Instant::now() + Duration::from_secs(30);
     let text = loop {
         if let Ok(text) = std::fs::read_to_string(&info_path)
@@ -1492,12 +1512,17 @@ pub fn netinit(spec_file: &Path) -> ! {
         .open(spec.run.join("info"))
         .unwrap_or_else(|e| fail("the info file", e));
     let fd = info.as_raw_fd();
+    let seccomp = std::fs::File::open(spec.run.join("seccomp.bpf"))
+        .unwrap_or_else(|e| fail("the seccomp filter", e));
+    let seccomp_fd = seccomp.as_raw_fd();
     let mut command = mcbench_spawn::command(&spec.bwrap);
-    command.args(["--info-fd", "3"]).args(&spec.box_args);
+    command
+        .args(["--info-fd", "3", "--seccomp", "4"])
+        .args(&spec.box_args);
     // SAFETY: dup2 in the forked child before exec.
     unsafe {
         command.pre_exec(move || {
-            if !as_fd_3(fd) {
+            if !as_fds_3_and_4(fd, seccomp_fd) {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())

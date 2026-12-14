@@ -139,15 +139,26 @@ pub async fn execute_test_build(
         tokio::select! {
             biased;
             Some(event) = events_out.recv() => forward(event, progress),
-            Some((index, answer)) = answers_out.recv() => {
-                if results[index].is_some() {
-                    continue;
+            answer = answers_out.recv() => match answer {
+                Some((index, answer)) => {
+                    if results[index].is_some() {
+                        continue;
+                    }
+                    results[index] = Some(match answer {
+                        Ok(report) => keep(report, &files[index], work, cancel).await,
+                        Err(error) => failure(&error, cancel.is_cancelled()),
+                    });
                 }
-                results[index] = Some(match answer {
-                    Ok(report) => keep(report, &files[index], work, cancel).await,
-                    Err(error) => failure(&error, cancel.is_cancelled()),
-                });
-            }
+                None => {
+                    let unexpected = VerifyError::message("The Minecraft verifier stopped unexpectedly");
+                    for slot in &mut results {
+                        if slot.is_none() {
+                            *slot = Some(failure(&unexpected, cancel.is_cancelled()));
+                        }
+                    }
+                    break;
+                }
+            },
             _ = cancel.cancelled(), if queued => {
                 let reason = pool.aborted_reason(cancel).expect("cancelled");
                 answer_queued(&mut results, &started, reason, true);

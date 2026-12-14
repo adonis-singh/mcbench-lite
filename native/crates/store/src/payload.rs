@@ -194,6 +194,9 @@ pub struct Assistant {
     /// `plan`: a harness's task list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Vec<PlanItem>>,
+    /// `activities`: harness-executed built-in tool calls recorded during the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activities: Option<Vec<Activity>>,
     /// `rateLimit`: Claude Code's `rate_limit_info`, as the CLI sent it.
     #[serde(rename = "rateLimit", default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<Value>,
@@ -287,6 +290,29 @@ pub struct PlanItem {
     pub text: String,
     /// `status`: pending, active, done.
     pub status: String,
+}
+
+/// A harness-executed built-in tool call (e.g. Bash, Read, Edit, Search, WebSearch).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Activity {
+    /// The tool call's id.
+    pub id: String,
+    /// Normalized tool kind (`bash`, `read`, `edit`, `search`, `web_search`, `agent`, `think`, `tool`, or MCP name).
+    pub tool: String,
+    /// Human-readable one-line summary.
+    pub summary: String,
+    /// Optional command or formatted input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Optional output text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// `running`, `ok`, `failed`, or `cancelled`.
+    pub status: String,
+    /// Optional failure message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A stored tool call: its id, name and the model's raw arguments.
@@ -384,6 +410,16 @@ impl Message {
         matches!(self, Message::User(user) if !user.see_build)
     }
 
+    /// The stored `role` string of this message.
+    pub fn role(&self) -> &'static str {
+        match self {
+            Message::User(_) => "user",
+            Message::Assistant(_) => "assistant",
+            Message::Tool(_) => "tool",
+            Message::Error(_) => "error",
+        }
+    }
+
     /// `messageText(payload)`: what a message contributes to search.
     pub fn search_text(&self) -> String {
         match self {
@@ -469,6 +505,8 @@ pub struct Reply {
     pub notices: Option<Vec<Notice>>,
     /// `plan`.
     pub plan: Option<Vec<PlanItem>>,
+    /// `activities`: harness-executed built-in tool calls.
+    pub activities: Option<Vec<Activity>>,
     /// `rateLimit`.
     pub rate_limit: Option<Value>,
     /// `tool_calls`, kept when there are any.
@@ -531,6 +569,9 @@ impl NewMessage {
         }
         if let Some(plan) = &reply.plan {
             pairs.push(("plan", to_json(plan)));
+        }
+        if let Some(activities) = reply.activities.as_ref().filter(|a| !a.is_empty()) {
+            pairs.push(("activities", to_json(activities)));
         }
         if let Some(limit) = reply
             .rate_limit

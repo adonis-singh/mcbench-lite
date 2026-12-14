@@ -40,6 +40,7 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use mcbench_engine::{Engine, EngineError, EngineWorld, Ticked};
 use mcbench_render::live::{Framing, LivePatch, PlayerView, Shown, ViewKey};
@@ -78,7 +79,7 @@ pub const NO_WORLD: &str = "There is no live world on show";
 const EYE_HEIGHT: f64 = 1.62f32 as f64;
 
 /// Starts the renderer from setup's assets: the app's drawing crate.
-pub type RendererStart = Box<dyn Fn(&mcbench_render::Assets) -> Started + Send + Sync>;
+pub type RendererStart = Box<dyn FnOnce(&mcbench_render::Assets) -> Started + Send>;
 
 /// A started renderer, or the sentence of why it did not start.
 pub type Started = Result<Arc<dyn Renderer>, String>;
@@ -115,6 +116,30 @@ pub struct LiveParts {
     /// The machine's offset from UTC in seconds at a moment (seconds since
     /// 1970): a world export's zip dates are local time, as the page's.
     pub utc_offset: fn(i64) -> i32,
+}
+
+#[cfg(target_os = "linux")]
+impl LiveParts {
+    /// Setup and window creation run concurrently. Only the renderer's
+    /// blocking task waits for both, never the main thread.
+    pub fn for_window(options: &mut mcbench_ui::Options) -> Self {
+        let (send, receive) = std::sync::mpsc::channel();
+        options.window_gpu = Some(send);
+        Self {
+            renderer: Some(Box::new(move |assets| {
+                let gpu = receive
+                    .recv()
+                    .map_err(|_| "Window closed before renderer startup")?;
+                let draw = match gpu {
+                    Some(gpu) => mcbench_draw::live::Draw::for_window(assets, gpu),
+                    None => super::renderer::draw(assets),
+                };
+                draw.map(|draw| Arc::new(draw) as Arc<dyn Renderer>)
+                    .map_err(render_text)
+            })),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for LiveParts {
@@ -156,7 +181,6 @@ enum Ask {
     /// What setup made could not be put to use: no world can be shown.
     Unprepared(String),
     Save(oneshot::Sender<Result<WorldSave, String>>),
-    Stop,
 }
 
 type Envelope = (Ask, Option<oneshot::Sender<()>>);
@@ -164,6 +188,8 @@ type Envelope = (Ask, Option<oneshot::Sender<()>>);
 #[derive(Default)]
 struct Handles {
     asks: Option<mpsc::UnboundedSender<Envelope>>,
+    stop: Option<CancellationToken>,
+    done: Option<tokio::sync::watch::Receiver<bool>>,
     sources: Option<Arc<LiveSources>>,
     renderer: Option<RendererStart>,
     renderer_asked: bool,
@@ -191,13 +217,20 @@ impl Live {
             "the live world is given a renderer's start or a test's renderer"
         );
         let (asks, taken) = mpsc::unbounded_channel();
+        let stop = CancellationToken::new();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         {
             let mut handles = self.0.lock().expect("the live world");
             handles.asks = Some(asks);
+            handles.stop = Some(stop.clone());
+            handles.done = Some(done_rx);
             handles.renderer = parts.renderer;
         }
         let actor = Actor::new(core.clone(), parts.clock, parts.utc_offset, parts.shared);
-        core.0.handle.spawn(actor.run(taken));
+        core.0.handle.spawn(async move {
+            actor.run(taken, stop).await;
+            let _ = done_tx.send(true);
+        });
         if let Some((sources, renderer)) = parts.given {
             let sources = Arc::new(sources);
             let mut handles = self.0.lock().expect("the live world");
@@ -341,29 +374,26 @@ impl Live {
             .map_err(|_| "The live world has stopped".to_string())?
     }
 
-    /// Ends the live world's task and its engine thread.
+    /// Ends the live world's task and its engine thread immediately, bypassing
+    /// queued asks and timers.
     pub async fn stop(&self) {
-        let (done, ended) = oneshot::channel();
-        self.enqueue(Ask::Stop, Some(done));
-        let _ = ended.await;
+        let done = {
+            let mut handles = self.0.lock().expect("the live world");
+            if let Some(stop) = &handles.stop {
+                stop.cancel();
+            }
+            handles.asks.take();
+            handles.done.clone()
+        };
+        if let Some(mut done) = done {
+            let _ = done.wait_for(|ended| *ended).await;
+        }
     }
 }
 
 /// The renderer's sentence.
 pub(crate) fn render_text(error: RenderError) -> String {
     super::renderer::sentence(error)
-}
-
-/// The blueprint of a world with no blocks: air in its palette, no
-/// sections (`live-patch.mjs` `emptyBlueprint`).
-fn empty_blueprint() -> Vec<u8> {
-    let air = b"minecraft:air";
-    let mut bytes = Vec::with_capacity(4 + 2 + air.len() + 4 + 24 + 4);
-    bytes.extend(1i32.to_be_bytes());
-    bytes.extend((air.len() as u16).to_be_bytes());
-    bytes.extend(air);
-    bytes.extend([0; 4 + 24 + 4]);
-    bytes
 }
 
 /// `Math.round`.
@@ -551,7 +581,7 @@ impl Actor {
         }
     }
 
-    async fn run(mut self, mut asks: mpsc::UnboundedReceiver<Envelope>) {
+    async fn run(mut self, mut asks: mpsc::UnboundedReceiver<Envelope>, stop: CancellationToken) {
         loop {
             let wake = [self.tick_due(), self.trailing, self.recheck]
                 .into_iter()
@@ -559,17 +589,14 @@ impl Actor {
                 .min();
             tokio::select! {
                 biased;
+                _ = stop.cancelled() => {
+                    self.end().await;
+                    return;
+                }
                 _ = until(&*self.clock, wake) => self.timers().await,
                 envelope = asks.recv() => match envelope {
                     None => {
                         self.end().await;
-                        return;
-                    }
-                    Some((Ask::Stop, done)) => {
-                        self.end().await;
-                        if let Some(done) = done {
-                            let _ = done.send(());
-                        }
                         return;
                     }
                     Some((ask, done)) => {
@@ -766,7 +793,6 @@ impl Actor {
             Ask::Save(reply) => {
                 let _ = reply.send(self.save().await);
             }
-            Ask::Stop => unreachable!("handled by run"),
         }
     }
 
@@ -947,22 +973,22 @@ impl Actor {
             self.view.descriptor.as_ref().map(|d| &d["bounds"]) != Some(&described["bounds"]);
         let first = self.view.descriptor.is_none();
         if imports.block_count == 0 {
-            // `showEmpty`: nothing to place and nothing to tick.
+            // `showEmpty`: nothing to place, nothing to draw, nothing to tick.
             self.view.clock = None;
             self.view.restarting = false;
             self.view.held = None;
             self.view.shown_version = Some(imports.version);
             self.view.ticks = 0;
-            self.upload(
-                key,
-                &renderer,
-                empty_blueprint(),
-                &described,
-                imports.version,
-                first,
-                moved,
-            )
-            .await?;
+            renderer.live_show(None);
+            if let Some(name) = self.uploaded.take() {
+                let renderer = Arc::clone(&renderer);
+                let dropped = tokio::task::spawn_blocking(move || renderer.drop_world(&name))
+                    .await
+                    .expect("the renderer's drop does not panic");
+                if let Err(error) = dropped {
+                    self.publish(Update::Error(render_text(error)));
+                }
+            }
             self.view.descriptor = Some(described);
             self.view.blocks = None;
             self.view.phase = LivePhase::Shown;

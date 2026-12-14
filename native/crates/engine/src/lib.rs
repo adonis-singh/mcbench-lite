@@ -138,7 +138,7 @@
 //! `scripts/core-pgo.js`'s workload run on `mcbench-lite headless engine`
 //! (instrumented) applies to the headless binary and to the in-process
 //! engine alike, and with it both are as fast as the released program
-//! (measured on adipc; the stage-three engine report has the table).
+//! (measured on linux-host; the stage-three engine report has the table).
 //!
 //! Children on Windows. Each child runs in a Job object of its own, made
 //! with kill-on-job-close: a stop, a cancel, the wall budget and a dropped

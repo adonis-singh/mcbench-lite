@@ -42,6 +42,9 @@ pub fn all() -> Vec<Test> {
         codex_tests::a_thread_id_is_a_uuid_as_codex_writes_one,
         codex_tests::a_resumed_threads_id_comes_after_dashes_whatever_it_holds,
         codex_tests::a_thread_id_that_is_not_codexs_fails_the_turn_and_never_reaches_the_next_turns_command,
+        codex_tests::a_host_turn_runs_the_installs_codex_with_its_chats_codex_home_as_home,
+        codex_tests::a_host_turn_of_the_pinned_codex_is_given_no_skill_of_the_persons_home,
+        codex_tests::a_chats_host_turn_of_the_pinned_codex_gets_the_persons_skills_only_through_its_codex_home,
     ]
 }
 
@@ -107,6 +110,7 @@ pub async fn a_resumed_threads_id_comes_after_dashes_whatever_it_holds() {
         resume,
         thread_id: resume.then(|| id.to_owned()),
         images: Vec::new(),
+        chat: false,
     };
     let images = vec!["/run/mcbench/image-1.png".to_owned()];
     assert_eq!(
@@ -1236,4 +1240,335 @@ pub async fn a_shim_that_leads_nowhere_fails_naming_the_command_and_a_program_ou
         },
         Fake::new,
     );
+}
+
+/// The person's stand-in skill, in `~/.agents/skills`.
+#[cfg(target_os = "macos")]
+const STAND_IN_SKILL: &str = "mcbench-stand-in";
+
+/// What the fake model was given in one turn of the real pinned Codex.
+#[cfg(target_os = "macos")]
+struct PinnedTurn {
+    /// The stand-in skill is in the model's request.
+    given: bool,
+    /// The run's `CODEX_HOME/skills/<stand-in>` link, if any.
+    linked: Option<PathBuf>,
+    /// The request names the person's `~/.agents/skills` as a skill root.
+    home_root: bool,
+    /// The request names the run's `CODEX_HOME/skills` as a skill root.
+    codex_home_root: bool,
+    /// Codex's four bundled skills, each listed in the request or not.
+    bundled: Vec<(&'static str, bool)>,
+    /// The stand-in's folder.
+    skill: PathBuf,
+}
+
+/// The chat of a turn: a chat's (`c1`) or a Bench round's (`r1`).
+#[cfg(target_os = "macos")]
+fn chat_id(chat: bool) -> &'static str {
+    if chat { "c1" } else { "r1" }
+}
+
+/// Codex's bundled skills as Codex ships them, every one listed (the
+/// owner's "Keep as Codex ships": the filter is the menu's alone).
+#[cfg(target_os = "macos")]
+const BUNDLED: [(&str, bool); 4] = [
+    ("imagegen", true),
+    ("openai-docs", true),
+    ("skill-creator", true),
+    ("skill-installer", true),
+];
+
+/// Tip 14's guarantee, on the real pinned Codex (`MCBENCH_CODEX_PROGRAM`,
+/// an install's `bin/codex`) on the macOS host: a host turn never loads
+/// the person's HOME. The person's home holds a stand-in skill in
+/// `.agents/skills` and the data folder is inside it, as the app's is on
+/// macOS; one Bench round's turn, launched by the app's own host launcher
+/// (`codex_cli::launch_host`, as `Launch::Host` runs it) against the fake
+/// model (`tests/fakes/fake_model.py` on this machine's loopback; the
+/// launch's only change is the model provider, four `-c` overrides after
+/// `exec`). Its HOME is the run's `codex-home`, so `~/.agents/skills` stays
+/// unread: the model is given no stand-in and no skill root of the person's
+/// home, the run's `CODEX_HOME/skills` links nothing of the person's (a
+/// round gets none of the person's extras), and Codex's bundled skills are
+/// there as it ships them. Without the variable it is skipped, saying so.
+pub async fn a_host_turn_of_the_pinned_codex_is_given_no_skill_of_the_persons_home() {
+    #[cfg(target_os = "macos")]
+    if let Some(program) = std::env::var_os("MCBENCH_CODEX_PROGRAM") {
+        let seen = pinned_codex_host_turn(PathBuf::from(program), false).await;
+        assert!(!seen.given, "a round's model was given the person's skill");
+        assert!(!seen.home_root, "the request names the person's home");
+        assert_eq!(
+            seen.linked, None,
+            "a round's CODEX_HOME links the person's skill"
+        );
+        assert_eq!(seen.bundled, BUNDLED);
+        return;
+    }
+    println!(
+        "  skipped: needs macOS and MCBENCH_CODEX_PROGRAM (the pinned Codex install's bin/codex)"
+    );
+}
+
+/// The extras' guarantee on the same real pinned Codex: in a chat's host
+/// turn the person's skills reach the model only through the links in the
+/// chat's `CODEX_HOME/skills` (the request's skill root is the run's
+/// `CODEX_HOME/skills`, never the person's home), beside Codex's bundled
+/// skills as it ships them. Without the variable it is skipped, saying so.
+pub async fn a_chats_host_turn_of_the_pinned_codex_gets_the_persons_skills_only_through_its_codex_home()
+ {
+    #[cfg(target_os = "macos")]
+    if let Some(program) = std::env::var_os("MCBENCH_CODEX_PROGRAM") {
+        let seen = pinned_codex_host_turn(PathBuf::from(program), true).await;
+        assert!(
+            seen.given,
+            "the chat's model was not given the person's skill"
+        );
+        assert_eq!(
+            seen.linked,
+            Some(seen.skill.clone()),
+            "the chat's CODEX_HOME/skills does not link the person's skill"
+        );
+        assert!(
+            seen.codex_home_root,
+            "the request does not name the run's CODEX_HOME/skills"
+        );
+        assert!(!seen.home_root, "the request names the person's home");
+        assert_eq!(seen.bundled, BUNDLED);
+        return;
+    }
+    println!(
+        "  skipped: needs macOS and MCBENCH_CODEX_PROGRAM (the pinned Codex install's bin/codex)"
+    );
+}
+
+/// Every string in `value`, depth first.
+#[cfg(target_os = "macos")]
+fn strings_of(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(a) => a.iter().for_each(|v| strings_of(v, out)),
+        Value::Object(o) => o.values().for_each(|v| strings_of(v, out)),
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn pinned_codex_host_turn(program: PathBuf, chat: bool) -> PinnedTurn {
+    // The test's HOME (`main`'s scratch `cli-home`) is the person's home.
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let skill = home.join(".agents/skills").join(STAND_IN_SKILL);
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        format!(
+            "---\nname: {STAND_IN_SKILL}\ndescription: A stand-in skill in the person's own home.\n---\nAnswer with the word stand-in.\n"
+        ),
+    )
+    .unwrap();
+    let dir = scratch("codex-host-skills");
+    let data = home.join("Library/Application Support/mcbench-lite");
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let log = dir.join("model.log");
+    let replies = dir.join("reply.json");
+    std::fs::write(
+        &replies,
+        json!([[{ "type": "message", "role": "assistant", "id": "msg_1", "content": [{ "type": "output_text", "text": "done" }] }]]).to_string(),
+    )
+    .unwrap();
+    let mut model = tokio::process::Command::new("python3")
+        .arg("-I")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/fake_model.py"))
+        .arg(port.to_string())
+        .arg(&log)
+        .arg(&replies)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the fake model never listened on {port}"
+        );
+        super::sleep(10).await;
+    }
+    std::fs::create_dir_all(dir.join("login")).unwrap();
+    std::fs::write(dir.join("login/auth.json"), "{}").unwrap();
+    let config = CodexConfig {
+        data_dir: data.clone(),
+        binary: program.into(),
+        prefix: Vec::new(),
+        home: Some(dir.join("login")),
+        bridge: bridge(),
+        launch: None,
+    };
+    let fake_provider: Vec<String> = [
+        "model_provider=\"fake\"".to_owned(),
+        "model_providers.fake.name=\"fake\"".to_owned(),
+        format!("model_providers.fake.base_url=\"http://127.0.0.1:{port}/v1\""),
+        "model_providers.fake.wire_api=\"responses\"".to_owned(),
+    ]
+    .into_iter()
+    .flat_map(|o| ["-c".to_owned(), o])
+    .collect();
+    let launcher: codex_cli::Launcher = Arc::new(move |spec: &LaunchSpec, host| {
+        let mut launched = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(codex_cli::launch_host(&config, spec, host))
+        })?;
+        assert_eq!(launched.args[0], "exec");
+        launched.args.splice(1..1, fake_provider.clone());
+        launched.env.push(("NO_PROXY".into(), "127.0.0.1".into()));
+        launched.env.push(("no_proxy".into(), "127.0.0.1".into()));
+        Ok(launched)
+    });
+    let provider = CodexCli::new(
+        CodexConfig {
+            data_dir: data.clone(),
+            binary: "codex".into(),
+            prefix: Vec::new(),
+            home: Some(dir.join("login")),
+            bridge: bridge(),
+            launch: Some(Launch::Custom(launcher)),
+        },
+        Arc::new(CodexModels::default()),
+    );
+    let mut req = Req::new(
+        json!([{ "role": "system", "content": "You build." }, { "role": "user", "content": "Build." }]),
+    )
+    .chat(chat_id(chat), Some(json!([{ "id": "u1", "role": "user" }])));
+    req.model = "gpt-6-astra".to_owned();
+    req.chat = chat;
+    let outcome = complete_codex(
+        &provider,
+        &req.build(),
+        &Deltas::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .map(|m| as_json(&m)["content"].clone())
+    .map_err(|e| e.message);
+    model.kill().await.unwrap();
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    let bodies: Vec<Value> = logged
+        .lines()
+        .filter_map(|l| l.strip_prefix("POST "))
+        .filter_map(|l| l.split_once(' '))
+        .map(|(_, body)| serde_json::from_str(body).unwrap())
+        .collect();
+    let mut texts = Vec::new();
+    bodies.iter().for_each(|b| strings_of(b, &mut texts));
+    let skills: Vec<&str> = texts
+        .iter()
+        .flat_map(|t| t.lines())
+        .filter(|l| l.contains("SKILL.md") || l.contains("r0") || l.contains("r1"))
+        .collect();
+    let codex_home = harness::conversation_dir(&data, chat_id(chat)).join("codex-home");
+    let installed: Vec<String> = std::fs::read_dir(codex_home.join("skills/.system"))
+        .map(|d| {
+            d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    println!(
+        "  {} turn: {outcome:?}\n  requests to the model: {}\n  skills in them ({}):\n    {}\n  the chat's CODEX_HOME/skills/.system: {installed:?}",
+        if chat { "a chat's" } else { "a round's" },
+        bodies.len(),
+        skills.len(),
+        skills.join("\n    ")
+    );
+    assert_eq!(outcome, Ok(json!("done")));
+    assert!(!bodies.is_empty(), "Codex sent the model nothing: {logged}");
+    let listed = |name: &str| texts.iter().any(|t| t.contains(&format!("- {name}: ")));
+    let seen = PinnedTurn {
+        given: texts.iter().any(|t| t.contains(STAND_IN_SKILL)),
+        linked: std::fs::read_link(codex_home.join("skills").join(STAND_IN_SKILL)).ok(),
+        home_root: texts
+            .iter()
+            .any(|t| t.contains(&home.join(".agents/skills").display().to_string())),
+        codex_home_root: texts
+            .iter()
+            .any(|t| t.contains(&format!("`{}`", codex_home.join("skills").display()))),
+        bundled: [
+            "imagegen",
+            "openai-docs",
+            "skill-creator",
+            "skill-installer",
+        ]
+        .into_iter()
+        .map(|n| (n, listed(n)))
+        .collect(),
+        skill,
+    };
+    let _ = std::fs::remove_dir_all(home.join(".agents"));
+    let _ = std::fs::remove_dir_all(&data);
+    seen
+}
+
+/// A host turn (`Launch::Host`, macOS's) runs Codex as Linux's box runs it:
+/// the install's own program (found by `codex_install` through the command
+/// Settings or the PATH names, a shim included, with the person's HOME),
+/// with HOME its chat's `codex-home`, the CODEX_HOME it also gets, so
+/// nothing of the person's home (`~/.agents/skills`, where Codex finds a
+/// user's skills) reaches the model. The command here is a shim that finds
+/// the install under the person's HOME, as an asdf or mise shim does.
+pub async fn a_host_turn_runs_the_installs_codex_with_its_chats_codex_home_as_home() {
+    let person = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let tools = person.join("host-turn-tools");
+    let fake = Fake::new(
+        &tools.join("codex"),
+        "codex",
+        &json!({ "mode": "codex", "spawns": [{ "turns": [[
+            { "emit": { "type": "thread.started", "thread_id": "01a1f500-0000-7000-8000-000000000002" } },
+            { "emit": { "type": "item.completed", "item": { "id": "item_1", "type": "agent_message", "text": "Done" } } },
+        ]] }] }),
+    );
+    write(
+        &tools.join("codex/codex-package.json"),
+        "{\"layoutVersion\":1,\"version\":\"0.169.0\",\"variant\":\"codex\",\"entrypoint\":\"bin/codex\"}",
+    );
+    let shim = write(
+        &tools.join("shims/codex"),
+        "#!/bin/sh\nexport MCBENCH_TEST_VIA_SHIM=1\nexec \"$HOME/host-turn-tools/codex/bin/codex\" \"$@\"\n",
+    );
+    let dir = scratch("codex-host-home");
+    std::fs::create_dir_all(dir.join("login")).unwrap();
+    std::fs::write(dir.join("login/auth.json"), "{}").unwrap();
+    let provider = codex(
+        &dir.join("data"),
+        &shim,
+        &dir.join("login"),
+        Some(Launch::Host),
+    );
+    let mut req = Req::new(json!([{ "role": "user", "content": "Build." }]))
+        .chat("c1", Some(json!([{ "id": "u1", "role": "user" }])));
+    req.model = "gpt-6-astra".to_owned();
+    let reply = complete_codex(
+        &provider,
+        &req.build(),
+        &Deltas::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(as_json(&reply)["content"], "Done");
+    let start = fake.last_start();
+    let codex_home = harness::conversation_dir(&dir.join("data"), "c1").join("codex-home");
+    let env = |key: &str| start["env"][key].as_str().map(PathBuf::from);
+    assert_eq!(
+        (env("HOME"), env("CODEX_HOME")),
+        (Some(codex_home.clone()), Some(codex_home)),
+        "the turn's Codex was given the person's home"
+    );
+    assert_eq!(
+        start["env"].get("MCBENCH_TEST_VIA_SHIM"),
+        None,
+        "the turn ran the shim, not the install's program"
+    );
+    let _ = std::fs::remove_dir_all(&tools);
+    let _ = std::fs::remove_dir_all(&dir);
 }

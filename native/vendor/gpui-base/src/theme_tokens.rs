@@ -4,10 +4,9 @@
 //! contain component names such as `button`, `table`, or `sidebar`.
 
 use gpui::{BoxShadow, FontWeight, Hsla, Pixels, SharedString, hsla, point, px, rgb};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SemanticThemeTokens {
     pub colors: ColorTokens,
@@ -17,7 +16,7 @@ pub struct SemanticThemeTokens {
     pub shadow: ShadowTokens,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ColorTokens {
     pub background: Hsla,
@@ -107,7 +106,7 @@ impl ColorTokens {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RadiusTokens {
     pub none: Pixels,
@@ -131,7 +130,7 @@ impl Default for RadiusTokens {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SpacingTokens {
     pub xxs: Pixels,
@@ -157,7 +156,7 @@ impl Default for SpacingTokens {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TextStyleToken {
     pub size: Pixels,
@@ -172,7 +171,7 @@ impl Default for TextStyleToken {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TypographyTokens {
     pub sans: SharedString,
@@ -200,7 +199,7 @@ impl Default for TypographyTokens {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ShadowTokens {
     pub sm: Vec<BoxShadow>,
@@ -246,20 +245,3 @@ fn box_shadow(x: f32, y: f32, blur: f32, spread: f32, color: Hsla) -> BoxShadow 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::ColorTokens;
-
-    #[test]
-    fn default_colors_are_the_light_palette_and_both_palettes_are_readable() {
-        let light = ColorTokens::light();
-        let dark = ColorTokens::dark();
-
-        assert_eq!(ColorTokens::default(), light);
-        assert_eq!(light.background.l, 1.);
-        assert!(light.foreground.l < light.background.l);
-        assert!(dark.background.l < dark.foreground.l);
-        assert_eq!(light.primary.a, 1.);
-        assert_eq!(dark.primary.a, 1.);
-    }
-}

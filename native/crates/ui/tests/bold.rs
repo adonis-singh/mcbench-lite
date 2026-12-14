@@ -8,7 +8,7 @@
 //! scale context once kept the last glyph's weight).
 //!
 //! The font is `MCBENCH_VARIABLE_FONT`, or Adwaita Sans (GNOME's variable
-//! UI font, the face GPUI falls back to on adipc). Linux only.
+//! UI font, the face GPUI falls back to on linux-host). Linux only.
 #![cfg(target_os = "linux")]
 
 use gpui::{Font, FontStyle, FontWeight, PlatformTextSystem as _, RenderGlyphParams, point, px};

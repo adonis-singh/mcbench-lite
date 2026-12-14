@@ -147,17 +147,15 @@ fn the_model_picker_opens_on_the_chosen_models_provider_with_focus_in_its_search
         [
             "Favorites",
             "OpenRouter",
-            "OpenAI \u{2014} not configured",
-            "ChatGPT",
             "Anthropic",
             "Groq",
             "Google",
             "Claude Code harness: its own agent loop with mcbench tools attached",
-            "Codex CLI harness: its own agent loop with mcbench tools attached \u{2014} CLI not signed in",
+            "Codex CLI harness: its own agent loop with mcbench tools attached",
+            "Antigravity CLI harness: its own agent loop with mcbench tools attached",
         ],
-        "QwenCloud is turned off in Settings and Cursor is not in the native app"
+        "unconfigured providers (OpenAI) and disabled providers (QwenCloud) are hidden from the rail"
     );
-    assert!(named(ns, Role::Tab, "OpenAI \u{2014} not configured").is_disabled());
     assert!(
         named(
             ns,
@@ -260,22 +258,23 @@ fn the_tabs_show_their_states(cx: &mut TestAppContext) {
     named(&nodes(&tree3), Role::Label, CATALOGUE_FAILURE);
     assert!(options(vcx).is_empty());
     let tree4 = tree(vcx);
-    click(vcx, named(&nodes(&tree4), Role::Tab, "ChatGPT"));
+    click(
+        vcx,
+        named(
+            &nodes(&tree4),
+            Role::Tab,
+            "Codex CLI harness: its own agent loop with mcbench tools attached",
+        ),
+    );
     // Its saved order puts Codex first.
     assert_eq!(options(vcx), ["GPT-5.5 Codex", "GPT-5.5", "GPT-5.5 Mini"]);
     let tree5 = tree(vcx);
     click(vcx, named(&nodes(&tree5), Role::Tab, "Favorites"));
     // The favourites, provider by provider.
     assert_eq!(options(vcx), ["Claude Opus 5.5", "Claude Opus 4.5"]);
-    // A disabled provider takes no press.
     let tree6 = tree(vcx);
-    click(
-        vcx,
-        named(&nodes(&tree6), Role::Tab, "OpenAI \u{2014} not configured"),
-    );
-    let tree7 = tree(vcx);
     assert_eq!(
-        named(&nodes(&tree7), Role::Tab, "Favorites").is_selected(),
+        named(&nodes(&tree6), Role::Tab, "Favorites").is_selected(),
         Some(true)
     );
 }

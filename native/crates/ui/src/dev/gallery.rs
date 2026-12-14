@@ -3,8 +3,8 @@
 //! for the platform checks in a real window and for `tests/controls.rs`.
 //! Each press is logged (`pressed`, with the control's name).
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use crate::ActionLog;
 use crate::state::popover::MENU_EXIT;

@@ -13,6 +13,7 @@
 //! [`crate::SettingsChange`]) goes through this module and
 //! [`super::sign_in`], so a rename of theirs is one edit here.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::{
@@ -22,24 +23,29 @@ use crate::{
 /// A pane of Settings (`view`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Pane {
-    /// `connect`: Connect an AI.
-    Connect,
+    /// `providers`: the Providers master-detail view, optionally focused on one provider id.
+    Providers(Option<String>),
     /// `general`.
     General,
-    /// A provider's pane, by its id.
-    Provider(String),
 }
 
-/// `CONNECT`: the Connect an AI pane's id.
-pub const CONNECT: &str = "connect";
+/// `PROVIDERS`: the Providers pane's id.
+pub const PROVIDERS: &str = "providers";
 
 impl Pane {
-    /// Its id in the page (`connect`, `general`, the provider's).
+    /// Its top-level section id (`providers` or `general`).
     pub fn id(&self) -> &str {
         match self {
-            Pane::Connect => CONNECT,
+            Pane::Providers(_) => PROVIDERS,
             Pane::General => "general",
-            Pane::Provider(id) => id,
+        }
+    }
+
+    /// The selected provider id inside the Providers pane, if any.
+    pub fn selected_provider(&self) -> Option<&str> {
+        match self {
+            Pane::Providers(id) => id.as_deref(),
+            Pane::General => None,
         }
     }
 }
@@ -100,6 +106,15 @@ impl Draft {
     /// The providers' entries, in order.
     pub fn entries(&self) -> Vec<&ProviderSettings> {
         self.providers.iter().map(|p| &p.entry).collect()
+    }
+
+    /// The entries the window shows on `os` ([`shown_on`]).
+    pub fn shown(&self, os: Os) -> Vec<&ProviderSettings> {
+        self.providers
+            .iter()
+            .map(|p| &p.entry)
+            .filter(|e| shown_on(&e.id, os))
+            .collect()
     }
 }
 
@@ -315,13 +330,13 @@ pub fn cli_account(provider: &ProviderSettings) -> CliAccount {
     }
 }
 
-/// The pane Settings open on when none is named: Connect an AI while no
+/// The pane Settings open on when none is named: Providers while no
 /// provider can be used, General once one can (`firstPane`).
 pub fn first_pane<'a>(providers: impl IntoIterator<Item = &'a ProviderSettings>) -> Pane {
     if providers.into_iter().any(usable) {
         Pane::General
     } else {
-        Pane::Connect
+        Pane::Providers(None)
     }
 }
 
@@ -330,89 +345,245 @@ pub fn first_pane_of(providers: &[crate::Provider]) -> Pane {
     if providers.iter().any(|p| p.connected && p.enabled) {
         Pane::General
     } else {
-        Pane::Connect
+        Pane::Providers(None)
     }
 }
 
-/// One way in (`CONNECT_WAYS`).
+/// A group of providers in the Add provider picker: its title and note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Way {
-    /// `key`.
+    /// Its id in the tree.
     pub key: &'static str,
-    /// `title`.
+    /// The group's title.
     pub title: &'static str,
-    /// `need`: what the person needs and who bills it.
-    pub need: &'static str,
-    /// The provider panes that set it up, the one most people want first.
-    pub panes: &'static [&'static str],
+    /// The note beside the title: a cost or a consequence.
+    pub note: &'static str,
 }
 
-/// The ways in, in the page's order, without Cursor's (not in the native
-/// app; inventory README).
-pub const CONNECT_WAYS: [Way; 3] = [
-    Way {
-        key: "api-key",
-        title: "An API key",
-        need: "Get a key on the provider's website and paste it into its pane. OpenRouter is the one key that reaches most models; the others reach their own. Usage is billed by that provider.",
-        panes: &[
-            "openrouter",
-            "openai",
-            "anthropic",
-            "google",
-            "groq",
-            "qwencloud",
-        ],
-    },
-    Way {
-        key: "claude",
-        title: "Your Claude subscription, through Claude Code",
-        need: "Sign in with your Claude subscription, or an Anthropic Console account from the Claude Code pane. The app installs Claude Code first if this machine does not have it. Usage counts against that plan or account.",
-        panes: &["claude-code"],
-    },
-    Way {
-        key: "chatgpt",
-        title: "Your ChatGPT subscription, through Codex CLI or ChatGPT sign-in",
-        need: "Sign in with your ChatGPT account from either; one sign-in serves both. The app installs Codex CLI first if this machine does not have it. Usage counts against your ChatGPT plan.",
-        panes: &["codex-cli", "codex"],
-    },
-];
+/// Subscription CLI sign-ins: installs the CLI if missing.
+pub const SIGN_IN: Way = Way {
+    key: "sign-in",
+    title: "Subscriptions",
+    note: "counts against your plan; installs the CLI if missing",
+};
 
-/// The ways with each pane's provider entry (`connectWays`); a pane the
-/// core does not report is an error.
-pub fn connect_ways<'a>(
-    providers: &[&'a ProviderSettings],
-) -> Result<Vec<(Way, Vec<&'a ProviderSettings>)>, String> {
-    CONNECT_WAYS
-        .iter()
-        .map(|way| {
-            let panes = way
-                .panes
-                .iter()
-                .map(|id| {
-                    providers
-                        .iter()
-                        .copied()
-                        .find(|p| p.id == *id)
-                        .ok_or_else(|| format!("No provider {id} to connect"))
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            Ok((*way, panes))
-        })
-        .collect()
+/// API key providers, OpenRouter first.
+pub const API_KEY: Way = Way {
+    key: "api-key",
+    title: "API keys",
+    note: "billed per use",
+};
+
+/// The provider whose one key reaches most models: first among the keys.
+pub const MANY_MODELS_ID: &str = "openrouter";
+
+/// Google's Antigravity CLI (`agy`), a CLI sign-in like Claude Code's: the
+/// browser page, then the code it shows (`ui-seam-agy.md`).
+pub const ANTIGRAVITY: &str = "antigravity";
+
+/// The platforms the app runs on, for copy that differs by platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    /// Linux.
+    Linux,
+    /// Windows.
+    Windows,
+    /// macOS.
+    Macos,
 }
 
-/// A Connect pane button's state text: `Sign in` for a CLI login with no
-/// login, else the core's summary.
-pub fn connect_state(provider: &ProviderSettings) -> &str {
-    if provider.auth == Auth::CliLogin && cli_account(provider) == CliAccount::SignIn {
-        "Sign in"
-    } else {
-        &provider.summary
+impl Os {
+    /// The platform this build runs on.
+    pub fn current() -> Os {
+        if cfg!(target_os = "windows") {
+            Os::Windows
+        } else if cfg!(target_os = "macos") {
+            Os::Macos
+        } else {
+            Os::Linux
+        }
     }
 }
 
-/// A Connect pane button opens the provider's pane and starts its sign-in
-/// (or install): a CLI login not connected.
+/// Providers the window does not show on a platform where their harness
+/// cannot run yet: no entry in Providers, no Add provider tile, no palette
+/// row. Antigravity's harness runs on Linux and macOS for now.
+pub const NOT_YET: [(&str, Os); 1] = [(ANTIGRAVITY, Os::Windows)];
+
+/// Whether the window shows `id` on `os` ([`NOT_YET`]).
+pub fn shown_on(id: &str, os: Os) -> bool {
+    !NOT_YET.iter().any(|(p, o)| *p == id && *o == os)
+}
+
+/// Whether `provider` belongs in the configured providers master list:
+/// connected, signed in, has a saved/env/typed key, has an active sign-in
+/// or install, or was explicitly added in this Settings session.
+pub fn is_configured(
+    provider: &DraftProvider,
+    active_logins: &HashSet<String>,
+    added: &[String],
+) -> bool {
+    let e = &provider.entry;
+    e.connected
+        || e.signed_in
+        || e.key_source.is_some()
+        || !provider.api_key.trim().is_empty()
+        || active_logins.contains(&e.id)
+        || added.iter().any(|id| id == &e.id)
+}
+
+/// The configured providers shown in the Providers master list on `os`,
+/// ordered cleanly: CLI subscriptions first, then API keys (OpenRouter
+/// first).
+pub fn configured_providers<'a>(
+    draft: &'a Draft,
+    os: Os,
+    active_logins: &HashSet<String>,
+    added: &[String],
+) -> Vec<&'a ProviderSettings> {
+    let mut subs: Vec<&ProviderSettings> = Vec::new();
+    let mut keys: Vec<&ProviderSettings> = Vec::new();
+    for p in &draft.providers {
+        if !shown_on(&p.entry.id, os) || !is_configured(p, active_logins, added) {
+            continue;
+        }
+        if p.entry.auth == Auth::CliLogin {
+            subs.push(&p.entry);
+        } else {
+            keys.push(&p.entry);
+        }
+    }
+    // Subscriptions in canonical order: Codex CLI, Claude Code, Antigravity.
+    subs.sort_by_key(|e| match e.id.as_str() {
+        "codex-cli" => 0,
+        "claude-code" => 1,
+        "antigravity" => 2,
+        _ => 3,
+    });
+    // API keys: OpenRouter first, then the rest in core order.
+    keys.sort_by_key(|e| if e.id == MANY_MODELS_ID { 0 } else { 1 });
+    subs.extend(keys);
+    subs
+}
+
+/// The two provider groups for the Add provider modal: Subscriptions first
+/// (Codex CLI, Claude Code, Antigravity), then API keys (OpenRouter first).
+pub fn addable_groups<'a>(
+    providers: &[&'a ProviderSettings],
+) -> Vec<(Way, Vec<&'a ProviderSettings>)> {
+    let mut subs: Vec<&ProviderSettings> = providers
+        .iter()
+        .copied()
+        .filter(|p| p.auth == Auth::CliLogin)
+        .collect();
+    subs.sort_by_key(|e| match e.id.as_str() {
+        "codex-cli" => 0,
+        "claude-code" => 1,
+        "antigravity" => 2,
+        _ => 3,
+    });
+    let mut keys: Vec<&ProviderSettings> = providers
+        .iter()
+        .copied()
+        .filter(|p| p.auth == Auth::ApiKey)
+        .collect();
+    keys.sort_by_key(|e| if e.id == MANY_MODELS_ID { 0 } else { 1 });
+    let mut groups = Vec::new();
+    if !subs.is_empty() {
+        groups.push((SIGN_IN, subs));
+    }
+    if !keys.is_empty() {
+        groups.push((API_KEY, keys));
+    }
+    groups
+}
+
+/// Deterministic scrambled base text for blurred personal info: replaces
+/// ASCII letters and digits with stable lookalike characters while keeping
+/// structural punctuation (`@`, `.`, `/`, `\`, `-`, `_`, `:`) and length intact
+/// so the real characters are never painted while hidden.
+pub fn scramble_secret(text: &str) -> String {
+    let mut state: u64 = 0xcbf29ce484222325;
+    for b in text.bytes() {
+        state ^= u64::from(b);
+        state = state.wrapping_mul(0x100000001b3);
+    }
+    if state == 0 {
+        state = 0x9e3779b97f4a7c15;
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let mapped = match ch {
+            'a'..='z' => (b'a' + (state % 26) as u8) as char,
+            'A'..='Z' => (b'A' + (state % 26) as u8) as char,
+            '0'..='9' => (b'0' + (state % 10) as u8) as char,
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// Splits a local filesystem path that contains an OS home username into
+/// `(prefix, username, suffix)` so the username segment can be blurred while
+/// leaving the rest of the path readable.
+pub fn split_personal_path(path: &str) -> Option<(&str, &str, &str)> {
+    for prefix in ["/Users/", "/home/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            let end = rest.find('/').unwrap_or(rest.len());
+            let user = &rest[..end];
+            if !user.is_empty() {
+                return Some((prefix, user, &rest[end..]));
+            }
+        }
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 10
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (path[2..].starts_with("\\Users\\") || path[2..].starts_with("/Users/"))
+    {
+        let sep = bytes[2] as char;
+        let prefix = &path[..9];
+        let rest = &path[9..];
+        let end = rest.find(sep).unwrap_or(rest.len());
+        let user = &rest[..end];
+        if !user.is_empty() {
+            return Some((prefix, user, &rest[end..]));
+        }
+    }
+    None
+}
+
+/// Short subtitle for a provider tile in the Add provider picker.
+pub fn provider_subtitle(id: &str) -> Option<&'static str> {
+    match id {
+        "codex-cli" => Some("ChatGPT subscription"),
+        "claude-code" => Some("Claude sub or Console"),
+        "antigravity" => Some("Google account"),
+        "openrouter" => Some("Most models"),
+        _ => None,
+    }
+}
+
+/// Primary action button label in the Add provider modal for `provider`.
+pub fn add_action_label(provider: &ProviderSettings) -> String {
+    if provider.connected {
+        return format!("Open {}", provider.label);
+    }
+    match provider.id.as_str() {
+        "codex-cli" => "Continue with ChatGPT".into(),
+        "claude-code" => "Continue with Claude".into(),
+        "antigravity" => "Continue with Google".into(),
+        _ => format!("Add {}", provider.label),
+    }
+}
+
+/// Selecting a provider from the Add provider modal starts its sign-in
+/// (or install) immediately when it is an unconnected CLI login.
 pub fn connect_starts(provider: &ProviderSettings) -> bool {
     provider.auth == Auth::CliLogin && !provider.connected
 }
@@ -430,15 +601,10 @@ pub fn connect_starts(provider: &ProviderSettings) -> bool {
 /// or neither.
 pub fn key_help(source: Option<KeySource>, env_key: &str, settings_file: &Path) -> String {
     match source {
-        Some(KeySource::Saved) => format!(
-            "Saved in {}. Paste a new key to replace it.",
-            settings_file.display()
-        ),
-        Some(KeySource::Env) => {
-            format!("Read from {env_key}. A key saved here takes precedence.")
-        }
+        Some(KeySource::Saved) => format!("Saved in {}.", settings_file.display()),
+        Some(KeySource::Env) => format!("Read from {env_key}; a key saved here overrides it."),
         None => format!(
-            "Stored in {} and never shown again. {env_key} works too.",
+            "Saved in {}, never shown again. {env_key} works too.",
             settings_file.display()
         ),
     }
@@ -454,60 +620,46 @@ pub fn key_placeholder(source: Option<KeySource>) -> &'static str {
     }
 }
 
-/// The Binary row's help.
-pub fn binary_help(binary_env: &str, binary: &str) -> String {
-    format!(
-        "Set by {binary_env} in the app's environment; unset, {binary} on PATH, else the one the app installed."
-    )
-}
-
-/// The Config directory row's help.
-pub fn home_help(home_env: &str) -> String {
-    format!("Set by {home_env} in the app's environment. Login and sessions live here.")
-}
-
 /// `RUNTIME_NOTES`: the rows at the end of a pane's Runtime section
 /// (Cursor's are not in the app).
 pub fn runtime_notes(id: &str) -> &'static [(&'static str, &'static str)] {
     match id {
         "claude-code" => &[
-            (
-                "Tools",
-                "Built-in tools removed; mcbench's tools over MCP are the only ones.",
-            ),
-            (
-                "Sessions",
-                "One Claude Code session per chat, resumed on later turns.",
-            ),
+            ("Tools", "Only mcbench's, over MCP."),
+            ("Sessions", "One per chat, resumed each turn."),
         ],
         "codex-cli" => &[
-            (
-                "Tools",
-                "Shell, file, web and agent features off; mcbench's tools over MCP.",
-            ),
+            ("Tools", "Only mcbench's, over MCP."),
             (
                 "Isolation",
                 "Linux: a container with no network but the model API. macOS: on the host, read-only sandbox.",
             ),
+            ("Sessions", "One thread per chat, resumed each turn."),
+        ],
+        // The core reports no runtime for it (nothing on the host overrides
+        // it): these rows are the window's, from `ui-seam-agy.md`.
+        ANTIGRAVITY => &[
+            ("Binary", "The app's own pinned install."),
+            (
+                "Config folder",
+                "The app's own; a terminal sign-in is not read. Signing out clears it.",
+            ),
+            ("Tools", "Only mcbench's, over MCP."),
             (
                 "Sessions",
-                "One Codex thread per chat, resumed on later turns.",
+                "One per turn; a follow-up resumes the chat's session.",
+            ),
+            (
+                "Isolation",
+                "The model's box (on macOS, in the app's Linux VM), with network only to Google's sign-in and model hosts.",
             ),
         ],
-        "codex" => &[(
-            "Requests",
-            "Sent with your Codex login from inside the app.",
-        )],
         _ => &[],
     }
 }
 
-/// The Loop row: shown for a provider that is not a harness and not
-/// `codex`.
-pub const LOOP: (&str, &str) = (
-    "Loop",
-    "mcbench's own turn loop calls this API with mcbench's tools.",
-);
+/// The Loop row: shown for a provider that is not a harness.
+pub const LOOP: (&str, &str) = ("Loop", "mcbench's own, with mcbench's tools.");
 
 /// `SIGN_IN_METHODS`: a method's name on its button.
 pub fn sign_in_method(method: &str) -> &'static str {
@@ -518,47 +670,23 @@ pub fn sign_in_method(method: &str) -> &'static str {
     }
 }
 
-/// `SIGN_IN_HELP`, worded for the app (`opens in your browser`).
+/// `SIGN_IN_HELP`, worded for the app: where the sign-in happens (the
+/// buttons name the accounts).
 pub fn sign_in_help(id: &str) -> &'static str {
     match id {
-        "claude-code" => {
-            "Sign in with your Claude subscription or with an Anthropic Console account. The sign-in page opens in your browser."
-        }
-        "codex" | "codex-cli" => {
-            "Sign in with your ChatGPT account. The sign-in page opens in your browser and asks for a one-time code shown here."
-        }
+        "claude-code" | ANTIGRAVITY => "The sign-in page opens in your browser.",
+        "codex-cli" => "The sign-in page opens in your browser and asks for a code shown here.",
         other => panic!("{other} has no sign-in"),
-    }
-}
-
-/// `LOGIN_THROUGH`: what a CLI login is, beside its account.
-pub fn login_through(id: &str) -> &'static str {
-    match id {
-        "claude-code" => "Claude login through Claude Code",
-        "codex" | "codex-cli" => "ChatGPT login through the Codex CLI",
-        other => panic!("{other} has no CLI login"),
     }
 }
 
 /// `SIGN_IN_NEXT`: what to do on the sign-in page.
 pub fn sign_in_next(id: &str) -> &'static str {
     match id {
-        "claude-code" => "Sign in there. The page then shows a code: paste it below.",
-        "codex" | "codex-cli" => {
-            "Sign in there and enter the one-time code below. This pane updates when you are done."
-        }
+        "claude-code" | ANTIGRAVITY => "Sign in there, then paste the code it shows below.",
+        "codex-cli" => "Sign in there with the code below; this pane updates when you finish.",
         other => panic!("{other} has no sign-in"),
     }
-}
-
-/// A signed-in CLI login's help: its plan and what it is, the missing parts
-/// left out.
-pub fn account_help(provider: &ProviderSettings) -> String {
-    [provider.plan.as_deref(), Some(login_through(&provider.id))]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" \u{b7} ")
 }
 
 /// The Models section's line for a provider not connected.
@@ -713,7 +841,7 @@ pub(crate) mod tests {
         panel = panel_to(
             &panel,
             Panel::Opening {
-                view: Pane::Provider("openrouter".into()),
+                view: Pane::Providers(Some("openrouter".into())),
             },
         )
         .unwrap();
@@ -875,78 +1003,86 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn settings_open_on_connect_an_ai_while_no_provider_can_be_used_and_on_general_once_one_can() {
-        assert_eq!(CONNECT, "connect");
-        assert_eq!(first_pane(&[]), Pane::Connect);
+    fn settings_open_on_providers_while_no_provider_can_be_used_and_on_general_once_one_can() {
+        assert_eq!(PROVIDERS, "providers");
+        assert_eq!(first_pane(&[]), Pane::Providers(None));
         let off = entry("openrouter", false, true);
-        assert_eq!(first_pane([&off]), Pane::Connect);
+        assert_eq!(first_pane([&off]), Pane::Providers(None));
         // Connected but off in Settings is not usable.
         let unused = entry("openrouter", true, false);
         assert!(!usable(&unused));
-        assert_eq!(first_pane([&unused]), Pane::Connect);
+        assert_eq!(first_pane([&unused]), Pane::Providers(None));
         let claude = entry("claude-code", true, true);
         assert_eq!(first_pane([&off, &claude]), Pane::General);
-        // Connect is a pane like any other: the panel opens on it and turns
-        // from it.
         let mut panel = panel_to(
             &Panel::Closed,
             Panel::Opening {
-                view: Pane::Connect,
+                view: Pane::Providers(None),
             },
         )
         .unwrap();
-        panel = panel_to(&panel, open(Pane::Connect, draft(), "")).unwrap();
+        panel = panel_to(&panel, open(Pane::Providers(None), draft(), "")).unwrap();
         let turned = panel_to(
             &panel,
-            open(Pane::Provider("openrouter".into()), draft(), ""),
+            open(Pane::Providers(Some("openrouter".into())), draft(), ""),
         )
         .unwrap();
-        assert_eq!(turned.view(), Some(&Pane::Provider("openrouter".into())));
+        assert_eq!(
+            turned.view(),
+            Some(&Pane::Providers(Some("openrouter".into())))
+        );
     }
 
     #[test]
-    fn the_ways_to_connect_name_every_provider_pane_once_each_with_its_entry() {
+    fn addable_groups_order_subscriptions_then_api_keys_with_openrouter_first() {
         let every = [
             "openrouter",
             "openai",
             "anthropic",
-            "google",
             "groq",
+            "google",
             "qwencloud",
             "claude-code",
             "codex-cli",
-            "codex",
+            "antigravity",
         ];
-        let mut panes: Vec<&str> = CONNECT_WAYS
-            .iter()
-            .flat_map(|w| w.panes.iter().copied())
-            .collect();
-        panes.sort();
-        let mut sorted = every.to_vec();
-        sorted.sort();
-        assert_eq!(panes, sorted);
-        assert_eq!(CONNECT_WAYS[0].panes[0], "openrouter");
         let providers: Vec<ProviderSettings> = every
             .iter()
-            .map(|id| entry(id, *id == "codex", true))
+            .map(|id| {
+                let mut p = entry(id, *id == "codex-cli", true);
+                p.label = (*id).into();
+                p.summary = "No key".into();
+                if matches!(*id, "claude-code" | "codex-cli" | "antigravity") {
+                    p.auth = Auth::CliLogin;
+                    p.harness = true;
+                }
+                p
+            })
             .collect();
         let refs: Vec<&ProviderSettings> = providers.iter().collect();
-        let ways = connect_ways(&refs).unwrap();
+        let groups = addable_groups(&refs);
+        let ids = |n: usize| {
+            groups[n]
+                .1
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            ways.iter().map(|(w, _)| w.key).collect::<Vec<_>>(),
-            ["api-key", "claude", "chatgpt"]
+            groups.iter().map(|(w, _)| w.key).collect::<Vec<_>>(),
+            ["sign-in", "api-key"]
         );
-        assert_eq!(ways[2].1[1].id, "codex");
-        assert!(ways[2].1[1].connected);
-        // A pane the core does not report fails, not a way quietly missing.
-        let without: Vec<&ProviderSettings> = refs
-            .iter()
-            .copied()
-            .filter(|p| p.id != "codex-cli")
-            .collect();
+        assert_eq!(ids(0), ["codex-cli", "claude-code", "antigravity"]);
         assert_eq!(
-            connect_ways(&without).unwrap_err(),
-            "No provider codex-cli to connect"
+            ids(1),
+            [
+                "openrouter",
+                "openai",
+                "anthropic",
+                "groq",
+                "google",
+                "qwencloud"
+            ]
         );
     }
 
@@ -1049,5 +1185,34 @@ pub(crate) mod tests {
             votes_button(&Votes::Unknown("x".into())),
             ("Clear leaderboard", true)
         );
+    }
+
+    #[test]
+    fn scramble_secret_is_deterministic_and_preserves_shape() {
+        let email = "ada@example.com";
+        let scrambled = scramble_secret(email);
+        assert_eq!(scrambled.len(), email.len());
+        assert_ne!(scrambled, email);
+        assert_eq!(scrambled, scramble_secret(email));
+        assert_eq!(scrambled.find('@'), email.find('@'));
+        assert_eq!(scrambled.rfind('.'), email.rfind('.'));
+    }
+
+    #[test]
+    fn split_personal_path_extracts_home_username_across_platforms() {
+        assert_eq!(
+            split_personal_path("/Users/Ada/.codex"),
+            Some(("/Users/", "Ada", "/.codex"))
+        );
+        assert_eq!(
+            split_personal_path("/home/Ada/.claude"),
+            Some(("/home/", "Ada", "/.claude"))
+        );
+        assert_eq!(
+            split_personal_path(r"C:\Users\Ada\.codex"),
+            Some((r"C:\Users\", "Ada", r"\.codex"))
+        );
+        assert_eq!(split_personal_path("/usr/local/bin/claude"), None);
+        assert_eq!(split_personal_path("codex"), None);
     }
 }

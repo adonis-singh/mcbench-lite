@@ -15,7 +15,6 @@
 //! (written by `tests/diff/cases.py`) and writes `<dir>/rust/<case>/out.json`;
 //! `<dir>/codex-login` is the fake Codex login. A missing file fails.
 
-#[cfg(any(target_os = "linux", windows))]
 mod codex_proc;
 mod dump;
 mod scratch;

@@ -4,10 +4,11 @@
 
 use crate::blocks;
 use crate::dir::{chunk_key, Pos, UPDATE_SHAPE_ORDER};
+use crate::fast::FastMap;
 use crate::level::{Level, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS};
 use crate::registry::State;
 use crate::world::{MIN_Y, SECTIONS};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 // The live world's stream since its last base (McbenchEngine.Stream): the
 // palette its patches index, and the blocks that are not air counted by
@@ -15,9 +16,10 @@ use std::collections::{BTreeMap, HashMap};
 // column, which the bounds and the built columns follow as blocks change.
 pub struct Stream {
     palette: Vec<State>,
-    index: HashMap<State, u32>,
+    // Dense map State -> palette index (u32::MAX if unseen).
+    index: Vec<u32>,
     planes: [BTreeMap<i32, [i32; 16]>; 3],
-    columns: HashMap<i64, i32>,
+    columns: FastMap<i64, i32>,
 }
 
 impl Stream {
@@ -59,29 +61,46 @@ impl Stream {
 
 // McbenchEngine.placeAll, which the engine's requests end by failing with an
 // error Minecraft reported.
-pub fn place_all(level: &mut Level, lines: &[String], strict: bool) -> Result<(), String> {
-    place_commands(level, lines, strict);
+pub fn place_all_str(level: &mut Level, commands: &str, strict: bool) -> Result<(), String> {
+    place_commands_iter(level, commands.lines(), 0, strict);
     level.check_reported()
 }
 
 // McbenchEngine.placeAll itself: the verifier's levels go on from an error
 // Minecraft reported and fail at their first tick.
 pub fn place_commands(level: &mut Level, lines: &[String], strict: bool) {
+    place_commands_iter(level, lines.iter().map(String::as_str), lines.len(), strict);
+}
+
+fn place_commands_iter<'a>(level: &mut Level, lines: impl Iterator<Item = &'a str>, hint: usize, strict: bool) {
     let flags = UPDATE_CLIENTS | if strict { 816 } else { UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS };
-    let commands: Vec<(Pos, Pos, State, Vec<u16>)> = lines
-        .iter()
-        .map(|line| {
-            let p: Vec<&str> = line.split(' ').collect();
-            let fill = p[0] == "fill";
-            let n = |i: usize| p[i].parse::<i32>().unwrap_or_else(|_| panic!("bad command {line}"));
-            let from = Pos::new(n(1), n(2), n(3));
-            let to = if fill { Pos::new(n(4), n(5), n(6)) } else { from };
-            let (state, named) = level.reg.parse_state(if fill { p[7] } else { p[4] });
-            (from, to, state, named)
-        })
-        .collect();
+    let mut commands: Vec<(Pos, Pos, State, u32, u32)> = Vec::with_capacity(hint);
+    let mut spec_cache: FastMap<&'a str, (State, u32, u32)> = FastMap::default();
+    let mut named_pool: Vec<u16> = Vec::new();
+    for line in lines {
+        let mut parts = line.split(' ');
+        let kind = parts.next().unwrap_or_else(|| panic!("bad command {line}"));
+        let fill = kind == "fill";
+        let mut next_i32 = || {
+            parts
+                .next()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or_else(|| panic!("bad command {line}"))
+        };
+        let from = Pos::new(next_i32(), next_i32(), next_i32());
+        let to = if fill { Pos::new(next_i32(), next_i32(), next_i32()) } else { from };
+        let spec = parts.next().unwrap_or_else(|| panic!("bad command {line}"));
+        let (state, off, len) = *spec_cache.entry(spec).or_insert_with(|| {
+            let (st, named) = level.reg.parse_state(spec);
+            let off = named_pool.len() as u32;
+            let len = named.len() as u32;
+            named_pool.extend_from_slice(&named);
+            (st, off, len)
+        });
+        commands.push((from, to, state, off, len));
+    }
     if level.imports {
-        for (from, to, _, _) in &commands {
+        for &(from, to, _, _, _) in &commands {
             for x in (from.x() >> 4) - 1..=(to.x() >> 4) + 1 {
                 for z in (from.z() >> 4) - 1..=(to.z() >> 4) + 1 {
                     level.ticket(x, z);
@@ -89,20 +108,22 @@ pub fn place_commands(level: &mut Level, lines: &[String], strict: bool) {
             }
         }
     }
-    for (from, to, state, named) in &commands {
-        let mut changed = Vec::new();
+    let mut changed = Vec::new();
+    for &(from, to, state, off, len) in &commands {
+        let named = &named_pool[off as usize..(off + len) as usize];
+        changed.clear();
         for z in from.z()..=to.z() {
             for y in from.y()..=to.y() {
                 for x in from.x()..=to.x() {
                     let pos = Pos::new(x, y, z);
                     let old = level.get(pos);
-                    if place(level, *state, named, pos, flags) && !strict {
+                    if place(level, state, named, pos, flags) && !strict {
                         changed.push((pos, old));
                     }
                 }
             }
         }
-        for (pos, old) in changed {
+        for &(pos, old) in &changed {
             level.update_neighbours_on_block_set(pos, old);
         }
     }
@@ -110,7 +131,13 @@ pub fn place_commands(level: &mut Level, lines: &[String], strict: bool) {
 
 // BlockInput.place for a command's block (McbenchEngine.place).
 fn place(level: &mut Level, state: State, named: &[u16], pos: Pos, flags: i32) -> bool {
-    let mut shaped = if flags & UPDATE_KNOWN_SHAPE != 0 { state } else { update_from_neighbour_shapes(level, state, pos) };
+    let mut shaped = if flags & UPDATE_KNOWN_SHAPE != 0
+        || (level.imports && level.blocks.state_needs[state as usize] & blocks::NEEDS_UPDATE_SHAPE == 0)
+    {
+        state
+    } else {
+        update_from_neighbour_shapes(level, state, pos)
+    };
     if level.is_air(shaped) {
         shaped = state;
     }
@@ -200,10 +227,11 @@ impl Out {
 pub fn write(level: &mut Level) -> Result<(Stream, Vec<u8>), String> {
     let air = level.known.air;
     let mut palette = vec![air];
-    let mut index: HashMap<State, u32> = HashMap::from([(air, 0)]);
+    let mut index = vec![u32::MAX; level.reg.states.len()];
+    index[air as usize] = 0;
     let mut sections: Vec<((i32, i32, i32), Box<[u16; 4096]>)> = Vec::new();
     let mut planes: [BTreeMap<i32, [i32; 16]>; 3] = Default::default();
-    let mut columns = HashMap::new();
+    let mut columns: FastMap<i64, i32> = FastMap::default();
     let mut bounds = [i32::MAX, i32::MAX, i32::MAX, i32::MIN, i32::MIN, i32::MIN];
     let mut keys: Vec<i64> = level.world.chunk_keys().collect();
     keys.sort();
@@ -224,10 +252,12 @@ pub fn write(level: &mut Level) -> Result<(Stream, Vec<u8>), String> {
                 if level.reg.is_air(state) {
                     continue;
                 }
-                let value = *index.entry(state).or_insert_with(|| {
+                let mut value = index[state as usize];
+                if value == u32::MAX {
+                    value = palette.len() as u32;
                     palette.push(state);
-                    (palette.len() - 1) as u32
-                });
+                    index[state as usize] = value;
+                }
                 values.get_or_insert_with(|| Box::new([0; 4096]))[at] = value as u16;
                 let local = [at & 15, at >> 8, (at >> 4) & 15];
                 for axis in 0..3 {
@@ -306,36 +336,35 @@ pub fn tick(level: &mut Level, stream: &mut Option<Stream>, ticks: i32, light: b
         return Err("java.lang.NullPointerException: no base written".into());
     }
     let stream = stream.as_mut().expect("a level with changes and no stream");
-    let (order, before) = level.changes.replace((Vec::new(), Default::default())).unwrap();
-    let mut changes = Vec::new();
-    for pos in order {
+    let (mut order, mut before) = level.changes.take().unwrap();
+    let known = stream.palette.len();
+    let mut records: Vec<(Pos, u16)> = Vec::with_capacity(order.len());
+    for pos in order.drain(..) {
         let now = level.get(pos);
         let was = before[&pos];
         if now != was {
-            changes.push(pos);
             let (air, was_air) = (level.is_air(now), level.is_air(was));
             if air != was_air {
                 stream.count([pos.x(), pos.y(), pos.z()], if air { -1 } else { 1 });
             }
+            let mut value = stream.index[now as usize];
+            if value == u32::MAX {
+                value = stream.palette.len() as u32;
+                stream.palette.push(now);
+                stream.index[now as usize] = value;
+            }
+            records.push((pos, value as u16));
         }
     }
+    before.clear();
+    level.changes = Some((order, before));
     let entities = crate::entity::json(level).into_bytes();
     let Some(bounds) = stream.bounds() else {
         return Err("java.lang.IllegalStateException: The import places no blocks".into());
     };
-    let known = stream.palette.len();
-    let mut indices = Vec::with_capacity(changes.len());
-    for &pos in &changes {
-        let state = level.world.get(pos);
-        let palette = &mut stream.palette;
-        let value = *stream.index.entry(state).or_insert_with(|| {
-            palette.push(state);
-            (palette.len() - 1) as u32
-        });
-        indices.push(value);
-    }
-    let mut out = Out(Vec::new());
-    out.int((stream.palette.len() - known) as i32);
+    let added = stream.palette.len() - known;
+    let mut out = Out(Vec::with_capacity(36 + added * 32 + records.len() * 14));
+    out.int(added as i32);
     for &state in &stream.palette[known..] {
         out.state(level, state);
     }
@@ -343,12 +372,12 @@ pub fn tick(level: &mut Level, stream: &mut Option<Stream>, ticks: i32, light: b
         out.int(v);
     }
     out.int(stream.columns.len() as i32);
-    out.int(changes.len() as i32);
-    for (i, pos) in changes.iter().enumerate() {
+    out.int(records.len() as i32);
+    for &(pos, idx) in &records {
         out.int(pos.x());
         out.int(pos.y());
         out.int(pos.z());
-        out.short(indices[i] as u16);
+        out.short(idx);
     }
     Ok(Ticked { changes: out.0, entities, inputs: stream.inputs(level, known) })
 }

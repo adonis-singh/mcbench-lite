@@ -16,8 +16,8 @@
 //! the empty label) that opens a dialog, expanded while open, its full id
 //! as its description; the popover is a dialog named `Chat model`; the
 //! rail a tab list named `Providers` whose tabs are named by their titles
-//! (`OpenAI — not configured` says why it is disabled) with the active one
-//! selected; `Set up providers` a button; the search a text input named
+//! with the active one selected; `Set up providers` a button; the search a
+//! text input named
 //! `Search models`; the list a list box whose options carry their name,
 //! the chosen one selected, and their position and size; each option's
 //! star a toggle button named `Favorite <model>`, pressed when starred,
@@ -27,9 +27,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use crate::view::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::catalog::Catalog;
 use super::{Entry, panel, trigger};
@@ -598,7 +598,6 @@ impl ModelPicker {
                     "rail-favorites",
                     "Favorites".into(),
                     active(&fav),
-                    false,
                     0,
                     count,
                     &focus,
@@ -648,7 +647,6 @@ impl ModelPicker {
                 ("rail-provider", index),
                 entry.title.clone().into(),
                 active(&tab),
-                entry.disabled,
                 index + 1,
                 count,
                 &focus,
@@ -1267,7 +1265,6 @@ fn rail_button(
     id: impl Into<ElementId>,
     name: SharedString,
     active: bool,
-    disabled: bool,
     index: usize,
     count: usize,
     focus: &FocusHandle,
@@ -1282,15 +1279,10 @@ fn rail_button(
             .aria_selected(active)
             .aria_position_in_set(index)
             .aria_size_of_set(count)
-            .when(disabled, |d| {
-                d.a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
-            })
-            .track_focus(&focus.clone().tab_stop(!disabled))
+            .track_focus(&focus.clone().tab_stop(true))
             .key_context("Part")
-            .when(!disabled, |d| {
-                d.on_click(move |_, window, cx| click(window, cx))
-                    .on_action(move |_: &Activate, window, cx| key(window, cx))
-            }),
+            .on_click(move |_, window, cx| click(window, cx))
+            .on_action(move |_: &Activate, window, cx| key(window, cx)),
     )
     .relative()
     .w(px(31.))
@@ -1303,11 +1295,8 @@ fn rail_button(
     .when(active, |d| {
         d.bg(colour::raised()).text_color(colour::bone())
     })
-    .when(disabled, |d| d.opacity(0.28))
-    .when(!disabled, |d| {
-        d.cursor_pointer()
-            .hover(|s| s.bg(colour::raised()).text_color(colour::bone()))
-    })
+    .cursor_pointer()
+    .hover(|s| s.bg(colour::raised()).text_color(colour::bone()))
 }
 
 impl Render for ModelPicker {

@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::*;
+use crate::view::input::{Input, InputState};
+use gpui::*;
 
 use super::controls::{Button, ConfirmButton, Kind, fonts};
 use super::icons::Icon;
@@ -52,16 +52,15 @@ pub const NO_REPO: &str = "Set the GitHub repository for shared builds in Settin
 /// The page shows it as published.
 pub const AS_PUBLISHED: &str = "The page shows the {noun} as it was when published.";
 /// A blind bench's note.
-pub const BLIND_NOTE: &str = "Names are hidden: the page shows the models as A, B, C. Publish again after revealing to show their names.";
+pub const BLIND_NOTE: &str =
+    "The page shows the models as A, B, C. Publish again after revealing to show their names.";
 
 /// What the panel offers to publish.
 pub fn offer(bench: bool, repo: &str) -> String {
     if bench {
-        format!(
-            "Publishes this bench's builds to a public page on {repo}, where anyone can switch between the models' builds. To post on X."
-        )
+        format!("Publishes every model's build to a public page on {repo}.")
     } else {
-        format!("Publishes this build's 3D view to a public page on {repo}, to post on X.")
+        format!("Publishes this build's 3D view to a public page on {repo}.")
     }
 }
 
@@ -463,7 +462,14 @@ pub fn button(
         .child(share_button);
     if shown {
         let hidden = hides_names(shell, &subject, cx);
-        let body = panel.update(cx, |p, cx| p.body(&subject, hidden, window, cx));
+        let (can_schem, can_world) = {
+            let world = shell.world();
+            let pane = world.read(cx);
+            (pane.can_export_schematic(), pane.can_export_world())
+        };
+        let body = panel.update(cx, |p, cx| {
+            p.body(&subject, hidden, can_schem, can_world, window, cx)
+        });
         anchor = anchor.child(body);
     }
     Some(anchor.into_any_element())
@@ -475,6 +481,8 @@ impl SharePanel {
         &mut self,
         subject: &Subject,
         hidden: bool,
+        can_schem: bool,
+        can_world: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -679,6 +687,61 @@ impl SharePanel {
                         .into_any_element(),
                 );
             }
+        }
+        if can_schem || can_world {
+            let mut export_actions = div().flex().flex_col().gap(px(6.));
+            if can_schem {
+                let this = this.clone();
+                export_actions = export_actions.child(
+                    Button::new("share-download-schem", "Download .schem")
+                        .with_icon(Icon::Download, 14.)
+                        .tip(crate::state::live::DOWNLOAD)
+                        .on_press(move |window, cx| {
+                            let _ = this.update(cx, |p, cx| {
+                                p.close(false, window, cx);
+                                if let Some(shell) = p.shell.upgrade() {
+                                    let world = shell.read(cx).world();
+                                    world.update(cx, |pane, cx| pane.export(false, cx));
+                                }
+                            });
+                        }),
+                );
+            }
+            if can_world {
+                let this = this.clone();
+                export_actions = export_actions.child(
+                    Button::new("share-export-world", "Export Minecraft world")
+                        .with_icon(Icon::Build, 14.)
+                        .tip(crate::state::live::EXPORT)
+                        .on_press(move |window, cx| {
+                            let _ = this.update(cx, |p, cx| {
+                                p.close(false, window, cx);
+                                if let Some(shell) = p.shell.upgrade() {
+                                    let world = shell.read(cx).world();
+                                    world.update(cx, |pane, cx| pane.export(true, cx));
+                                }
+                            });
+                        }),
+                );
+            }
+            body.push(
+                div()
+                    .pt(px(10.))
+                    .border_t_1()
+                    .border_color(colour::line())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight(500.))
+                            .text_color(colour::dim())
+                            .child("Export"),
+                    )
+                    .child(export_actions)
+                    .into_any_element(),
+            );
         }
         // While it has no control yet (`Checking…`), the panel itself
         // holds focus until its first control comes.

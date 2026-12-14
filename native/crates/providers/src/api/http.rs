@@ -76,6 +76,8 @@ pub enum Failure {
     Aborted,
     /// Past the timeout ([`TIMED_OUT`]).
     TimedOut,
+    /// A request header (e.g. a saved API key) contained invalid header bytes.
+    InvalidHeader,
 }
 
 impl Failure {
@@ -86,6 +88,9 @@ impl Failure {
             Failure::Terminated => TERMINATED,
             Failure::Aborted => ABORTED,
             Failure::TimedOut => TIMED_OUT,
+            Failure::InvalidHeader => {
+                "Request header contains invalid characters (check saved API key)"
+            }
         }
     }
 }
@@ -140,22 +145,23 @@ pub struct Request<'a> {
 }
 
 /// The headers in the order undici sends them (see the module's table).
-fn wire_headers(url: &reqwest::Url, given: &[(String, String)]) -> HeaderMap {
+fn wire_headers(url: &reqwest::Url, given: &[(String, String)]) -> Result<HeaderMap, Failure> {
     let mut headers = HeaderMap::new();
     let host = match url.port() {
         Some(port) => format!("{}:{port}", url.host_str().expect("an address with a host")),
         None => url.host_str().expect("an address with a host").to_owned(),
     };
-    let mut put = |name: &str, value: &str| {
-        headers.append(
-            HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
-            HeaderValue::from_str(value).expect("a header value"),
-        );
+    let mut put = |name: &str, value: &str| -> Result<(), Failure> {
+        let header_name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(|_| Failure::InvalidHeader)?;
+        let header_value = HeaderValue::from_str(value).map_err(|_| Failure::InvalidHeader)?;
+        headers.append(header_name, header_value);
+        Ok(())
     };
-    put("host", &host);
-    put("connection", "keep-alive");
+    put("host", &host)?;
+    put("connection", "keep-alive")?;
     for (name, value) in given {
-        put(name, value);
+        put(name, value)?;
     }
     let has = |name: &str| given.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
     for (name, value) in [
@@ -166,10 +172,10 @@ fn wire_headers(url: &reqwest::Url, given: &[(String, String)]) -> HeaderMap {
         ("accept-encoding", "gzip, deflate"),
     ] {
         if !has(name) {
-            put(name, value);
+            put(name, value)?;
         }
     }
-    headers
+    Ok(headers)
 }
 
 /// An answer whose headers have come.
@@ -188,7 +194,7 @@ pub async fn send(
     deadline: &Deadline,
 ) -> Result<Answer, Failure> {
     let url = reqwest::Url::parse(request.url).expect("a provider address is a URL");
-    let headers = wire_headers(&url, &request.headers);
+    let headers = wire_headers(&url, &request.headers)?;
     let mut builder = http.request(request.method, url).headers(headers);
     if let Some(body) = request.body {
         builder = builder.body(body);

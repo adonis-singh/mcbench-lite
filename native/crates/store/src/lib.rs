@@ -133,9 +133,9 @@ pub use mcbench_world::World;
 pub use mcbench_world::WorldManifest;
 pub use payload::Attachment;
 pub use payload::{
-    Assistant, Content, ErrorMessage, FunctionCall, ImageUrl, Message, NewMessage, Notice, Part,
-    PlanItem, PromptLink, Reply, Selection, Telemetry, Tool, ToolCall, ToolTelemetry, Usage, User,
-    to_json,
+    Activity, Assistant, Content, ErrorMessage, FunctionCall, ImageUrl, Message, NewMessage,
+    Notice, Part, PlanItem, PromptLink, Reply, Selection, Telemetry, Tool, ToolCall, ToolTelemetry,
+    Usage, User, to_json,
 };
 pub use prompts::{LibraryPrompt, PromptAddedBy, PromptAttachment, PromptLibrary};
 pub use settings::{PROVIDERS, ProviderInfo, Settings, SettingsFile, normalize_model_favorites};
@@ -486,14 +486,6 @@ impl Store {
                 "Database schema version {version} is unsupported (expected {SCHEMA_VERSION})"
             )));
         }
-        // Stepped to its end, as better-sqlite3's `pragma()` reads every
-        // row: the pages it frees are committed (and checkpointed) here, not
-        // by the first save.
-        {
-            let mut vacuum = db.prepare("PRAGMA incremental_vacuum")?;
-            let mut rows = vacuum.query([])?;
-            while rows.next()?.is_some() {}
-        }
         let storage = Arc::new(Storage::new(
             root.clone(),
             options.limits,
@@ -511,8 +503,29 @@ impl Store {
                 depth: 0,
             })),
         };
-        store.collect_chunks()?;
         Ok(store)
+    }
+
+    /// Runs background maintenance: incremental SQLite vacuum and removal of
+    /// unreferenced chunk files (`collect_chunks`). Safe to call after startup.
+    pub fn maintain(&self) -> Result<(), Error> {
+        self.with(|inner| {
+            let mut vacuum = inner.db.prepare("PRAGMA incremental_vacuum")?;
+            let mut rows = vacuum.query([])?;
+            while rows.next()?.is_some() {}
+            Ok::<_, Error>(())
+        })?;
+        self.collect_chunks()
+    }
+
+    /// Optimizes query planner stats and passively checkpoints the WAL on quit
+    /// without blocking on active readers.
+    pub fn checkpoint_passive(&self) {
+        let _ = self.with(|inner| {
+            inner
+                .db
+                .execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);")
+        });
     }
 
     /// The data folder.
@@ -542,6 +555,28 @@ impl Store {
     /// a savepoint when one is under way; an error rolls back what it did.
     /// `f` may call the store again on this thread.
     pub fn transaction<T>(&self, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        struct RollbackGuard<'a> {
+            guard: &'a parking_lot::ReentrantMutexGuard<'a, RefCell<Inner>>,
+            depth: u32,
+            active: bool,
+        }
+        impl Drop for RollbackGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut inner = self.guard.borrow_mut();
+                    let rollback = if self.depth == 0 {
+                        "ROLLBACK".to_string()
+                    } else {
+                        format!(
+                            "ROLLBACK TO nested{}; RELEASE nested{}",
+                            self.depth, self.depth
+                        )
+                    };
+                    let _ = inner.db.execute_batch(&rollback);
+                    inner.depth = self.depth;
+                }
+            }
+        }
         let guard = self.inner.lock();
         let depth = {
             let mut inner = guard.borrow_mut();
@@ -554,16 +589,43 @@ impl Store {
             inner.depth += 1;
             depth
         };
+        let mut tx = RollbackGuard {
+            guard: &guard,
+            depth,
+            active: true,
+        };
         let result = f();
         let mut inner = guard.borrow_mut();
-        inner.depth -= 1;
-        let end = match (&result, depth) {
-            (Ok(_), 0) => "COMMIT".to_string(),
-            (Ok(_), _) => format!("RELEASE nested{depth}"),
-            (Err(_), 0) => "ROLLBACK".to_string(),
-            (Err(_), _) => format!("ROLLBACK TO nested{depth}; RELEASE nested{depth}"),
-        };
-        inner.db.execute_batch(&end)?;
+        match &result {
+            Ok(_) => {
+                let commit = if depth == 0 {
+                    "COMMIT".to_string()
+                } else {
+                    format!("RELEASE nested{depth}")
+                };
+                if let Err(err) = inner.db.execute_batch(&commit) {
+                    let rollback = if depth == 0 {
+                        "ROLLBACK".to_string()
+                    } else {
+                        format!("ROLLBACK TO nested{depth}; RELEASE nested{depth}")
+                    };
+                    let _ = inner.db.execute_batch(&rollback);
+                    inner.depth = depth;
+                    tx.active = false;
+                    return Err(err.into());
+                }
+            }
+            Err(_) => {
+                let rollback = if depth == 0 {
+                    "ROLLBACK".to_string()
+                } else {
+                    format!("ROLLBACK TO nested{depth}; RELEASE nested{depth}")
+                };
+                inner.db.execute_batch(&rollback)?;
+            }
+        }
+        inner.depth = depth;
+        tx.active = false;
         result
     }
 

@@ -13,6 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::api::Endpoints;
 
 /// A piece of an answer's body.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum Chunk {
     /// Bytes written at once.
@@ -64,6 +65,7 @@ impl Answer {
 }
 
 /// A request the fake got.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Seen {
     /// `GET`, `POST`.

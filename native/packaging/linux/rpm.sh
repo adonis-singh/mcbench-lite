@@ -68,8 +68,16 @@ cp -a /w/root/. %{buildroot}/
 /etc/pki/rpm-gpg/RPM-GPG-KEY-mcbench-lite
 EOF
 name=mcbench-lite.$arch.rpm
-in_image "$FEDORA_IMAGE" "
-dnf -q -y install rpm-build rpm-sign gnupg2 >/dev/null 2>&1
+# Install rpm-build/rpm-sign/gnupg2 before mounting the signing key, then run
+# the signing container with --network none so live dnf never sees /key.asc.
+prep_container="mcbn-s5-linux-rpm-prep-$$"
+prep_image="mcbench-rpm-tools:$$"
+trap 'docker rm -f "$prep_container" >/dev/null 2>&1 || true; docker rmi -f "$prep_image" >/dev/null 2>&1 || true; /bin/rm -rf "$work"' EXIT
+docker run --name "$prep_container" --cpus 1 "$FEDORA_IMAGE" bash -euo pipefail -c \
+  "dnf -q -y install rpm-build rpm-sign gnupg2 >/dev/null 2>&1"
+docker commit "$prep_container" "$prep_image" >/dev/null
+docker rm -f "$prep_container" >/dev/null
+in_image "$prep_image" "
 export GNUPGHOME=\$(mktemp -d)
 gpg --batch --quiet --import /key.asc
 gpg --batch --armor --export > /w/root/etc/pki/rpm-gpg/RPM-GPG-KEY-mcbench-lite
@@ -82,6 +90,6 @@ GPG_TTY= rpmsign --addsign --define \"_openpgp_sign_id \$fpr\" --define \"_gpg_n
 cp \$f /w/$name
 rpm -qp --qf 'Name: %{NAME}\nVersion: %{VERSION}-%{RELEASE}\nArch: %{ARCH}\nSignature: %{RSAHEADER:pgpsig}%{OPENPGP:pgpsig}\n' /w/$name 2>/dev/null | sed 's/(none)//g'
 echo Requires: \$(rpm -qp --requires /w/$name | grep -v '^rpmlib' | tr '\n' ' ')" \
-  -v "$key:/key.asc:ro"
+  --network none -v "$key:/key.asc:ro"
 mv "$work/$name" "$out/$name"
 echo "$out/$name: $(stat -c %s "$out/$name") bytes"

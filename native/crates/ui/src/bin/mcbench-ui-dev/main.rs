@@ -9,13 +9,18 @@
 //!                [--setup-pending [--setup-ms N]] [--search-fails]
 //!                [--settings PLAY]... [--settings-step-ms N] [--models N]
 //!                [--settings-file PATH] [--unreadable CHAT] [--archive-ms N]
-//!                [--lists-ms N]
+//!                [--lists-ms N] [--extras-ms N] [--extras-fail]
 //! ```
+//!
+//! (slash agent) `--extras-ms N` answers each read of a CLI's commands and
+//! skills (the composer's `/` menu) after N ms; `--extras-fail` makes every
+//! such read fail.
 //!
 //! `--settings PLAY` (repeated) is what the stand-in's Settings play
 //! (`dev::standin::Play`): `claude-sign-in` (Claude Code installs with MB
 //! progress, then its sign-in starts, waits with the address, wants the
-//! pasted code), `chatgpt-sign-in` (a one-time code), `sign-in-fails`,
+//! pasted code), `chatgpt-sign-in` (a one-time code), `antigravity-sign-in`
+//! (Google's page, then the pasted code), `sign-in-fails`,
 //! `sign-in-cancelled`, `install-fails`, `save-refused`, `read-fails`,
 //! `shares-empty`, `shares-no-repo`, `shares-failed`, `remove-fails`,
 //! `votes-0`, `votes-1`, `votes-unreadable`, `clear-fails`, `setup-play`
@@ -210,6 +215,9 @@ fn main() {
     let mut archive_delay: Option<Duration> = None;
     // start-place agent: the first lists N ms late (the real core's cold start).
     let mut lists_delay: Option<Duration> = None;
+    // slash agent: the CLI extras' slow and failed reads.
+    let mut extras_delay: Option<Duration> = None;
+    let mut extras_fail = false;
     // pane agent
     let mut pane_flags = mcbench_ui::dev::pane::DevFlags::default();
     // The real renderer with one world (feature `real-pane`): the engine's
@@ -318,6 +326,14 @@ fn main() {
                         .unwrap_or_else(|_| panic!("--lists-ms takes milliseconds")),
                 ))
             }
+            // slash agent
+            "--extras-ms" => {
+                extras_delay =
+                    Some(Duration::from_millis(value().parse().unwrap_or_else(
+                        |_| panic!("--extras-ms takes milliseconds"),
+                    )))
+            }
+            "--extras-fail" => extras_fail = true,
             "--archive-ms" => {
                 archive_delay =
                     Some(Duration::from_millis(value().parse().unwrap_or_else(
@@ -506,6 +522,11 @@ fn main() {
     if let Some(delay) = lists_delay {
         core.delay_first_lists(delay);
     }
+    // slash agent
+    if let Some(delay) = extras_delay {
+        core.delay_extras(delay);
+    }
+    core.fail_extras(extras_fail);
     if let Some(every) = simulate {
         core.simulate(every);
     }

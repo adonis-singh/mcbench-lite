@@ -16,6 +16,9 @@ SIGTERM (default: die of the signal). `undumpable`: it makes itself not
 dumpable first (prctl), as the kernel makes the real Codex, installed
 execute-only, at exec (a script cannot be: its interpreter reads it).
 
+Claude answers a stream-json `initialize` control request (the extras'
+probe) with the spawn's `commands` (default none), and it is no turn.
+
 Everything it saw goes to `<dir>/bin/record.jsonl`, one JSON object per line:
 the start (argv, cwd, environment, the files of CODEX_HOME and of
 Claude's working folder), each stdin turn, and every MCP line it sent and
@@ -368,6 +371,16 @@ else:
     for raw in sys.stdin:
         line = raw.rstrip('\n')
         record({'stdin': line})
+        try:
+            message = json.loads(line)
+        except ValueError:
+            message = None
+        if isinstance(message, dict) and message.get('type') == 'control_request':
+            request = message.get('request') or {}
+            if request.get('subtype') == 'initialize':
+                emit({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': message.get('request_id'),
+                      'response': {'commands': spawn.get('commands', [])}}})
+            continue
         if index < len(turns):
             run(turns[index])
         index += 1

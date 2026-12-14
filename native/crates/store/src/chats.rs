@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::json::Truthy;
 use crate::json::{self, Json};
 use crate::payload::{self, Content, Message, NewMessage, Part};
 use crate::sql::LINK_PROMPT;
@@ -463,6 +462,186 @@ impl Store {
             Self::apply_branch(&mut conversation, branch);
             Ok(Some(self.make_live(conversation)))
         })
+    }
+
+    /// Fast read-only transcript fetch: returns the chat's header, active
+    /// branch messages, and full branch tree in one DB pass with zero world or
+    /// checkpoint disk reads.
+    pub fn transcript(
+        &self,
+        id: &str,
+    ) -> Result<Option<(ConversationHeader, Vec<StoredMessage>, MessageTree)>, Error> {
+        if let Some((_, live)) = self.with(|inner| inner.live.get(id).cloned()) {
+            let conversation = live.lock().expect("a chat's lock");
+            let header = conversation.header();
+            let messages = conversation.messages.clone();
+            let tree = self.message_tree(&conversation)?;
+            return Ok(Some((header, messages, tree)));
+        }
+        struct RawMsg {
+            id: String,
+            parent_id: Option<String>,
+            position: u32,
+            payload_json: String,
+        }
+        let fetched = self.with(|inner| {
+            let row = inner
+                .db
+                .prepare_cached(
+                    "
+    SELECT id, title, provider, model, effort, resolution, bench_id, bench_slot, current_message_id
+    FROM conversations WHERE id = ? AND archived_at IS NULL
+  ",
+                )?
+                .query_row([id], |row| {
+                    Ok((
+                        row.get::<_, String>("id")?,
+                        row.get::<_, String>("title")?,
+                        row.get::<_, String>("provider")?,
+                        row.get::<_, String>("model")?,
+                        row.get::<_, Option<String>>("effort")?,
+                        row.get::<_, u32>("resolution")?,
+                        row.get::<_, Option<String>>("bench_id")?,
+                        row.get::<_, Option<u32>>("bench_slot")?,
+                        row.get::<_, Option<String>>("current_message_id")?,
+                    ))
+                })
+                .optional()?;
+            let Some((
+                row_id,
+                title,
+                provider,
+                model,
+                effort,
+                resolution,
+                bench_id,
+                bench_slot,
+                head,
+            )) = row
+            else {
+                return Ok::<_, Error>(None);
+            };
+            let mut statement = inner.db.prepare_cached(
+                "
+    SELECT id, parent_id, position, payload_json
+    FROM messages WHERE conversation_id = ? ORDER BY position
+  ",
+            )?;
+            let rows = statement
+                .query_map([id], |row| {
+                    Ok(RawMsg {
+                        id: row.get("id")?,
+                        parent_id: row.get("parent_id")?,
+                        position: row.get("position")?,
+                        payload_json: row.get("payload_json")?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Some((
+                ConversationHeader {
+                    id: row_id,
+                    title,
+                    provider,
+                    model,
+                    effort: effort.filter(|effort| !effort.is_empty()),
+                    resolution,
+                    bench: bench_id.map(|bench| (bench, bench_slot.unwrap_or(0))),
+                    running_since: None,
+                    share: None,
+                },
+                head.filter(|h| !h.is_empty()),
+                rows,
+            )))
+        })?;
+        let Some((header, head, rows)) = fetched else {
+            return Ok(None);
+        };
+        let by_id: HashMap<&str, usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row.id.as_str(), i))
+            .collect();
+        let mut active_indices = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = head.as_deref();
+        while let Some(at) = current.filter(|at| !at.is_empty()) {
+            if !seen.insert(at) {
+                return Err(Error::plain(format!(
+                    "Conversation {id} contains a message cycle"
+                )));
+            }
+            let &idx = by_id.get(at).ok_or_else(|| {
+                Error::plain(format!("Conversation {id} references missing message {at}"))
+            })?;
+            active_indices.push(idx);
+            current = rows[idx].parent_id.as_deref();
+        }
+        active_indices.reverse();
+        #[derive(serde::Deserialize)]
+        struct TreeFields {
+            #[serde(default)]
+            role: Option<serde_json::Value>,
+            #[serde(rename = "seeBuild", default)]
+            see_build: Option<serde_json::Value>,
+        }
+        let json_truthy = |v: &Option<serde_json::Value>| match v {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::Number(n)) => {
+                n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan())
+            }
+            Some(serde_json::Value::String(s)) => !s.is_empty(),
+            Some(serde_json::Value::Array(_)) | Some(serde_json::Value::Object(_)) => true,
+        };
+        let mut decoded_active: HashMap<usize, StoredMessage> =
+            HashMap::with_capacity(active_indices.len());
+        let mut active_messages = Vec::with_capacity(active_indices.len());
+        for &idx in &active_indices {
+            let row = &rows[idx];
+            let message = StoredMessage::decode(
+                id,
+                &row.id,
+                row.parent_id.as_deref(),
+                row.position,
+                row.payload_json.clone(),
+            )?;
+            decoded_active.insert(idx, message);
+        }
+        let mut tree_messages = Vec::with_capacity(rows.len());
+        for (idx, row) in rows.iter().enumerate() {
+            let (role, branchable) = if let Some(msg) = decoded_active.get(&idx) {
+                let role = Some(msg.message.role().to_string());
+                let branchable = msg.message.is_prompt();
+                (role, branchable)
+            } else {
+                let fields: TreeFields =
+                    serde_json::from_str(&row.payload_json).unwrap_or(TreeFields {
+                        role: None,
+                        see_build: None,
+                    });
+                let role = match fields.role {
+                    Some(serde_json::Value::String(s)) => Some(s),
+                    _ => None,
+                };
+                let branchable = role.as_deref() == Some("user") && !json_truthy(&fields.see_build);
+                (role, branchable)
+            };
+            tree_messages.push(TreeMessage {
+                id: row.id.clone(),
+                parent_id: row.parent_id.clone(),
+                position: row.position as i64,
+                role,
+                branchable,
+            });
+        }
+        for idx in active_indices {
+            active_messages.push(decoded_active.remove(&idx).expect("decoded above"));
+        }
+        let tree = MessageTree {
+            head_id: head,
+            messages: tree_messages,
+        };
+        Ok(Some((header, active_messages, tree)))
     }
 
     /// `appendMessage(conversation, payload, checkpoint)`: adds a message at
@@ -1179,23 +1358,24 @@ impl Store {
                 let (chat, prompt) = pair?;
                 prompts.entry(chat).or_default().push(prompt);
             }
-            let mut statement = inner.db.prepare_cached(&format!(
+            let mut statement = inner.db.prepare_cached(
                 "
-    SELECT id, title, provider, model, effort, resolution, created_at AS createdAt,
-      bench_id AS benchId, bench_slot AS benchSlot,
-      COALESCE(finished_at > COALESCE(seen_at, 0), 0) AS unread,
-      (SELECT count(*) FROM messages WHERE messages.conversation_id = conversations.id) AS messageCount
-    FROM conversations
-    WHERE archived_at IS NULL AND NOT ({})
-    ORDER BY created_at DESC
+    SELECT c.id, c.title, c.provider, c.model, c.effort, c.resolution, c.created_at AS createdAt,
+      c.bench_id AS benchId, c.bench_slot AS benchSlot,
+      COALESCE(c.finished_at > COALESCE(c.seen_at, 0), 0) AS unread,
+      mc.messageCount
+    FROM conversations c
+    JOIN (SELECT conversation_id, count(*) AS messageCount FROM messages GROUP BY conversation_id) mc
+      ON mc.conversation_id = c.id
+    WHERE c.archived_at IS NULL
+    ORDER BY c.created_at DESC
   ",
-                empty_chat("conversations")
-            ))?;
+            )?;
             let rows = statement
                 .query_map([], |row| {
                     let id: String = row.get("id")?;
                     Ok(ConversationSummary {
-                        prompts: prompts.get(&id).cloned().unwrap_or_default(),
+                        prompts: prompts.remove(&id).unwrap_or_default(),
                         id: ConversationId(id),
                         title: row.get("title")?,
                         provider: row.get("provider")?,
@@ -1217,6 +1397,17 @@ impl Store {
     /// `promptTitles()`: the title each prompt a listed chat or bench came
     /// from was last sent under, in the order JavaScript's object keeps.
     pub fn prompt_titles(&self) -> Result<json::Object, Error> {
+        #[derive(serde::Deserialize)]
+        struct RoundPrompts {
+            #[serde(default)]
+            prompts: Option<Vec<PromptEntry>>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PromptEntry {
+            id: String,
+            #[serde(default)]
+            title: Option<serde_json::Value>,
+        }
         self.with(|inner| {
             let mut titles = json::Object::new();
             let mut statement = inner.db.prepare_cached(
@@ -1231,39 +1422,40 @@ impl Store {
             // `new Map(rows)` keeps a key where it was first set, then
             // `Object.fromEntries` orders the keys as an object does.
             let mut map: Vec<(String, Json)> = Vec::new();
-            let set = |key: String, value: Json, map: &mut Vec<(String, Json)>| match map
-                .iter_mut()
-                .find(|(k, _)| *k == key)
-            {
-                Some(slot) => slot.1 = value,
-                None => map.push((key, value)),
+            let mut positions: HashMap<String, usize> = HashMap::new();
+            let set = |key: String,
+                       value: Json,
+                       map: &mut Vec<(String, Json)>,
+                       positions: &mut HashMap<String, usize>| {
+                if let Some(&at) = positions.get(&key) {
+                    map[at].1 = value;
+                } else {
+                    let at = map.len();
+                    positions.insert(key.clone(), at);
+                    map.push((key, value));
+                }
             };
             for pair in statement.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })? {
                 let (id, title) = pair?;
-                set(id, Json::String(title), &mut map);
+                set(id, Json::String(title), &mut map, &mut positions);
             }
             let mut statement = inner.db.prepare_cached(
                 "SELECT rounds_json FROM benches WHERE archived_at IS NULL ORDER BY created_at",
             )?;
-            for nodes in statement.query_map([], |row| row.get::<_, String>(0))? {
-                let nodes = json::parse(&nodes?)?;
-                for node in nodes.as_array().ok_or("rounds_json is not an array")? {
-                    if let Some(links) = node.get("prompts").filter(|links| links.truthy()) {
-                        for link in links
-                            .as_array()
-                            .ok_or("a round's prompts are not an array")?
-                        {
-                            let id = link
-                                .get("id")
-                                .and_then(Json::as_str)
-                                .ok_or("a prompt link has no id")?;
-                            set(
-                                id.to_string(),
-                                link.get("title").cloned().unwrap_or(Json::Null),
-                                &mut map,
-                            );
+            for nodes_text in statement.query_map([], |row| row.get::<_, String>(0))? {
+                let nodes: Vec<RoundPrompts> = serde_json::from_str(&nodes_text?)
+                    .map_err(|e| Error::plain(format!("rounds_json is not valid JSON: {e}")))?;
+                for node in nodes {
+                    if let Some(links) = node.prompts {
+                        for link in links {
+                            let title = match link.title {
+                                Some(serde_json::Value::String(s)) => Json::String(s),
+                                Some(other) => json::parse(&other.to_string())?,
+                                None => Json::Null,
+                            };
+                            set(link.id, title, &mut map, &mut positions);
                         }
                     }
                 }

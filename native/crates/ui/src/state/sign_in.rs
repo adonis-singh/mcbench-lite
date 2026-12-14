@@ -4,9 +4,7 @@
 //! them, and what the one button does. The core pushes each sign-in's and
 //! install's changes (`Update::SignIn`, `Update::Install`); nothing polls.
 
-use super::settings::{
-    CliAccount, cli_account, login_through, sign_in_help, sign_in_method, sign_in_next,
-};
+use super::settings::{CliAccount, cli_account, sign_in_help, sign_in_method, sign_in_next};
 use super::setup::{download_size, megabytes};
 
 /// A CLI's download as a sentence's clause: `a 236 MB download`, or none
@@ -70,8 +68,9 @@ pub enum Rows {
         url: String,
         /// Codex's one-time code.
         user_code: Option<String>,
-        /// The form's help, when a pasted code is asked for.
-        wants_input: Option<String>,
+        /// A pasted code is asked for: the form, with the CLI's own line as
+        /// its help when it printed one (the core's `message`).
+        wants_input: Option<Option<String>>,
     },
     /// A login whose CLI is missing: `Install <program>`.
     LoginOnly {
@@ -147,11 +146,7 @@ pub fn rows(provider: &ProviderSettings, login: &Login) -> Rows {
                 .clone()
                 .unwrap_or_else(|| panic!("a waiting sign-in of {} has no address", provider.id)),
             user_code: view.user_code.clone(),
-            wants_input: view.wants_input.then(|| {
-                view.message
-                    .clone()
-                    .unwrap_or_else(|| "Paste the code the page shows after you sign in.".into())
-            }),
+            wants_input: view.wants_input.then(|| view.message.clone()),
         };
     }
     let failure = if install_state == Some("failed") {
@@ -176,11 +171,15 @@ pub fn rows(provider: &ProviderSettings, login: &Login) -> Rows {
                 .clone()
                 .unwrap_or_else(|| "Signed in".into()),
             help: format!(
-                "{}. {} is not installed: the app installs it{} to use this login.",
-                super::settings::account_help(provider),
+                "{}This login needs {}{}.",
+                provider
+                    .plan
+                    .as_ref()
+                    .map(|plan| format!("{plan} \u{b7} "))
+                    .unwrap_or_default(),
                 program.title,
                 download_clause(program.bytes)
-                    .map(|c| format!(", {c},"))
+                    .map(|c| format!(", {c}"))
                     .unwrap_or_default()
             ),
             failure,
@@ -278,31 +277,26 @@ pub fn install_changed(login: &mut Login, state: InstallView) {
     login.install = Some(state);
 }
 
-/// Who the core's sign-in of `provider` also serves (ChatGPT and Codex CLI
-/// share one login).
+/// Each CLI login serves one provider.
 pub fn shares_login(a: &str, b: &str) -> bool {
-    a == b || matches!((a, b), ("codex", "codex-cli") | ("codex-cli", "codex"))
+    a == b
 }
 
-/// What the signed-in row shows (`<account>` or `Signed in`, and its help).
-pub fn signed_in_row(provider: &ProviderSettings) -> (String, String) {
+/// What the signed-in row shows (`<account>` or `Signed in`, and its plan
+/// as its help when the CLI names one).
+pub fn signed_in_row(provider: &ProviderSettings) -> (String, Option<String>) {
     (
         provider
             .account
             .clone()
             .unwrap_or_else(|| "Signed in".into()),
-        super::settings::account_help(provider),
+        provider.plan.clone(),
     )
 }
 
 /// A CLI login is signed in, its CLI there (`cliAccount` = connected).
 pub fn is_signed_in(provider: &ProviderSettings) -> bool {
     cli_account(provider) == CliAccount::Connected
-}
-
-/// `LOGIN_THROUGH`, for the views.
-pub fn through(id: &str) -> &'static str {
-    login_through(id)
 }
 
 #[cfg(test)]
@@ -417,8 +411,11 @@ mod tests {
         login.sign_in = Some(waiting);
         assert!(matches!(
             rows(&p, &login),
-            Rows::Waiting { wants_input: Some(help), user_code: None, .. }
-                if help == "Paste the code the page shows after you sign in."
+            Rows::Waiting {
+                wants_input: Some(None),
+                user_code: None,
+                ..
+            }
         ));
     }
 
@@ -470,7 +467,7 @@ mod tests {
             rows(&p, &login),
             Rows::LoginOnly {
                 title: "ada@example.com".into(),
-                help: "Max \u{b7} Claude login through Claude Code. Claude Code 2.1.311 is not installed: the app installs it, a 236 MB download, to use this login.".into(),
+                help: "Max \u{b7} This login needs Claude Code 2.1.311, a 236 MB download.".into(),
                 failure: None,
                 button: "Install Claude Code 2.1.311".into(),
             }
@@ -504,7 +501,10 @@ mod tests {
         p.signed_in = true;
         match rows(&p, &Login::default()) {
             Rows::LoginOnly { help, .. } => {
-                assert!(help.ends_with("Claude Code 2.1.311 is not installed: the app installs it to use this login."), "{help}");
+                assert!(
+                    help.ends_with("This login needs Claude Code 2.1.311."),
+                    "{help}"
+                );
             }
             other => panic!("{other:?}"),
         }

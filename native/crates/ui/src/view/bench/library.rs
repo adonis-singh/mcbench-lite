@@ -10,7 +10,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::state::prompt_sync::{self, Change, Effect, Phase, PromptSync};
 use crate::state::prompts;

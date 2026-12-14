@@ -57,7 +57,11 @@ main() {
         x86_64 | aarch64) ;;
         *) die "there is no Linux build for $cpu; the builds are for x86_64 and aarch64" ;;
       esac
-      [ -e "/lib/ld-musl-$cpu.so.1" ] && die "this system uses the musl C library and mcbench-lite is built for glibc systems, so it cannot run here"
+      if command -v ldd >/dev/null 2>&1; then
+        ldd --version 2>&1 | grep -qi musl && die "this system uses the musl C library and mcbench-lite is built for glibc systems, so it cannot run here"
+      elif [ -e "/lib/ld-musl-$cpu.so.1" ]; then
+        die "this system uses the musl C library and mcbench-lite is built for glibc systems, so it cannot run here"
+      fi
       asset=mcbench-lite-linux-$cpu.tar.gz
       parent=$HOME/.local/lib
       payload=$parent/mcbench-lite
@@ -239,7 +243,8 @@ place_linux_files() {
     mkdir -p "$share/$(dirname "$f")" || die "could not create $share/$(dirname "$f")"
     case "$f" in
       applications/*.desktop)
-        sed "s|^Exec=[^ ]*|Exec=\"$exe\"|" "$payload/share/$f" >"$share/$f" || die "could not write $share/$f"
+        escaped_exe=$(printf '%s' "$exe" | sed 's/[&|\\]/\\&/g')
+        sed "s|^Exec=[^ ]*|Exec=\"$escaped_exe\"|" "$payload/share/$f" >"$share/$f" || die "could not write $share/$f"
         ;;
       *) cp "$payload/share/$f" "$share/$f" || die "could not copy $share/$f" ;;
     esac
@@ -261,8 +266,9 @@ app_running() {
 # Removes $1 and its parents up to, not including, $2 while they are empty:
 # the folders the install created for its files.
 prune_empty() {
-  d=$1
-  while [ "$d" != "$2" ] && rmdir "$d" 2>/dev/null; do
+  d=${1%/}
+  stop=${2%/}
+  while [ -n "$d" ] && [ "$d" != "/" ] && [ "$d" != "." ] && [ "$d" != "$stop" ] && rmdir "$d" 2>/dev/null; do
     d=$(dirname "$d")
   done
 }
@@ -300,10 +306,13 @@ remove_install() {
     echo "Removed $payload"
     remove_update_leftovers
     prune_empty "$parent" "$HOME"
-    shader_cache=$(getconf DARWIN_USER_CACHE_DIR)$id
-    if [ -e "$shader_cache" ]; then
-      rm -rf "$shader_cache" || die "could not remove $shader_cache"
-      echo "Removed $shader_cache"
+    cache_dir=$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)
+    if [ -n "$cache_dir" ]; then
+      shader_cache="${cache_dir%/}/$id"
+      if [ -e "$shader_cache" ]; then
+        rm -rf "$shader_cache" || die "could not remove $shader_cache"
+        echo "Removed $shader_cache"
+      fi
     fi
     for p in "Saved Application State/$id.savedState" "Caches/$id" "Preferences/$id.plist" \
       "HTTPStorages/$id" "HTTPStorages/$id.binarycookies" "WebKit/$id"; do
@@ -369,7 +378,7 @@ remove_install() {
   # It is a system file that other programs using bubblewrap may now rely on,
   # so it stays; one that a package owns (Ubuntu 26.04's apparmor) is not named.
   profile=/etc/apparmor.d/bwrap-userns-restrict
-  if [ -e "$profile" ] && ! dpkg -S "$profile" >/dev/null 2>&1; then
+  if [ -e "$profile" ] && command -v dpkg >/dev/null 2>&1 && ! dpkg -S "$profile" >/dev/null 2>&1; then
     echo "Kept Ubuntu's AppArmor profile for bwrap, $profile, which other programs that use bubblewrap may rely on. To remove it too: sudo apparmor_parser -R $profile && sudo rm $profile"
   fi
 }

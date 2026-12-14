@@ -116,6 +116,7 @@ impl Core {
             })
             .await?;
         self.0.versions.clear();
+        self.0.providers.forget_models();
         self.list_changed();
         Ok(json)
     }

@@ -842,6 +842,8 @@ pub async fn check_once(
     held: Option<&Held>,
     logs: &Path,
 ) -> UpdateState {
+    static CHECK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _check_guard = CHECK_LOCK.lock().await;
     let failed = |sentence: String| {
         log(logs, &sentence);
         UpdateState::Failed(sentence)

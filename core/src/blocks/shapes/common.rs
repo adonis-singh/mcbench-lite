@@ -57,8 +57,9 @@ pub fn get_facing(l: &Level, state: State) -> Dir {
 // A waterlogged block's updateShape (and trapdoor's neighborChanged)
 // schedules a water tick: scheduleTick(pos, Fluids.WATER,
 // Fluids.WATER.getTickDelay(level)).
+#[inline(always)]
 pub fn schedule_water_tick(l: &mut Level, state: State, pos: Pos) {
-    if l.reg.get_bool(state, waterlogged(l)) {
+    if l.blocks.state_waterlogged[state as usize] {
         l.schedule_fluid_tick(pos, Fluid::Water, WATER_TICK_DELAY);
     }
 }

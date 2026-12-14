@@ -80,10 +80,13 @@ stamp=$(git -C "$repo" log -1 --format=%ct)
 # with --checksum and --delete (no times), so an unchanged file keeps its
 # time and cargo its build, and a file that left the tree leaves the copy
 # (with --files-from, --delete removes nothing that left the list).
-src=/private/tmp/mcbench-lite-build/src
-stage=/private/tmp/mcbench-lite-build/stage
-rm -rf "$stage"
-mkdir -p "$src" "$stage"
+build_root=/private/tmp/mcbench-lite-build
+[ ! -L "$build_root" ] || die "$build_root is a symlink"
+src="$build_root/src"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$src"
+chmod 700 "$build_root"
 git -C "$repo" ls-files -z native core renderer server README.md LICENSE NOTICE.md \
   | rsync -a --from0 --files-from=- "$repo/" "$stage/"
 rsync -rlp --checksum --delete "$stage/" "$src/"
@@ -111,8 +114,17 @@ if [ -n "${MCBENCH_PGO_PIN:-}" ]; then
   rm -rf "$pgo/raw" "$pgo/node"
   mkdir -p "$pgo/raw" "$pgo/node"
   read -r node_url node_sum < <(awk -v p="macos-$arch" '$1 == p { print $2, $3 }' "$repo/native/packaging/build/node-pins.txt")
-  if [ ! -f "$pgo/node.tar.gz" ]; then curl -fsSL -o "$pgo/node.tar.gz.part" "$node_url"; mv "$pgo/node.tar.gz.part" "$pgo/node.tar.gz"; fi
-  echo "$node_sum  $pgo/node.tar.gz" | shasum -a 256 -c --quiet - || die "$pgo/node.tar.gz from $node_url is not the pinned file (sha256 $node_sum)"
+  if [ ! -f "$pgo/node.tar.gz" ]; then
+    part="$pgo/node.tar.gz.part.$$"
+    curl -fsSL -o "$part" "$node_url"
+    if ! echo "$node_sum  $part" | shasum -a 256 -c --quiet -; then
+      rm -f "$part"
+      die "$pgo/node.tar.gz from $node_url is not the pinned file (sha256 $node_sum)"
+    fi
+    mv "$part" "$pgo/node.tar.gz"
+  else
+    echo "$node_sum  $pgo/node.tar.gz" | shasum -a 256 -c --quiet - || die "$pgo/node.tar.gz from $node_url is not the pinned file (sha256 $node_sum)"
+  fi
   tar -xzf "$pgo/node.tar.gz" -C "$pgo/node" --strip-components=1
   SECONDS=0
   (cd "$repo/native" && CARGO_TARGET_DIR="$pgo" CARGO_ENCODED_RUSTFLAGS="$flags"$'\x1f'"-Cprofile-generate=$pgo/raw" \

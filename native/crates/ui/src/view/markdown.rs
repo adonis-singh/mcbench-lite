@@ -10,15 +10,15 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::icons::{self, Icon};
 use super::text_leaf::{HitMap, LeafA11y, LeafLink, TextLeaf};
 use super::{Handler, Press, colour};
 use crate::state::code;
 use crate::state::doc::{Align, Block, Inline};
-use crate::state::rows::{Piece, tool_expandable};
+use crate::state::rows::{FoldKind, Piece, tool_expandable};
 use crate::state::selection::Selection;
 use crate::state::transcript::{ToolStatus, diff_stat, tool_row_text, writing_lines};
 
@@ -625,26 +625,35 @@ fn block_element(env: &mut RowEnv, block: &Block, register: Register, cx: &mut A
             .bg(colour::line())
             .into_any_element(),
         Block::Image { alt, url } => {
+            let allowed = url.starts_with(crate::state::files::IMAGES);
             let on_image = env.on_image.clone();
             let target = url.clone();
             let image = part_button(
                 env,
                 "image",
                 alt.clone(),
-                Rc::new(move |window, cx| on_image(target.clone(), window, cx)),
+                Rc::new(move |window, cx| {
+                    if allowed {
+                        on_image(target.clone(), window, cx);
+                    }
+                }),
                 cx,
             )
             .role(Role::Image)
             .flex_none()
             .rounded(px(8.))
             .max_w(px(420.))
-            .child(match (env.pictures)(std::path::Path::new(url.as_str())) {
-                Ok(file) => img(file)
-                    .max_w(px(416.))
-                    .max_h(px(260.))
-                    .rounded(px(6.))
-                    .into_any_element(),
-                Err(sentence) => missing_picture(sentence),
+            .child(if !allowed {
+                missing_picture("Image not available".into())
+            } else {
+                match (env.pictures)(std::path::Path::new(url.as_str())) {
+                    Ok(file) => img(file)
+                        .max_w(px(416.))
+                        .max_h(px(260.))
+                        .rounded(px(6.))
+                        .into_any_element(),
+                    Err(sentence) => missing_picture(sentence),
+                }
             });
             // In a row of its own the image's node is as wide as the picture
             // drawn (it stretched to the message's width; open item c).
@@ -688,11 +697,11 @@ pub fn code_runs(code: &str, mono: &SharedString, base: Hsla) -> Vec<TextRun> {
         underline: None,
         strikethrough: None,
     };
-    for (range, kind) in code::tokens(code) {
+    for (range, kind) in code::tokens_cached(code).iter() {
         if range.start > at {
             out.push(run(range.start - at, base));
         }
-        out.push(run(range.len(), colour::token(kind)));
+        out.push(run(range.len(), colour::token(*kind)));
         at = range.end;
     }
     if at < code.len() || out.is_empty() {
@@ -701,9 +710,16 @@ pub fn code_runs(code: &str, mono: &SharedString, base: Hsla) -> Vec<TextRun> {
     out
 }
 
-/// The chevron of a fold: `›` turned when open.
-fn chevron(open: bool) -> &'static str {
-    if open { "\u{2304}" } else { "\u{203a}" }
+/// The chevron of a fold: Lucide right/down arrow.
+fn chevron(open: bool, size: f32) -> impl IntoElement {
+    icons::icon(
+        if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        },
+        size,
+    )
 }
 
 /// A row's pieces.
@@ -716,7 +732,10 @@ pub fn pieces(
     let mut out = Vec::new();
     // The name of the last tool row, which labels its open details.
     let mut tool_name = String::new();
+    // Whether the immediately preceding piece was an open reasoning fold.
+    let mut after_reasoning = false;
     for (index, piece) in pieces.iter().enumerate() {
+        let was_reasoning = std::mem::take(&mut after_reasoning);
         if let Piece::Tool { call, .. } = piece {
             let (action, detail) = tool_row_text(call);
             tool_name = if detail.is_empty() {
@@ -743,46 +762,186 @@ pub fn pieces(
             } => {
                 let register = if *is_note { note() } else { register };
                 div()
+                    .w_full()
                     .text_size(register.size)
                     .line_height(register.line)
                     .text_color(register.colour)
-                    .when(*is_note, |d| d.my(px(7.)))
+                    .when(*is_note && was_reasoning, |d| {
+                        d.ml(px(26.))
+                            .pl(px(10.))
+                            .py(px(3.))
+                            .my(px(2.))
+                            .border_l_2()
+                            .border_color(colour::line())
+                            .text_size(px(12.5))
+                            .line_height(px(12.5 * 1.55))
+                            .text_color(colour::reason())
+                    })
+                    .when(*is_note && !was_reasoning, |d| d.my(px(6.)))
                     .children(top_blocks(env, parsed, register, cx))
                     .into_any_element()
             }
             Piece::Fold {
                 key,
+                kind,
                 label,
                 open,
                 title,
             } => {
+                if matches!(kind, FoldKind::Reasoning { .. }) && *open {
+                    after_reasoning = true;
+                }
                 let on_toggle = env.on_toggle.clone();
                 let fold = key.clone();
-                let summary = part_button(
-                    env,
-                    ("fold", index),
-                    label.clone(),
-                    Rc::new(move |window, cx| on_toggle(fold.clone(), window, cx)),
-                    cx,
-                )
-                .aria_expanded(*open)
-                .map(|d| disclosure(d, *open, &env.on_toggle, key))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .px(px(4.))
-                .min_h(px(20.))
-                .rounded(px(6.))
-                .text_size(px(12.))
-                .text_color(colour::dim())
-                .hover(|s| s.text_color(colour::bone()))
-                .child(label.clone())
-                .child(div().child(chevron(*open)));
-                // par-chat: the summary's `title` as its tip.
-                match title {
-                    Some(title) => super::controls::tip(summary, ("fold-tip", index), *title)
-                        .into_any_element(),
-                    None => summary.into_any_element(),
+                match kind {
+                    FoldKind::TurnSummary => {
+                        let button = part_button(
+                            env,
+                            ("fold", index),
+                            label.clone(),
+                            Rc::new(move |window, cx| on_toggle(fold.clone(), window, cx)),
+                            cx,
+                        )
+                        .aria_expanded(*open)
+                        .map(|d| disclosure(d, *open, &env.on_toggle, key))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(2.))
+                        .min_h(px(24.))
+                        .rounded(px(6.))
+                        .text_size(px(13.5))
+                        .line_height(px(20.))
+                        .text_color(colour::dim())
+                        .hover(|s| s.text_color(colour::bone()))
+                        .child(label.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .opacity(0.8)
+                                .child(chevron(*open, 13.)),
+                        );
+                        div()
+                            .w_full()
+                            .pt(px(2.))
+                            .pb(px(if *open { 4. } else { 8. }))
+                            .when(!*open, |d| d.border_b_1().border_color(colour::line()))
+                            .flex()
+                            .items_center()
+                            .child(button)
+                            .into_any_element()
+                    }
+                    FoldKind::Reasoning { live } => {
+                        let button = part_button(
+                            env,
+                            ("fold", index),
+                            label.clone(),
+                            Rc::new(move |window, cx| on_toggle(fold.clone(), window, cx)),
+                            cx,
+                        )
+                        .aria_expanded(*open)
+                        .map(|d| disclosure(d, *open, &env.on_toggle, key))
+                        .w_full()
+                        .min_h(px(24.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .text_size(px(12.5))
+                        .line_height(px(20.))
+                        .text_color(if *open || *live {
+                            colour::ash()
+                        } else {
+                            colour::dim()
+                        })
+                        .hover(|s| s.bg(colour::faint()).text_color(colour::bone()))
+                        .child(
+                            div()
+                                .w(px(20.))
+                                .h(px(24.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(colour::dim())
+                                .opacity(if *live { 0.95 } else { 0.8 })
+                                .child(icons::icon(Icon::Brain, 14.)),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        .child(
+                            div()
+                                .w(px(20.))
+                                .h(px(24.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(colour::dim())
+                                .opacity(0.75)
+                                .child(chevron(*open, 12.)),
+                        );
+                        match title {
+                            Some(title) => {
+                                super::controls::tip(button, ("fold-tip", index), *title)
+                                    .into_any_element()
+                            }
+                            None => button.into_any_element(),
+                        }
+                    }
+                    FoldKind::ToolGroup => {
+                        let button = part_button(
+                            env,
+                            ("fold", index),
+                            label.clone(),
+                            Rc::new(move |window, cx| on_toggle(fold.clone(), window, cx)),
+                            cx,
+                        )
+                        .aria_expanded(*open)
+                        .map(|d| disclosure(d, *open, &env.on_toggle, key))
+                        .w_full()
+                        .min_h(px(24.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .text_size(px(12.))
+                        .line_height(px(20.))
+                        .text_color(colour::dim())
+                        .hover(|s| s.bg(colour::faint()).text_color(colour::bone()))
+                        .child(
+                            div()
+                                .w(px(20.))
+                                .h(px(24.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(colour::dim())
+                                .opacity(0.8)
+                                .child(icons::icon(Icon::Hammer, 14.)),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        .child(
+                            div()
+                                .w(px(20.))
+                                .h(px(24.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(colour::dim())
+                                .opacity(0.75)
+                                .child(chevron(*open, 12.)),
+                        );
+                        match title {
+                            Some(title) => {
+                                super::controls::tip(button, ("fold-tip", index), *title)
+                                    .into_any_element()
+                            }
+                            None => button.into_any_element(),
+                        }
+                    }
                 }
             }
             Piece::Tool { call, open } => tool_row(env, index, call, *open, cx),
@@ -827,9 +986,14 @@ pub fn pieces(
                     .role(Role::Group)
                     .aria_label(format!("{tool_name}, code"))
                     .ml(px(28.))
-                    .mt(px(4.))
-                    .mb(px(3.))
-                    .py(px(2.))
+                    .mt(px(3.))
+                    .mb(px(4.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(7.))
+                    .bg(colour::well())
+                    .border_1()
+                    .border_color(colour::line())
                     .max_h(px(CODE_MAX))
                     .overflow_scroll()
                     .track_scroll(&scroll)
@@ -854,11 +1018,15 @@ pub fn pieces(
                     .id(("details", index))
                     .role(Role::Group)
                     .aria_label(format!("{tool_name}, output"))
-                    // par-chat: `pre.code.term`, as `.code` with 220 px.
                     .ml(px(28.))
-                    .mt(px(4.))
-                    .mb(px(3.))
-                    .py(px(2.))
+                    .mt(px(3.))
+                    .mb(px(4.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(7.))
+                    .bg(colour::well())
+                    .border_1()
+                    .border_color(colour::line())
                     .max_h(px(TERM_MAX))
                     .overflow_scroll()
                     .flex()
@@ -961,13 +1129,19 @@ fn tool_row(
     } else {
         format!("{action}: {detail}")
     };
-    // par-chat: the page's icons (`toolIcon`), 14 px in `.tool-kind-icon`.
+    // Semantic tool icon (T3 Code `TimelineToolActivityIcon` mapping).
     let icon = match call.tool.as_str() {
         "bash" => Icon::Terminal,
         "build" => Icon::Hammer,
-        "see_build" | "view_image" => Icon::Eye,
+        "see_build" | "view_image" | "read" => Icon::Eye,
+        "edit" => Icon::Edit,
+        "search" => Icon::Search,
+        "web_search" => Icon::Globe,
+        "think" => Icon::Brain,
+        "agent" => Icon::Sparkles,
         _ => Icon::Wrench,
     };
+    let failed = call.status == ToolStatus::Failed;
     let mono = env.fonts.mono.clone();
     let on_toggle = env.on_toggle.clone();
     let key = call.call_id.clone();
@@ -1004,8 +1178,12 @@ fn tool_row(
             .flex()
             .items_center()
             .justify_center()
-            .text_color(colour::dim())
-            .opacity(0.8)
+            .text_color(if failed {
+                colour::err_soft()
+            } else {
+                colour::dim()
+            })
+            .opacity(if failed { 0.95 } else { 0.8 })
             .child(icons::icon(icon, 14.))
             .map(|d| show_code(d, expandable, ("tool-icon", index))),
     )
@@ -1089,7 +1267,7 @@ fn tool_row(
             ),
     )
     .child(
-        // `.tool-actions` with `.tool-failure`'s 12 px x.
+        // Trailing status / disclosure indicator.
         div()
             .w(px(20.))
             .min_h(px(24.))
@@ -1097,8 +1275,7 @@ fn tool_row(
             .flex()
             .items_center()
             .justify_center()
-            .opacity(0.72)
-            .when(call.status == ToolStatus::Failed, |d| {
+            .when(failed, |d| {
                 d.child(
                     div()
                         .size(px(16.))
@@ -1108,6 +1285,12 @@ fn tool_row(
                         .text_color(colour::err_soft())
                         .child(icons::icon(Icon::X, 12.)),
                 )
+            })
+            .when(!failed && expandable, |d| {
+                d.text_color(colour::dim())
+                    .opacity(if open { 0.85 } else { 0.55 })
+                    .group_hover("log-step", |s| s.opacity(0.95))
+                    .child(chevron(open, 12.))
             }),
     );
     if call.status == ToolStatus::Failed && !call.detail.is_empty() {
@@ -1137,14 +1320,17 @@ fn tool_row(
 
 // chat (stage four's chat agent): the plan card and the notice line.
 
-/// `PlanCard`: `Tasks` and `<done> of <total>`, then each task with its
-/// mark (a check when done, a ring, a ring with a dot while active).
+/// `PlanCard`: T3 Code `ThreadDetailsTasks` styling — `Tasks` with list icon
+/// and `<done>/<total>` pill, green check for done, bone ring-dot for active,
+/// muted ring for pending.
 fn plan_card(env: &mut RowEnv, tasks: &[(String, String)]) -> AnyElement {
     let done = tasks.iter().filter(|(s, _)| s == "done").count();
+    let all_done = !tasks.is_empty() && done == tasks.len();
     let ui = env.fonts.ui.clone();
-    let mut list = div().flex().flex_col().gap(px(6.));
+    let mut list = div().flex().flex_col().gap(px(5.));
     for (status, text) in tasks {
         let is_done = status == "done";
+        let is_active = status == "active";
         let mark = div()
             .size(px(14.))
             .flex_none()
@@ -1153,26 +1339,29 @@ fn plan_card(env: &mut RowEnv, tasks: &[(String, String)]) -> AnyElement {
             .items_center()
             .justify_center()
             .border(px(1.5))
-            .border_color(if status == "active" {
+            .border_color(if is_active {
                 colour::bone()
+            } else if is_done {
+                colour::done()
             } else {
                 colour::dim()
             })
             .when(is_done, |d| {
-                d.bg(colour::ash())
-                    .border_color(colour::ash())
+                d.bg(colour::done())
                     .text_color(colour::bedrock())
-                    .child(super::icons::icon(super::icons::Icon::Check, 11.))
+                    .child(super::icons::icon(super::icons::Icon::Check, 10.))
             })
-            .when(status == "active", |d| {
+            .when(is_active, |d| {
                 d.child(div().size(px(5.)).rounded_full().bg(colour::bone()))
             });
         let colour_of = if is_done {
             colour::dim()
-        } else {
+        } else if is_active {
             colour::bone()
+        } else {
+            colour::ash()
         };
-        let mut runs = plain_runs(text, &ui, 400., colour_of);
+        let mut runs = plain_runs(text, &ui, if is_active { 500. } else { 400. }, colour_of);
         if is_done {
             runs[0].strikethrough = Some(StrikethroughStyle {
                 thickness: px(1.),
@@ -1185,44 +1374,60 @@ fn plan_card(env: &mut RowEnv, tasks: &[(String, String)]) -> AnyElement {
                 .flex()
                 .items_start()
                 .gap(px(9.))
-                .text_size(px(13.))
-                .line_height(px(13. * 1.45))
-                .child(div().pt(px(2.5)).child(mark))
+                .text_size(px(12.5))
+                .line_height(px(12.5 * 1.45))
+                .child(div().pt(px(2.)).child(mark))
                 .child(div().flex_1().min_w_0().child(leaf)),
         );
     }
     div()
         .my(px(6.))
-        .px(px(14.))
-        .py(px(12.))
+        .px(px(12.))
+        .py(px(10.))
         .max_w(px(560.))
-        .rounded(px(10.))
+        .rounded(px(8.))
         .bg(colour::well())
         .border_1()
         .border_color(colour::line())
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(7.))
         .child(
             div()
                 .flex()
+                .items_center()
                 .justify_between()
                 .text_size(px(12.))
                 .font_weight(FontWeight(500.))
                 .text_color(colour::ash())
-                .child("Tasks")
                 .child(
                     div()
-                        .text_color(colour::dim())
-                        .child(format!("{done} of {}", tasks.len())),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_color(colour::dim())
+                                .child(icons::icon(Icon::ListTodo, 13.)),
+                        )
+                        .child("Tasks"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(if all_done {
+                            colour::done()
+                        } else {
+                            colour::dim()
+                        })
+                        .child(format!("{done}/{}", tasks.len())),
                 ),
         )
         .child(list)
         .into_any_element()
 }
 
-/// `NoticeLine`: a dot in the level's colour (`--dim-text`, `--star` for a
-/// warning, `--redstone` for an error) and the text.
+/// `NoticeLine`: alert icon for warnings/errors, muted dot for info.
 fn notice_line(env: &mut RowEnv, level: &str, text: &str) -> AnyElement {
     let ui = env.fonts.ui.clone();
     let leaf = text_leaf(
@@ -1232,19 +1437,42 @@ fn notice_line(env: &mut RowEnv, level: &str, text: &str) -> AnyElement {
         text,
         plain_runs(text, &ui, 400., colour::ash()),
     );
-    let dot = match level {
-        "warning" => colour::star(),
-        "error" => colour::redstone(),
-        _ => colour::dim(),
+    let marker = match level {
+        "warning" => div()
+            .w(px(20.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(colour::star())
+            .child(icons::icon(Icon::CircleAlert, 13.))
+            .into_any_element(),
+        "error" => div()
+            .w(px(20.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(colour::redstone())
+            .child(icons::icon(Icon::CircleAlert, 13.))
+            .into_any_element(),
+        _ => div()
+            .w(px(20.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(5.)).rounded_full().bg(colour::dim()))
+            .into_any_element(),
     };
     div()
-        .my(px(4.))
+        .my(px(3.))
         .flex()
         .items_center()
         .gap(px(8.))
         .text_size(px(12.5))
         .line_height(px(12.5 * 1.5))
-        .child(div().size(px(6.)).flex_none().rounded_full().bg(dot))
+        .child(marker)
         .child(div().flex_1().min_w_0().child(leaf))
         .into_any_element()
 }

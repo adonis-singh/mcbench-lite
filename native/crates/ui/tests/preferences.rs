@@ -38,6 +38,7 @@ fn full() -> Preferences {
         open_benches: vec!["bench-towers".into()],
         prompts_open: false,
         night: true,
+        viewer_controls: false,
         bench_models: vec![BenchChoice {
             provider: "openai".into(),
             model: "gpt-5.5".into(),
@@ -61,6 +62,7 @@ fn lacking(lacking: &[&str]) -> Preferences {
     for name in lacking {
         match *name {
             "night" => p.night = d.night,
+            "viewerControls" => p.viewer_controls = d.viewer_controls,
             "openBenches" => p.open_benches = d.open_benches.clone(),
             "promptsOpen" => p.prompts_open = d.prompts_open,
             "benchModels" => p.bench_models = d.bench_models.clone(),
@@ -106,14 +108,14 @@ fn every_file_of_the_folder_loads_with_nothing_noted() {
 
 #[test]
 fn the_first_file_lacks_the_folds_the_night_and_bench() {
-    let mut fields = vec!["openBenches", "promptsOpen", "night"];
+    let mut fields = vec!["openBenches", "promptsOpen", "night", "viewerControls"];
     fields.extend(BENCH);
     assert_eq!(read("before-openBenches.json"), (lacking(&fields), vec![]));
 }
 
 #[test]
 fn the_file_with_the_folds_lacks_the_night_and_bench() {
-    let mut fields = vec!["night"];
+    let mut fields = vec!["night", "viewerControls"];
     fields.extend(BENCH);
     assert_eq!(
         read("before-benchModels-and-night.json"),
@@ -123,17 +125,26 @@ fn the_file_with_the_folds_lacks_the_night_and_bench() {
 
 #[test]
 fn the_file_with_the_night_lacks_bench() {
-    assert_eq!(read("before-benchModels.json"), (lacking(&BENCH), vec![]));
+    let mut fields = vec!["viewerControls"];
+    fields.extend(BENCH);
+    assert_eq!(read("before-benchModels.json"), (lacking(&fields), vec![]));
 }
 
 #[test]
 fn the_file_with_bench_lacks_the_night() {
-    assert_eq!(read("before-night.json"), (lacking(&["night"]), vec![]));
+    assert_eq!(
+        read("before-night.json"),
+        (lacking(&["night", "viewerControls"]), vec![])
+    );
 }
 
 #[test]
 fn todays_file_keeps_every_field() {
-    assert_eq!(read("today.json"), (full(), vec![]));
+    assert_eq!(read("today.json"), (lacking(&["viewerControls"]), vec![]));
+    assert_eq!(
+        Preferences::from_text_noting(&full().to_text()),
+        Ok((full(), vec![]))
+    );
 }
 
 #[test]

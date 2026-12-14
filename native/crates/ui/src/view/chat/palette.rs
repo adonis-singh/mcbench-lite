@@ -1,8 +1,8 @@
 //! The palette over the composer (bench agent; `PromptPalette`,
 //! `web/app.js` 1758-1828 and 5587-5728; inventory `components.md` I.5,
-//! `app.md` 6.5): opened by a `/query` typed at the caret (the text after it
-//! filters) or by the prompts button (`Insert a saved prompt`, with its own
-//! field `Search prompts`). Its list holds the sections `Favorites`,
+//! `app.md` 6.5): opened by the prompts button (`Insert a saved prompt`,
+//! with its own field `Search prompts`; slash agent: `/` opens the CLI's
+//! menu instead, `super::slash`). Its list holds the sections `Favorites`,
 //! `Recent`, `All` (labelled only when there is more than one), each row a
 //! prompt's title with its `Added by` mark and file count, `Edit <title>`
 //! and its star; the preview on the right shows the highlighted prompt. Up
@@ -10,9 +10,9 @@
 //! `Save message as prompt` saves the composer as a new prompt. A library
 //! that failed to load says `Prompts failed to load.` with `Try again`.
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use crate::view::input::{Input, InputEvent, InputState};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::ChatPane;
 use crate::LibraryPrompt;
@@ -29,27 +29,8 @@ pub struct PaletteState {
     pub query: String,
     /// The highlighted row in the flattened sections.
     pub index: usize,
-    /// The `/query` that opened it (its byte range), none from the button.
-    pub slash: Option<std::ops::Range<usize>>,
-    /// Opened by the button: its own search field.
-    pub search: Option<Entity<InputState>>,
-}
-
-/// The `/query` just before a collapsed caret, at the text's start or after
-/// whitespace, with no whitespace or `/` in the query (`slashAtCaret`): its
-/// range (from the slash) and the query.
-pub fn slash_at(text: &str, caret: usize) -> Option<(std::ops::Range<usize>, String)> {
-    let before = text.get(..caret)?;
-    let slash = before.rfind('/')?;
-    let query = &before[slash + 1..];
-    if query.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let lead = before[..slash].chars().next_back();
-    if lead.is_some_and(|c| !c.is_whitespace()) {
-        return None;
-    }
-    Some((slash..caret, query.to_string()))
+    /// Its own search field.
+    pub search: Entity<InputState>,
 }
 
 impl ChatPane {
@@ -57,39 +38,9 @@ impl ChatPane {
         Library::installed(cx)
     }
 
-    /// The composer changed: a `/query` at the caret opens or updates the
-    /// palette; moving off it closes a palette a slash opened.
-    pub(crate) fn palette_follow(&mut self, cx: &mut Context<Self>) {
-        let (text, at) = {
-            let c = self.composer.read(cx);
-            (c.value().to_string(), c.selected_range())
-        };
-        let found = (at.start == at.end)
-            .then(|| slash_at(&text, at.end))
-            .flatten();
-        match (&mut self.palette, found) {
-            (Some(p), Some((range, query))) if p.search.is_none() => {
-                p.query = query;
-                p.slash = Some(range);
-                p.index = 0;
-            }
-            (None, Some((range, query))) => {
-                self.palette = Some(PaletteState {
-                    query,
-                    index: 0,
-                    slash: Some(range),
-                    search: None,
-                })
-            }
-            (Some(p), None) if p.slash.is_some() => self.palette = None,
-            _ => {}
-        }
-        cx.notify();
-    }
-
     /// The prompts button: the palette with its search, or closed.
     pub(crate) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.as_ref().is_some_and(|p| p.search.is_some()) {
+        if self.palette.is_some() {
             self.palette = None;
             self.composer.update(cx, |c, cx| c.focus(window, cx));
             return cx.notify();
@@ -110,11 +61,12 @@ impl ChatPane {
         );
         self.palette_sub = Some(sub);
         search.update(cx, |s, cx| s.focus(window, cx));
+        // slash agent: the `/` menu closes while the palette is open.
+        self.slash.triggers.reset();
         self.palette = Some(PaletteState {
             query: String::new(),
             index: 0,
-            slash: None,
-            search: Some(search),
+            search,
         });
         if let Some(library) = self.library(cx) {
             library.update(cx, |l, cx| l.load(cx));
@@ -183,21 +135,16 @@ impl ChatPane {
         }
     }
 
-    /// Inserts a prompt in place of the `/query` that summoned it, or at
-    /// the caret; its `usedAt` is now; the palette closes.
+    /// Inserts a prompt at the caret; its `usedAt` is now; the palette
+    /// closes.
     pub(crate) fn insert_from_palette(
         &mut self,
         prompt: &LibraryPrompt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let slash = self.palette.as_ref().and_then(|p| p.slash.clone());
         self.palette = None;
         self.palette_sub = None;
-        if let Some(range) = slash {
-            self.composer
-                .update(cx, |c, cx| c.set_selected_range(range, cx));
-        }
         self.log(
             "inserted prompt",
             serde_json::json!({ "prompt": prompt.id }),
@@ -267,7 +214,7 @@ impl ChatPane {
             .flex_col()
             .p(px(6.));
         // `.pp-search`: the prompts button's search over the list.
-        let search_bar = search.as_ref().map(|search| {
+        let search_bar = {
             div()
                 .flex_none()
                 .h(px(42.))
@@ -288,13 +235,13 @@ impl ChatPane {
                             }
                         }))
                         .child(
-                            Input::new(search)
+                            Input::new(&search)
                                 .aria_label("Search prompts")
                                 .appearance(false)
                                 .text_size(px(13.)),
                         ),
                 )
-        });
+        };
         if flat.is_empty() {
             let text = if failed {
                 "Prompts failed to load."
@@ -640,7 +587,7 @@ impl ChatPane {
                         .h_full()
                         .flex()
                         .flex_col()
-                        .children(search_bar)
+                        .child(search_bar)
                         .child(rows)
                         .children(foot),
                 )
@@ -721,18 +668,4 @@ fn row_action(
         });
     }
     d
-}
-
-#[cfg(test)]
-mod tests {
-    use super::slash_at;
-
-    #[test]
-    fn a_slash_at_the_caret_after_a_space_or_at_the_start_opens_the_palette() {
-        assert_eq!(slash_at("/cas", 4), Some((0..4, "cas".into())));
-        assert_eq!(slash_at("a /", 3), Some((2..3, String::new())));
-        assert_eq!(slash_at("a/b", 3), None, "inside a word");
-        assert_eq!(slash_at("/a b", 4), None, "a space ends the query");
-        assert_eq!(slash_at("/a/b", 4), None);
-    }
 }

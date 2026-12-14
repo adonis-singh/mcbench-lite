@@ -65,7 +65,7 @@ struct StopState {
 #[derive(Clone)]
 pub(crate) struct JsonLinesRun {
     stop: Arc<Mutex<StopState>>,
-    input: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    input: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
 }
 
 impl JsonLinesRun {
@@ -77,9 +77,14 @@ impl JsonLinesRun {
 
     /// Writes to the process's stdin (`keepOpen`).
     pub(crate) fn write(&self, bytes: Vec<u8>) {
-        if let Some(input) = &self.input {
+        if let Some(input) = &*self.input.lock().unwrap() {
             let _ = input.send(bytes);
         }
+    }
+
+    /// Closes the process's stdin once what was written has gone.
+    pub(crate) fn end_input(&self) {
+        self.input.lock().unwrap().take();
     }
 }
 
@@ -256,7 +261,7 @@ pub(crate) fn run_json_lines(
             tokio::spawn(async move { done(Err(message)) });
             return Ok(JsonLinesRun {
                 stop: shared,
-                input: None,
+                input: Arc::default(),
             });
         }
     };
@@ -314,7 +319,7 @@ pub(crate) fn run_json_lines(
             if failure.is_some() || blank(&line) {
                 return;
             }
-            let result = crate::api::v8json::parse(&line).and_then(&mut on_line);
+            let result = mcbench_json::parse(&line).and_then(&mut on_line);
             if let Err(error) = result {
                 *failure = Some(error);
                 stop(&stopper);
@@ -387,6 +392,6 @@ pub(crate) fn run_json_lines(
     });
     Ok(JsonLinesRun {
         stop: shared,
-        input: writer_input,
+        input: Arc::new(Mutex::new(writer_input)),
     })
 }

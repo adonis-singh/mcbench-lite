@@ -1,9 +1,8 @@
 //! The pane's frame path (the seam's "The frame handle"): the one view that
 //! paints the renderer's frames. Its paint takes the newest frame from the
 //! [`LivePane`] (latest wins; taking lets the next draw start), drops a
-//! frame of another view without uploading it, turns the frame's BGRA rows
-//! into what GPUI paints ([`upload`], the one function that reads a
-//! frame's pixels), releases the previous image, and draws the newest one
+//! frame of another view, samples the renderer’s GPU surface or uploads
+//! stock BGRA rows, releases the previous image, and draws the newest one
 //! at the pane's height's scale, centred, on black. Its prepaint tells the
 //! pane its physical size and scale at every layout change. The waker only
 //! notifies this view, so a frame repaints the picture and nothing else;
@@ -14,15 +13,73 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::state::live;
 use crate::{CameraState, Frame, LivePane, PaneSize, TimeOfDay, ViewKey};
 
-/// The newest frame painted: its image and what it showed.
+#[cfg(target_os = "linux")]
+fn atlas(window: &Window) -> &gpui_wgpu::WgpuAtlas {
+    (window.sprite_atlas() as &dyn std::any::Any)
+        .downcast_ref()
+        .expect("Linux windows use the wgpu atlas")
+}
+
+/// The hardware device already selected for the window. Keep CPU rendering
+/// and adapters without the scene's required features on the stock path.
+#[cfg(target_os = "linux")]
+pub(crate) fn window_gpu(window: &Window) -> Option<mcbench_render::live::WindowGpu> {
+    use gpui_wgpu::wgpu;
+    if std::env::var_os("MCBENCH_STOCK_VIEWER").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    let ctx = atlas(window).context();
+    let info = ctx.adapter.get_info();
+    if info.backend != wgpu::Backend::Vulkan
+        || info.device_type == wgpu::DeviceType::Cpu
+        || !ctx
+            .adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::BASE_VERTEX)
+    {
+        return None;
+    }
+    let errors = ctx.errors().clone();
+    let generation = errors.current_generation();
+    Some(mcbench_render::live::WindowGpu {
+        adapter: ctx.adapter,
+        device: (*ctx.device).clone(),
+        queue: (*ctx.queue).clone(),
+        status: Box::new(move || {
+            let mut observed = generation;
+            (errors.device_lost(), errors.observe_error(&mut observed))
+        }),
+    })
+}
+
+/// What a painted frame displays: either a zero-copy GPU surface or
+/// a CPU-uploaded `RenderImage` (other platforms, software floor, dev mock).
+pub enum FrameGraphic {
+    /// Keep the resolve target leased until the next paint replaces it.
+    #[cfg(target_os = "linux")]
+    Texture {
+        /// Whole-image tile owned by this frame.
+        tile: gpui_wgpu::ImportedTile,
+        /// Prevent reuse while the window can still sample this frame.
+        _texture: Arc<mcbench_render::live::FrameTexture>,
+    },
+    /// A sprite-atlas image uploaded from BGRA bytes.
+    Image(Arc<RenderImage>),
+    /// A zero-copy IOSurface-backed CoreVideo pixel buffer on macOS.
+    #[cfg(target_os = "macos")]
+    Surface(mcbench_render::live::FrameSurfaceBuffer),
+}
+
+/// The newest frame painted: its graphic and what it showed.
 pub struct Shown {
-    /// The image GPUI paints.
-    pub image: Arc<RenderImage>,
+    /// The graphic GPUI paints.
+    pub graphic: FrameGraphic,
     /// The frame's counter (a pick names it).
     pub seq: u64,
     /// Its view.
@@ -37,6 +94,16 @@ pub struct Shown {
     pub camera: CameraState,
     /// Its time of day.
     pub time: TimeOfDay,
+}
+
+const MAX_COST_SAMPLES: usize = 1024;
+
+fn push_cost(values: &mut Vec<Duration>, value: Duration) {
+    if values.len() >= MAX_COST_SAMPLES {
+        let drop = values.len() + 1 - MAX_COST_SAMPLES;
+        values.drain(..drop);
+    }
+    values.push(value);
 }
 
 /// What a paint cost, for the speed runs (`--log`'s `pane` line).
@@ -194,14 +261,12 @@ impl Store {
     }
 }
 
-/// The frame's rows as a GPUI image: the cheapest route GPUI offers for a
-/// buffer that changes every frame, one copy of the rows into an image
-/// buffer (GPUI's [`RenderImage`] is BGRA, the frame's byte order, so the
-/// rows go in unchanged), uploaded to the sprite atlas by the paint that
-/// first draws it.
-pub fn upload(frame: &Frame) -> Arc<RenderImage> {
+/// The frame's rows as a GPUI image: moves the frame's `Bgra8Unorm` buffer
+/// directly into an image buffer (zero copy; GPUI's [`RenderImage`] is BGRA),
+/// uploaded to the sprite atlas by the paint that first draws it.
+pub fn upload(frame: Frame) -> Arc<RenderImage> {
     let [w, h] = frame.size;
-    let buffer = image::RgbaImage::from_raw(w, h, frame.bgra().to_vec())
+    let buffer = image::RgbaImage::from_raw(w, h, frame.into_bgra())
         .expect("a frame's pixels are its width times its height times 4 bytes");
     Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
 }
@@ -255,35 +320,69 @@ impl Render for FrameView {
                         .as_ref()
                         .and_then(|t| t.arrived.lock().expect("the arrival's lock").take());
                     if let Some(arrived) = arrived {
-                        store
-                            .costs
-                            .waits
-                            .push(took.saturating_duration_since(arrived));
+                        push_cost(
+                            &mut store.costs.waits,
+                            took.saturating_duration_since(arrived),
+                        );
                         if let Some(last) = store.costs.last_take {
-                            store
-                                .costs
-                                .renders
-                                .push(arrived.saturating_duration_since(last));
+                            push_cost(
+                                &mut store.costs.renders,
+                                arrived.saturating_duration_since(last),
+                            );
                         }
                     }
                     store.costs.last_take = Some(took);
                 }
                 if let Some(frame) = taken {
                     if store.view.as_ref() == Some(&frame.view) {
-                        let image = upload(&frame);
+                        let seq = frame.seq;
+                        let view = frame.view.clone();
+                        let revision = frame.revision;
+                        let size = frame.size;
+                        let anchors = frame.anchors.clone();
+                        let camera = frame.camera;
+                        let time = frame.time;
+                        #[cfg(target_os = "macos")]
+                        let graphic = if let Some(surface) = frame.surface() {
+                            FrameGraphic::Surface(surface)
+                        } else {
+                            FrameGraphic::Image(upload(frame))
+                        };
+                        #[cfg(target_os = "linux")]
+                        let graphic = if let Some(texture) = frame.texture() {
+                            let Some(tile) =
+                                atlas(window).import_texture(&texture.device, &texture.view)
+                            else {
+                                // A new device owns the window after recovery.
+                                store.costs.dropped += 1;
+                                return;
+                            };
+                            FrameGraphic::Texture {
+                                tile,
+                                _texture: texture.clone(),
+                            }
+                        } else {
+                            FrameGraphic::Image(upload(frame))
+                        };
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                        let graphic = FrameGraphic::Image(upload(frame));
                         let old = store.shown.replace(Shown {
-                            image,
-                            seq: frame.seq,
-                            view: frame.view.clone(),
-                            revision: frame.revision,
-                            size: frame.size,
-                            anchors: frame.anchors.clone(),
-                            camera: frame.camera,
-                            time: frame.time,
+                            graphic,
+                            seq,
+                            view,
+                            revision,
+                            size,
+                            anchors,
+                            camera,
+                            time,
                         });
-                        if let Some(old) = old {
+                        if let Some(Shown {
+                            graphic: FrameGraphic::Image(old_image),
+                            ..
+                        }) = old
+                        {
                             window
-                                .drop_image(old.image)
+                                .drop_image(old_image)
                                 .expect("the sprite atlas lets an image go");
                         }
                         fresh = true;
@@ -305,19 +404,39 @@ impl Render for FrameView {
                         ),
                         size: size(px(w / scale), px(h / scale)),
                     };
-                    window
-                        .paint_image(
-                            bounds,
-                            image_bounds,
-                            Corners::default(),
-                            shown.image.clone(),
-                            0,
-                            false,
-                        )
-                        .expect("the sprite atlas takes the frame");
+                    match &shown.graphic {
+                        #[cfg(target_os = "macos")]
+                        FrameGraphic::Surface(surface) => {
+                            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                window.paint_surface(image_bounds, surface.clone());
+                            });
+                        }
+                        #[cfg(target_os = "linux")]
+                        FrameGraphic::Texture { tile, .. } => {
+                            window.paint_atlas_tile(
+                                bounds,
+                                image_bounds,
+                                Corners::default(),
+                                tile.tile(),
+                                false,
+                            );
+                        }
+                        FrameGraphic::Image(image) => {
+                            window
+                                .paint_image(
+                                    bounds,
+                                    image_bounds,
+                                    Corners::default(),
+                                    image.clone(),
+                                    0,
+                                    false,
+                                )
+                                .expect("the sprite atlas takes the frame");
+                        }
+                    }
                 }
                 if fresh {
-                    store.costs.uploads.push(started.elapsed());
+                    push_cost(&mut store.costs.uploads, started.elapsed());
                     let seq = store.shown.as_ref().map_or(0, |s| s.seq);
                     store.costs.recent.push_back((started, seq));
                     if store.costs.recent.len() > 8 {
@@ -328,10 +447,10 @@ impl Render for FrameView {
                         .as_ref()
                         .and_then(|t| t.since.lock().expect("the input clock").take())
                     {
-                        store
-                            .costs
-                            .input_to_paint
-                            .push(started.saturating_duration_since(since));
+                        push_cost(
+                            &mut store.costs.input_to_paint,
+                            started.saturating_duration_since(since),
+                        );
                     }
                     if let Some(on_frame) = store.on_frame.clone() {
                         cx.defer(move |cx| on_frame(cx));

@@ -4,8 +4,8 @@
 //! (`.conv-text`), a section's fold title (`.side-title`), and the empty
 //! line (`.side-empty`).
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::super::controls::{fonts, tip};
 use super::super::icons::{self, Icon};

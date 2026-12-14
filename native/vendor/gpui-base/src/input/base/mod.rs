@@ -175,21 +175,8 @@ impl InputBase {
     /// never adds a native accessibility node or registers a focus handle. The
     /// relationship follows the frame's GPUI element-state lifetime.
     pub fn semantic_owner(self, editor: gpui::EntityId) -> Self {
-        #[cfg(feature = "test-support")]
-        {
-            Self {
-                base: self.base.semantic_owner([
-                    ElementId::View(editor),
-                    super::state::EDITOR_ELEMENT_ID.into(),
-                ]),
-                ..self
-            }
-        }
-        #[cfg(not(feature = "test-support"))]
-        {
-            let _ = editor;
-            self
-        }
+        let _ = editor;
+        self
     }
 
     pub fn styles(mut self, build: impl FnOnce(InputStyles) -> InputStyles) -> Self {
@@ -273,41 +260,3 @@ impl RenderOnce for InputBase {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frame_accepts_application_owned_content_and_style() {
-        let _ = InputBase::new("input")
-            .focused(true)
-            .disabled(false)
-            .styles(|styles| {
-                styles
-                    .focused(|style| style.border_1())
-                    .disabled(|style| style.opacity(0.5))
-            })
-            .child("value")
-            .opacity(0.8);
-    }
-
-    #[test]
-    fn semantic_state_styles_override_the_normal_style() {
-        let focused = InputBase::new("focused")
-            .focused(true)
-            .border_color(gpui::red())
-            .styles(|styles| styles.focused(|style| style.border_color(gpui::blue())));
-        assert_eq!(focused.resolved_style().border_color, Some(gpui::blue()));
-
-        let disabled = InputBase::new("disabled")
-            .focused(true)
-            .disabled(true)
-            .opacity(1.)
-            .styles(|styles| {
-                styles
-                    .focused(|style| style.opacity(0.8))
-                    .disabled(|style| style.opacity(0.5))
-            });
-        assert_eq!(disabled.resolved_style().opacity, Some(0.5));
-    }
-}

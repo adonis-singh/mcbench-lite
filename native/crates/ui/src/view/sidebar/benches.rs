@@ -14,8 +14,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::super::controls::fonts;
 use super::super::icons::{self, Icon};

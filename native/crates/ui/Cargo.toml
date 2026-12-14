@@ -10,9 +10,11 @@ publish.workspace = true
 [[bin]]
 name = "mcbench-ui-dev"
 path = "src/bin/mcbench-ui-dev/main.rs"
+required-features = ["dev"]
 
 [features]
-real-pane = ["dep:mcbench-draw"]
+dev = []
+real-pane = ["dev", "dep:mcbench-draw"]
 # Test hooks for staging builds (`src/proof.rs`: MCBENCH_UI_PANIC_AFTER_MS).
 # Release scripts must not enable it.
 proof-hooks = []
@@ -28,8 +30,10 @@ serde_json.workspace = true
 # pane agent: the dev binary's real renderer (`--blueprint`), feature
 # `real-pane` only.
 mcbench-draw = { workspace = true, optional = true }
-# GPUI (gpui-pre 0.3.12) and its components, vendored under native/vendor.
-gpui-kit = "=0.10.0"
+# GPUI (gpui-pre 0.3.12) and gpui-base, vendored under native/vendor.
+gpui-pre = "=0.3.12"
+gpui-pre-platform = { version = "=0.3.12", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
+gpui-base = "=0.10.0"
 # Markdown to an mdast tree with GitHub's extensions (tables, strike).
 markdown = "=1.0.0"
 futures = "=0.3.34"
@@ -40,12 +44,12 @@ regex = "=1.13.1"
 # the core: an attached picture redrawn as JPEG (`state::upload`), a copied
 # message's files as data URLs (`state::clipboard`), the local date of the
 # placeholder's seasonal ideas (`state::ideas`).
-image = "=0.25.10"
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 # chat-fix: the redrawn picture's JPEG at 4:2:0, as the page's canvas
 # (libjpeg-turbo) writes it; the version the drawing crate (native/draw)
 # already uses.
 jpeg-encoder = "=0.7.1"
-base64 = "=0.22.1"
+base64.workspace = true
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -55,12 +59,13 @@ libc = "=0.2.191"
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Threading", "Win32_System_Time"] }
 
 [dev-dependencies]
+mcbench-ui = { path = ".", features = ["dev"] }
 accesskit_consumer = "=0.38.0"
 # GPUI's test platform (TestAppContext) for tests/contract.rs.
 gpui-pre = { version = "=0.3.12", features = ["test-support"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# The Linux text system, for the bold picture test (tests/bold.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+# Share the window's wgpu device with the live viewer.
 gpui-pre-wgpu = "=0.3.12"
 
 [lints]

@@ -26,6 +26,9 @@ pub mod controls;
 pub mod lightbox;
 pub mod message;
 pub mod palette;
+// slash agent: the composer's `/` menu of the chosen CLI's commands and
+// skills.
+pub mod slash;
 pub mod transcript;
 
 use std::cell::RefCell;
@@ -33,8 +36,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::input::{InputEvent, TextareaState};
-use gpui_kit::*;
+use crate::view::input::{InputEvent, TextareaState};
+use gpui::*;
 
 use super::markdown::Fonts;
 use super::shell::announce::Announcer;
@@ -139,6 +142,19 @@ pub enum NewRow {
     Made(String),
 }
 
+/// The chat pane's hoisted row handlers and picture path cache so scrolling
+/// allocates zero closures and performs zero synchronous `fs::exists` calls.
+#[derive(Clone)]
+pub(crate) struct RowHandlers {
+    pub(crate) on_link: super::Handler,
+    pub(crate) on_copy: super::Handler,
+    pub(crate) on_image: super::Handler,
+    pub(crate) on_toggle: super::Handler,
+    pub(crate) pictures: super::markdown::Pictures,
+    pub(crate) picture_cache:
+        Rc<RefCell<HashMap<std::path::PathBuf, Result<std::path::PathBuf, String>>>>,
+}
+
 /// The chat pane.
 pub struct ChatPane {
     pub(crate) options: Rc<ChatOptions>,
@@ -162,8 +178,12 @@ pub struct ChatPane {
     pub(crate) copies: u64,
     pub(crate) open_folds: HashSet<String>,
     pub(crate) parsed: Parsed,
-    pub(crate) rows: Vec<Row>,
+    pub(crate) rows: Vec<Rc<Row>>,
+    /// Per-row cached `(block_count, spoken_text)` aligned with `rows`.
+    pub(crate) row_meta: Vec<(usize, String)>,
     pub(crate) leaves: Vec<Vec<Leaf>>,
+    /// Hoisted transcript row handlers (allocated once per `ChatPane`).
+    pub(crate) row_handlers: RowHandlers,
     pub(crate) row_focus: HashMap<String, FocusHandle>,
     pub(crate) current_row: Option<usize>,
     pub(crate) parts: HashMap<String, FocusHandle>,
@@ -243,6 +263,8 @@ pub struct ChatPane {
     pub(crate) narrow: bool,
     pub(crate) palette: Option<palette::PaletteState>,
     pub(crate) palette_sub: Option<Subscription>,
+    // slash agent: the `/` menu, its trigger and the CLI's list.
+    pub(crate) slash: slash::SlashState,
     // par-chat: where the composer's box was last painted, for the
     // palette's outside press (`composerBoxRef.current.contains`).
     pub(crate) composer_box: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
@@ -273,8 +295,6 @@ impl ChatPane {
             window,
             |this: &mut Self, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    // bench agent: a `/query` at the caret.
-                    this.palette_follow(cx);
                     let empty = this.composer.read(cx).value().trim().is_empty();
                     if empty != this.composer_empty {
                         this.composer_empty = empty;
@@ -287,10 +307,10 @@ impl ChatPane {
                 _ => {}
             },
         );
-        let theme = cx.global::<gpui_kit::component::Theme>();
+        let resolved = super::fonts::resolved(cx);
         let fonts = Fonts {
-            ui: theme.font_family.clone(),
-            mono: theme.mono_font_family.clone(),
+            ui: resolved.ui,
+            mono: resolved.data,
         };
         let list = ListState::new(0, ListAlignment::Bottom, px(600.)).keep_neighbours();
         let pane = cx.entity().downgrade();
@@ -332,6 +352,10 @@ impl ChatPane {
                 cx,
             )
         });
+        // slash agent: the `/` menu follows every edit and caret move, and
+        // the chosen model's CLI.
+        let slash_composer = cx.observe(&composer, |this: &mut Self, _, cx| this.slash_follow(cx));
+        let slash_pickers = cx.observe(&pickers, |this: &mut Self, _, cx| this.sync_extras(cx));
         let selections = options.selections.clone();
         let bench_side = bench::BenchSide::new(
             &options.preferences,
@@ -341,6 +365,76 @@ impl ChatPane {
             window,
             cx,
         );
+        let screen = cx.entity().downgrade();
+        let picture_cache: Rc<
+            RefCell<HashMap<std::path::PathBuf, Result<std::path::PathBuf, String>>>,
+        > = Rc::new(RefCell::new(HashMap::new()));
+        let row_handlers = RowHandlers {
+            on_link: {
+                let screen = screen.clone();
+                Rc::new(move |url, _, cx| {
+                    let trimmed = url.trim();
+                    let allowed = trimmed
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                        || trimmed
+                            .get(..8)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+                    if !allowed {
+                        return;
+                    }
+                    let _ = screen.update(cx, |this, cx| {
+                        this.log("link activated", serde_json::json!({ "url": trimmed }));
+                        (this.options.opener)(trimmed, cx);
+                    });
+                })
+            },
+            on_copy: {
+                let screen = screen.clone();
+                Rc::new(move |text, _, cx| {
+                    let _ = screen.update(cx, |this, cx| {
+                        this.log("copied", serde_json::json!({ "text": text }));
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    });
+                })
+            },
+            on_image: {
+                let screen = screen.clone();
+                Rc::new(move |url, window, cx| {
+                    let _ = screen.update(cx, |this, cx| {
+                        this.log("image activated", serde_json::json!({ "url": url }));
+                        let file = crate::state::files::picture(
+                            std::path::Path::new(&url),
+                            &*this.options.core,
+                        );
+                        if let Ok(file) = file {
+                            this.open_lightbox(Picture::File(file), window, cx);
+                        }
+                    });
+                })
+            },
+            on_toggle: {
+                let screen = screen.clone();
+                Rc::new(move |key, _, cx| {
+                    let _ = screen.update(cx, |this, cx| this.toggle(key, cx));
+                })
+            },
+            pictures: {
+                let core = options.core.clone();
+                let cache = picture_cache.clone();
+                Rc::new(move |path| {
+                    if let Some(hit) = cache.borrow().get(path) {
+                        return hit.clone();
+                    }
+                    let resolved = crate::state::files::picture(path, &*core);
+                    cache
+                        .borrow_mut()
+                        .insert(path.to_path_buf(), resolved.clone());
+                    resolved
+                })
+            },
+            picture_cache,
+        };
         let pane = ChatPane {
             options: Rc::new(options),
             open: None,
@@ -355,7 +449,9 @@ impl ChatPane {
             open_folds: HashSet::new(),
             parsed: Parsed::default(),
             rows: Vec::new(),
+            row_meta: Vec::new(),
             leaves: Vec::new(),
+            row_handlers,
             row_focus: HashMap::new(),
             current_row: None,
             parts: HashMap::new(),
@@ -403,6 +499,7 @@ impl ChatPane {
             narrow: false,
             palette: None,
             palette_sub: None,
+            slash: Default::default(),
             composer_box: Default::default(),
             code_scrolls: HashMap::new(),
             new_row: NewRow::None,
@@ -412,6 +509,8 @@ impl ChatPane {
                 subscription,
                 type_ahead,
                 activation,
+                slash_composer,
+                slash_pickers,
                 cx.observe(&composer_for_fields, |this: &mut Self, _, cx| {
                     this.say_field(cx)
                 }),
@@ -711,6 +810,14 @@ impl ChatPane {
                 if ours(&chat, self) {
                     self.joined = Some(chat.clone());
                     self.snapshot_due = true;
+                    if let Some(Item::User { at_ms, .. }) = self
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|i| matches!(i, Item::User { .. }))
+                    {
+                        *at_ms = Some(since);
+                    }
                     let status = match &self.phase {
                         Turn::Reading { status, .. } => status.clone(),
                         _ => None,
@@ -810,6 +917,39 @@ impl ChatPane {
         };
         self.phase = turn::turn_to(&self.phase, Turn::Idle { ended });
         self.ticker = None;
+        // Stamp the live turn's end time so the collapsed "Worked for …"
+        // header shows the exact duration immediately before the stored
+        // transcript reloads.
+        if let Some(start_ms) = ended {
+            let end_ms = now_ms().max(start_ms);
+            if let Some(Item::User { at_ms, .. }) = self
+                .items
+                .iter_mut()
+                .rev()
+                .find(|i| matches!(i, Item::User { .. }))
+                && at_ms.is_none()
+            {
+                *at_ms = Some(start_ms);
+            }
+            for item in self.items.iter_mut().rev() {
+                match item {
+                    Item::Assistant { at_ms, .. } => {
+                        if at_ms.is_none() {
+                            *at_ms = Some(end_ms);
+                        }
+                        break;
+                    }
+                    Item::Tool(call) => {
+                        if call.at_ms.is_none() {
+                            call.at_ms = Some(end_ms);
+                        }
+                        break;
+                    }
+                    Item::User { .. } => break,
+                    _ => {}
+                }
+            }
+        }
         // The natural current message after a turn is its last one (unless
         // a message has focus).
         let focused = self.rows.iter().any(|row| {
@@ -951,9 +1091,9 @@ impl ChatPane {
             .rows
             .iter()
             .zip(&rows)
-            .take_while(|(a, b)| a == b)
+            .take_while(|(a, b)| a.fast_eq(b))
             .count();
-        for row in &rows {
+        for row in &rows[same..] {
             self.row_focus
                 .entry(row.key.clone())
                 .or_insert_with(|| cx.focus_handle());
@@ -977,8 +1117,20 @@ impl ChatPane {
         if pinned {
             self.list.scroll_to_end();
         }
-        self.leaves = rows.iter().map(Row::leaves).collect();
-        self.rows = rows;
+        self.leaves.truncate(same);
+        self.row_meta.truncate(same);
+        self.rows.truncate(same);
+        for row in rows.into_iter().skip(same) {
+            self.leaves.push(row.leaves());
+            let blocks = super::markdown::block_count(&row.pieces);
+            let spoken = if row.live {
+                String::new()
+            } else {
+                super::markdown::spoken_pieces(&row.pieces)
+            };
+            self.row_meta.push((blocks, spoken));
+            self.rows.push(Rc::new(row));
+        }
         if let Some(selection) = self.selection
             && selection.ordered().1.row >= self.rows.len()
         {
@@ -1022,6 +1174,9 @@ impl ChatPane {
         let place = chat.as_ref().and_then(|id| self.own_choice(id, cx));
         self.pickers_pending = chat.is_some() && place.is_none();
         self.pickers.update(cx, |p, cx| p.show_place(place, cx));
+        // slash agent: another chat's list; no menu carried over.
+        self.slash.triggers.reset();
+        self.sync_extras(cx);
         let arriving = self.draft_key();
         let taken = self.drafts.take(&arriving);
         self.put_draft(taken, window, cx);
@@ -1048,7 +1203,12 @@ impl ChatPane {
         self.list.reset(0);
         self.list_count = 0;
         self.rows.clear();
+        self.row_meta.clear();
         self.leaves.clear();
+        self.row_handlers.picture_cache.borrow_mut().clear();
+        self.row_focus.clear();
+        self.parts.clear();
+        self.code_scrolls.clear();
         self.pin_next = true;
         self.sync_placeholder(window, cx);
         if let Some(chat) = chat {
@@ -1076,7 +1236,7 @@ impl ChatPane {
         self.composer.update(cx, |c, cx| {
             let line = c.value().matches('\n').count() as u32;
             c.set_cursor_position(
-                gpui_kit::component::input::Position {
+                crate::view::input::Position {
                     line,
                     character: u32::MAX,
                 },
@@ -1090,6 +1250,8 @@ impl ChatPane {
     /// that chat's.
     pub fn adopt(&mut self, chat: String, cx: &mut Context<Self>) {
         self.open = Some(chat);
+        // slash agent: the made chat's own folder.
+        self.sync_extras(cx);
         cx.notify();
     }
 
@@ -1179,11 +1341,15 @@ impl Render for ChatPane {
         // A row that took focus by any route (a screen reader's Focus action
         // on a row laid out off screen, say) becomes the current message and
         // is scrolled into view this frame.
-        let focused = self.rows.iter().position(|row| {
-            self.row_focus
-                .get(&row.key)
-                .is_some_and(|handle| handle.contains_focused(window, cx))
-        });
+        let focused = if self.transcript_focus.contains_focused(window, cx) {
+            self.rows.iter().position(|row| {
+                self.row_focus
+                    .get(&row.key)
+                    .is_some_and(|handle| handle.contains_focused(window, cx))
+            })
+        } else {
+            None
+        };
         match focused {
             Some(focused) if self.current_row != Some(focused) => {
                 self.current_row = Some(focused);

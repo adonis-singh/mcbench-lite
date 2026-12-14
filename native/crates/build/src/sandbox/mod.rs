@@ -98,8 +98,8 @@ mod tests {
         for piece in [
             "command: '/usr/bin/prlimit',",
             "args: [`--data=${DATA_LIMIT_BYTES}`, '--core=0', '--', '/usr/bin/bwrap',",
-            "'--unshare-user', '--unshare-ipc', '--unshare-pid', '--unshare-net', '--unshare-uts', '--unshare-cgroup',",
-            "'--die-with-parent', '--new-session', '--as-pid-1',",
+            "'--unshare-user', '--disable-userns', '--unshare-ipc', '--unshare-pid', '--unshare-net', '--unshare-uts', '--unshare-cgroup',",
+            "'--die-with-parent', '--new-session', '--as-pid-1', '--cap-drop', 'ALL',",
             "'--ro-bind', '/usr', '/usr',",
             "...['/lib', '/lib64', '/bin', '/sbin', '/etc/ld.so.cache', '/etc/localtime'].flatMap(hostEntry),",
             "'--ro-bind', fs.realpathSync(process.execPath), process.execPath,",

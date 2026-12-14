@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vm-standin.sh <stand-in payload folder> <stand-in installer>
 #
-# On adipc, the first short hold of the Windows VM (about 20 minutes, no build):
+# On linux-host, the first short hold of the Windows VM (about 20 minutes, no build):
 # the base image's inventory, then the stand-in installer for real as the
 # standard user plain (silent install timed, files, install-source, shortcut,
 # HKCU entry; a second install over the first; an install whose new files
@@ -13,7 +13,7 @@
 # stand-in mcbench-build-child, and a version file (the installer's version and
 # a newline), as installer.sh requires.
 #
-# Results go to ~/mcbench-native-scratch/s5/win/results/vm-standin-<time>/.
+# Results go to ~/mcbench-scratch/s5/win/results/vm-standin-<time>/.
 set -euo pipefail
 
 fail() { echo "vm-standin.sh: $*" >&2; exit 1; }

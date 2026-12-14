@@ -585,7 +585,7 @@ function coreProfile(target = rust().host) {
 // a cross build alone: cargo names the crate's functions differently when it
 // is given, and the profiles were recorded without it, so a build for this
 // machine's own target with it matches none of the profile's functions (it
-// ran a fifth slower on adipc).
+// ran a fifth slower on linux-host).
 function coreBuildArgs({ target = rust().host, profile = coreProfile(target) } = {}) {
   return ['build', '--release', '--quiet', ...(target === rust().host ? [] : ['--target', target]), ...(profile ? ['--config', `build.rustflags=['-Cprofile-use=${profile}']`] : [])];
 }

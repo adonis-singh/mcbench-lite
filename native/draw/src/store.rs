@@ -3,18 +3,23 @@
 
 use crate::assets::Assets;
 use crate::blueprint;
-use crate::camera::Camera;
+use crate::camera::{Camera, Visibility};
 use crate::entities::{self, BlockQuad, View};
-use crate::gpu::{Batches, DeviceError, Draws, Failure, Gpu, Ordered, Renderer};
+use crate::gpu::{
+    Batches, DeviceError, Draws, Failure, Gpu, Ordered, Renderer, UnitBatches, UnitDraws,
+};
 use crate::picture::{self, Font, Grid};
-use crate::scene::{Draw, Instance};
+use crate::scene::{
+    Draw, Instance, NightLight, SecHeights, SectionCounts, SectionHashes, UnitQuad, INSTANCE_BYTES,
+    NIGHT_LIGHT_BYTES, UNIT_QUAD_BYTES,
+};
 use mcbench_renderer::world::{Mask, World};
 use serde::Deserialize;
 use serde_json::json;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 
 const EVERYWHERE: Mask = Mask {
     min_x: -30_000_000,
@@ -47,7 +52,7 @@ pub struct Shot {
 }
 
 pub struct Kept {
-    pub blueprint: Vec<u8>,
+    pub blueprint: Arc<Vec<u8>>,
     pub y_offset: i32,
     pub entities: Vec<Value>,
     pub used: u64,
@@ -78,18 +83,406 @@ fn values_bytes(values: &[Value]) -> u64 {
     values.iter().map(|v| value(v) as u64).sum()
 }
 
-// A tile's geometry: its opaque instances' place in the scene's arena (in
-// tile order, so the opaque quads draw in few calls: software rasterisers
-// pay for every draw call over the whole target), its blended ones kept to
-// be ordered with every tile's, and a digest of both (what the tests
-// compare against a fresh load).
-pub struct TileGeom {
-    pub opaque_count: usize,
-    // Each opaque instance's block (scene.rs pack_block), in the arena's order.
+// A GPU sub-allocation inside an arena's storage buffer array.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuSlot {
+    pub buf: usize,
+    pub off: u32,
+    pub len: u32,
+    pub cap: u32,
+    // True for slots allocated from a dynamic pool buffer (returned to the
+    // free-list on release); false for tightly-packed initial load buffers.
+    pub pooled: bool,
+}
+
+// Coalescing free-list + bump sub-allocator for dynamic GPU pool buffers so
+// live edits never explode buffer counts or leak VRAM.
+#[derive(Default, Debug)]
+pub struct PoolAlloc {
+    // Free (buf, off, cap) spans in pooled buffers, sorted & coalesced by (buf, off).
+    free: Vec<(usize, u32, u32)>,
+    // Active bump pool buffer: (buf_idx, used, capacity).
+    bump: Option<(usize, u32, u32)>,
+    last_chunk: u32,
+}
+
+impl PoolAlloc {
+    pub fn free_slot(&mut self, slot: GpuSlot) {
+        if !slot.pooled || slot.cap == 0 {
+            return;
+        }
+        let pos = match self
+            .free
+            .binary_search_by_key(&(slot.buf, slot.off), |&(b, o, _)| (b, o))
+        {
+            Ok(i) | Err(i) => i,
+        };
+        self.free.insert(pos, (slot.buf, slot.off, slot.cap));
+        if pos + 1 < self.free.len() {
+            let (b0, o0, c0) = self.free[pos];
+            let (b1, o1, c1) = self.free[pos + 1];
+            if b0 == b1 && o0 + c0 == o1 {
+                self.free[pos].2 += c1;
+                self.free.remove(pos + 1);
+            }
+        }
+        if pos > 0 {
+            let (b0, o0, c0) = self.free[pos - 1];
+            let (b1, o1, c1) = self.free[pos];
+            if b0 == b1 && o0 + c0 == o1 {
+                self.free[pos - 1].2 += c1;
+                self.free.remove(pos);
+            }
+        }
+    }
+
+    pub fn alloc(
+        &mut self,
+        need: u32,
+        init_chunk: u32,
+        max_chunk: u32,
+        max_per_buffer: u32,
+        make_buf: impl FnOnce(u32) -> usize,
+    ) -> GpuSlot {
+        if need == 0 {
+            return GpuSlot::default();
+        }
+        let want = (need + need / 4 + 8).min(max_per_buffer).max(need);
+        let mut best: Option<(usize, u32)> = None;
+        for (i, &(_, _, c)) in self.free.iter().enumerate() {
+            if c >= need && best.is_none_or(|(_, bc)| c < bc) {
+                best = Some((i, c));
+                if c == need {
+                    break;
+                }
+            }
+        }
+        if let Some((i, c)) = best {
+            let (buf, off, _) = self.free.remove(i);
+            let cap = if c >= want + 32 {
+                self.free.insert(i, (buf, off + want, c - want));
+                want
+            } else {
+                c
+            };
+            return GpuSlot {
+                buf,
+                off,
+                len: need,
+                cap,
+                pooled: true,
+            };
+        }
+        if let Some((buf, used, total)) = self.bump {
+            if used + want <= total {
+                self.bump = Some((buf, used + want, total));
+                return GpuSlot {
+                    buf,
+                    off: used,
+                    len: need,
+                    cap: want,
+                    pooled: true,
+                };
+            }
+            if used + need <= total {
+                let cap = total - used;
+                self.bump = None;
+                return GpuSlot {
+                    buf,
+                    off: used,
+                    len: need,
+                    cap,
+                    pooled: true,
+                };
+            }
+            if total > used {
+                self.free_slot(GpuSlot {
+                    buf,
+                    off: used,
+                    len: 0,
+                    cap: total - used,
+                    pooled: true,
+                });
+            }
+            self.bump = None;
+        }
+        let next_chunk = if self.last_chunk == 0 {
+            init_chunk
+        } else {
+            self.last_chunk.saturating_mul(2).min(max_chunk)
+        };
+        let buf_cap = next_chunk.max(want).min(max_per_buffer);
+        self.last_chunk = buf_cap;
+        let buf = make_buf(buf_cap);
+        if want < buf_cap {
+            self.bump = Some((buf, want, buf_cap));
+        }
+        GpuSlot {
+            buf,
+            off: 0,
+            len: need,
+            cap: want,
+            pooled: true,
+        }
+    }
+
+    pub fn cpu_bytes(&self) -> usize {
+        self.free.capacity() * std::mem::size_of::<(usize, u32, u32)>()
+    }
+}
+
+// Per-section live GPU slots and CPU metadata (parallel to `TileGeom.sections`).
+#[derive(Clone, Debug, Default)]
+pub struct SectionLive {
+    pub sec_id: u32,
+    pub solid: [GpuSlot; 6],
+    pub cutout: [GpuSlot; 6],
+    pub cutout_inner: [GpuSlot; 6],
+    pub opaque: GpuSlot,
+    // Each general opaque instance's block (scene.rs pack_block) in this section.
     pub blocks: Vec<u32>,
+    // Blended quads produced by blocks in this section.
     pub blended: Vec<(crate::scene::BlendedKey, Instance)>,
     pub missing: Vec<String>,
+    pub heights: SecHeights,
+    pub hashes: SectionHashes,
+}
+
+impl SectionLive {
+    fn cpu_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.blocks.capacity() * size_of::<u32>()
+            + self.blended.capacity() * size_of::<(crate::scene::BlendedKey, Instance)>()
+            + self.missing.capacity() * size_of::<String>()
+            + self.missing.iter().map(String::capacity).sum::<usize>()
+            + self.heights.cpu_bytes()
+    }
+}
+
+// A tile's geometry: its compact unit-grid sections (for 6-dir normal-cone +
+// section frustum culling), per-section GPU slots + CPU metadata, and a digest
+// of all of them (what the tests compare against a fresh load).
+pub struct TileGeom {
+    pub solid_count: usize,
+    pub cutout_count: usize,
+    pub opaque_count: usize,
+    pub has_cutout_inner: bool,
+    pub all_cutout_mip2_opaque: bool,
+    pub sections: Vec<SectionCounts>,
+    // Parallel to `sections`: per-section GPU slots, blocks, blended, missing, heights.
+    pub section_data: Vec<SectionLive>,
+    // True while all sections sit contiguously inside the tile's `solid_unit`/
+    // `cutout_unit`/`cutout_inner_unit` tile ranges (enables O(1) whole-tile draws).
+    pub unit_contiguous: bool,
+    // True while all sections sit contiguously inside `arena.ranges[&tile]`.
+    pub opaque_contiguous: bool,
+    // Tight page-coordinate AABB across all unit sections in this tile.
+    pub unit_bounds: [[f32; 3]; 2],
     pub digest: u64,
+    // Exact page-coordinate AABB of general opaque corners for frustum culling.
+    pub opaque_bounds: [[f32; 3]; 2],
+    // Per-tile terrain height surface (opaque + blended front-facing quads).
+    pub heights: crate::scene::ColumnHeights,
+}
+
+impl TileGeom {
+    pub fn blended_count(&self) -> usize {
+        self.section_data.iter().map(|s| s.blended.len()).sum()
+    }
+
+    pub fn recompute_meta(&mut self) {
+        let mut solid_count = 0usize;
+        let mut cutout_count = 0usize;
+        let mut opaque_count = 0usize;
+        let mut has_cutout_inner = false;
+        let mut all_cutout_mip2_opaque = true;
+        let mut unit_bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+        let mut opaque_bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+        for s in &self.sections {
+            for d in 0..6 {
+                solid_count += s.solid_len[d] as usize;
+                cutout_count += s.cutout_len[d] as usize + s.cutout_inner_len[d] as usize;
+                if s.cutout_inner_len[d] > 0 {
+                    has_cutout_inner = true;
+                }
+            }
+            if !s.cutout_mip2_opaque {
+                all_cutout_mip2_opaque = false;
+            }
+            opaque_count += s.opaque_len as usize;
+            for k in 0..3 {
+                unit_bounds[0][k] = unit_bounds[0][k].min(s.aabb_min[k]);
+                unit_bounds[1][k] = unit_bounds[1][k].max(s.aabb_max[k]);
+                opaque_bounds[0][k] = opaque_bounds[0][k].min(s.opaque_bounds[0][k]);
+                opaque_bounds[1][k] = opaque_bounds[1][k].max(s.opaque_bounds[1][k]);
+            }
+        }
+        self.solid_count = solid_count;
+        self.cutout_count = cutout_count;
+        self.opaque_count = opaque_count;
+        self.has_cutout_inner = has_cutout_inner;
+        self.all_cutout_mip2_opaque = all_cutout_mip2_opaque;
+        self.unit_bounds = unit_bounds;
+        self.opaque_bounds = opaque_bounds;
+        self.digest = crate::scene::tile_digest_from_sections(&self.sections);
+    }
+
+    pub fn rebuild_heights(&mut self, (tx, tz): (i32, i32)) {
+        let (ox, oz) = (tx * 32 + 2, tz * 32 + 2);
+        let mut heights = crate::scene::ColumnHeights::default();
+        for (sec, live) in self.sections.iter().zip(self.section_data.iter()) {
+            live.heights.merge_into(ox, oz, sec.at, &mut heights);
+        }
+        heights.compact(ox, oz);
+        self.heights = heights;
+    }
+}
+
+// Append-only table of 16x16x16 section origins (in page coordinates) shared
+// by all UnitQuads in a Scene. Kept across edits so GPU-copied UnitQuads keep
+// valid 18-bit section indices.
+pub struct SectionTable {
+    pub origins: Vec<[f32; 4]>,
+    pub map: HashMap<[i32; 3], u32>,
+    pub buffer: wgpu::Buffer,
+    pub version: u64,
+    uploaded: usize,
+}
+
+impl SectionTable {
+    pub fn new(gpu: &Gpu) -> SectionTable {
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("section origins"),
+            size: 1024,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        SectionTable {
+            origins: Vec::new(),
+            map: HashMap::new(),
+            buffer,
+            version: 1,
+            uploaded: 0,
+        }
+    }
+
+    pub fn intern(&mut self, at: [i32; 3]) -> u32 {
+        if let Some(&idx) = self.map.get(&at) {
+            return idx;
+        }
+        let idx = self.origins.len() as u32;
+        assert!(
+            idx < (1 << 18),
+            "scene section count {idx} exceeds 18-bit UnitQuad section index"
+        );
+        self.origins.push([
+            (at[0] * 16) as f32,
+            (at[1] * 16) as f32,
+            (at[2] * 16) as f32,
+            0.0,
+        ]);
+        self.map.insert(at, idx);
+        idx
+    }
+
+    // Interns each section of a tile, records `sec_id` on `section_data`, and
+    // stamps its 18-bit section index into the low bits of every UnitQuad's `w1`.
+    pub fn stamp_tile(
+        &mut self,
+        sections: &[SectionCounts],
+        section_data: &mut [SectionLive],
+        solid_quads: &mut [Vec<UnitQuad>; 6],
+        cutout_quads: &mut [Vec<UnitQuad>; 6],
+        cutout_inner_quads: &mut [Vec<UnitQuad>; 6],
+    ) {
+        for (s, live) in sections.iter().zip(section_data.iter_mut()) {
+            let idx = self.intern(s.at);
+            live.sec_id = idx;
+            for d in 0..6 {
+                let so = s.solid_off[d] as usize;
+                let sl = s.solid_len[d] as usize;
+                for uq in &mut solid_quads[d][so..so + sl] {
+                    uq.w1 = (uq.w1 & !0x3ffffu32) | idx;
+                }
+                let co = s.cutout_off[d] as usize;
+                let cl = s.cutout_len[d] as usize;
+                for uq in &mut cutout_quads[d][co..co + cl] {
+                    uq.w1 = (uq.w1 & !0x3ffffu32) | idx;
+                }
+                let io = s.cutout_inner_off[d] as usize;
+                let il = s.cutout_inner_len[d] as usize;
+                for uq in &mut cutout_inner_quads[d][io..io + il] {
+                    uq.w1 = (uq.w1 & !0x3ffffu32) | idx;
+                }
+            }
+        }
+    }
+
+    // Interns a single section, stamps its 18-bit section index into the low
+    // bits of every UnitQuad's `w1`, and returns the interned index.
+    pub fn stamp_section(
+        &mut self,
+        at: [i32; 3],
+        solid_quads: &mut [Vec<UnitQuad>; 6],
+        cutout_quads: &mut [Vec<UnitQuad>; 6],
+        cutout_inner_quads: &mut [Vec<UnitQuad>; 6],
+    ) -> u32 {
+        let idx = self.intern(at);
+        for d in 0..6 {
+            for uq in &mut solid_quads[d] {
+                uq.w1 = (uq.w1 & !0x3ffffu32) | idx;
+            }
+            for uq in &mut cutout_quads[d] {
+                uq.w1 = (uq.w1 & !0x3ffffu32) | idx;
+            }
+            for uq in &mut cutout_inner_quads[d] {
+                uq.w1 = (uq.w1 & !0x3ffffu32) | idx;
+            }
+        }
+        idx
+    }
+
+    pub fn sync_gpu(&mut self, gpu: &Gpu) {
+        if self.origins.len() == self.uploaded {
+            return;
+        }
+        let needed = (self.origins.len().max(1) * 16) as u64;
+        if self.buffer.size() < needed {
+            let cap = (needed + needed / 2).max(1024).div_ceil(16) * 16;
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("section origins"),
+                size: cap,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: true,
+            });
+            {
+                let data: &[u8] = bytemuck::cast_slice(&self.origins);
+                let mut view = buffer
+                    .slice(..data.len() as u64)
+                    .get_mapped_range_mut()
+                    .expect("mapped at creation");
+                view.copy_from_slice(data);
+            }
+            buffer.unmap();
+            self.buffer = buffer;
+            self.version += 1;
+            self.uploaded = self.origins.len();
+        } else {
+            let data: &[u8] = bytemuck::cast_slice(&self.origins[self.uploaded..]);
+            gpu.queue
+                .write_buffer(&self.buffer, (self.uploaded * 16) as u64, data);
+            self.uploaded = self.origins.len();
+        }
+    }
+
+    pub fn gpu_bytes(&self) -> u64 {
+        self.buffer.size()
+    }
+
+    pub fn cpu_bytes(&self) -> usize {
+        self.origins.capacity() * std::mem::size_of::<[f32; 4]>()
+            + self.map.capacity() * std::mem::size_of::<([i32; 3], u32)>()
+    }
 }
 
 // At most the bytes a lit world holds (Store::counted): the mesher keeps a
@@ -97,17 +490,7 @@ pub struct TileGeom {
 // most its palette index (2 bytes) and its sky and block light (a byte
 // each; renderer/src/world.rs Section), with small tables beside them.
 pub fn lit_bytes(world: &World) -> u64 {
-    let (min, size) = world.volume();
-    let sections: u64 = (0..3)
-        .map(|k| {
-            if size[k] <= 0 {
-                0
-            } else {
-                ((min[k] + size[k] - 1).div_euclid(16) - min[k].div_euclid(16) + 1) as u64
-            }
-        })
-        .product();
-    sections * 4096 * 4
+    world.memory_bytes()
 }
 
 // What an edit of the world needs: the lit world itself, and by the kept
@@ -116,12 +499,19 @@ pub struct Lit {
     pub world: World,
     pub states: Vec<u32>,
     pub map: Vec<u16>,
+    pub sec_cache: crate::scene::SectionCache,
 }
 
 pub struct Scene {
     // In mesh::tiles' order.
     pub tiles: Vec<(i32, i32)>,
     pub geometry: HashMap<(i32, i32), TileGeom>,
+    pub sections: SectionTable,
+    // Compact 16-byte unit-grid faces split by Solid, Cutout outer, Cutout inner, and 6 directions.
+    pub solid_unit: [UnitArena; 6],
+    pub cutout_unit: [UnitArena; 6],
+    pub cutout_inner_unit: [UnitArena; 6],
+    // Remaining non-unit opaque/cutout instances (slabs, stairs, redstone, etc.).
     pub arena: Arena,
     pub translucent: Option<Translucent>,
     pub solid: Option<Batches>,
@@ -134,23 +524,114 @@ pub struct Scene {
     pub used: u64,
     // The whole world's scene keeps its lit world for edits; a clip's not.
     pub lit: Option<Lit>,
+    // Monotonic version bumped whenever unit-grid slot layouts change (slot
+    // shrunk, freed, moved, or added) so temporal Hi-Z invalidates cached IDs.
+    pub unit_layout_version: u64,
+    // Deferred NightLight GPU updates accumulated while viewing in Day mode
+    // (keyed by `(kind [0=solid,1=cutout,2=cutout_inner], dir, buf, off)`),
+    // coalesced in CPU RAM and flushed in one pass upon entering Night mode.
+    pub dirty_lights: HashMap<(u8, usize, usize, u32), Vec<crate::scene::NightLight>>,
+}
+
+// Reusable scratch buffers for per-frame frustum/normal-cone culling (zero heap
+// allocations across frames).
+#[derive(Default)]
+pub struct CullScratch {
+    raw_solid: [Vec<(i32, usize, u32, u32)>; 6],
+    raw_sfc: [Vec<(i32, usize, u32, u32)>; 6],
+    raw_cutout: [Vec<(i32, usize, u32, u32)>; 6],
+    raw_cutout_inner: [Vec<(i32, usize, u32, u32)>; 6],
+    pub solid_runs: [Vec<(usize, u32, u32)>; 6],
+    pub solid_from_cutout_runs: [Vec<(usize, u32, u32)>; 6],
+    pub cutout_runs: [Vec<(usize, u32, u32)>; 6],
+    pub cutout_inner_runs: [Vec<(usize, u32, u32)>; 6],
+    raw_opaque: Vec<(usize, u32, u32)>,
+    pub opaque_runs: Vec<(usize, u32, u32)>,
+}
+
+fn merge_unit_runs(raw: &mut Vec<(i32, usize, u32, u32)>, out: &mut Vec<(usize, u32, u32)>) {
+    out.clear();
+    if raw.is_empty() {
+        return;
+    }
+    raw.sort_unstable_by_key(|&(band, b, first, _)| (band, b, first));
+    let mut prev_band = i32::MIN;
+    for &(band, b, first, n) in raw.iter() {
+        match out.last_mut() {
+            Some((pb, pfirst, pn))
+                if prev_band == band && *pb == b && *pfirst + *pn == first =>
+            {
+                *pn += n;
+            }
+            _ => {
+                prev_band = band;
+                out.push((b, first, n));
+            }
+        }
+    }
 }
 
 impl Scene {
+    pub fn drop_dirty_light(&mut self, kind: u8, dir: usize, slot: GpuSlot) {
+        if slot.len > 0 {
+            self.dirty_lights.remove(&(kind, dir, slot.buf, slot.off));
+        }
+    }
+
+    pub fn flush_dirty_lights(&mut self, gpu: &Gpu) -> Option<crate::gpu::PendingUpload> {
+        if self.dirty_lights.is_empty() {
+            return None;
+        }
+        let drained: Vec<((u8, usize, usize, u32), Vec<crate::scene::NightLight>)> =
+            self.dirty_lights.drain().collect();
+        let mut writes: Vec<(&wgpu::Buffer, u64, &[u8])> = Vec::with_capacity(drained.len());
+        for ((kind, dir, buf_idx, off), lights) in &drained {
+            if lights.is_empty() {
+                continue;
+            }
+            let arena = match kind {
+                0 => &self.solid_unit[*dir],
+                1 => &self.cutout_unit[*dir],
+                _ => &self.cutout_inner_unit[*dir],
+            };
+            if let Some((_, lbuf, _)) = arena.batches.buffers.get(*buf_idx) {
+                writes.push((
+                    lbuf,
+                    *off as u64 * NIGHT_LIGHT_BYTES as u64,
+                    bytemuck::cast_slice(lights),
+                ));
+            }
+        }
+        crate::gpu::build_pending_upload(gpu, &writes)
+    }
+
+    fn unit_gpu_bytes(&self) -> u64 {
+        self.sections.gpu_bytes()
+            + self.solid_unit.iter().map(UnitArena::bytes).sum::<u64>()
+            + self.cutout_unit.iter().map(UnitArena::bytes).sum::<u64>()
+            + self
+                .cutout_inner_unit
+                .iter()
+                .map(UnitArena::bytes)
+                .sum::<u64>()
+    }
+
     pub fn bytes(&self) -> u64 {
-        self.arena.bytes()
+        self.unit_gpu_bytes()
+            + self.arena.bytes()
             + self.translucent.as_ref().map_or(0, Translucent::bytes)
             + self.solid.as_ref().map_or(0, |s| s.bytes)
     }
 
     // Its quads and their order on the GPU.
     pub fn gpu_bytes(&self) -> u64 {
-        self.arena.bytes()
+        self.unit_gpu_bytes()
+            + self.arena.bytes()
             + self.translucent.as_ref().map_or(0, Translucent::gpu_bytes)
             + self.solid.as_ref().map_or(0, |s| s.bytes)
     }
 
-    // What it keeps on the CPU (Store::counted): its tiles' blocks and
+    // What it keeps on the CPU (Store::counted): its tiles' sections, blocks and
     // blended quads, its translucent quads' order, its entities, its lit
     // world.
     pub fn cpu_bytes(&self) -> u64 {
@@ -159,10 +640,23 @@ impl Scene {
             .geometry
             .values()
             .map(|g| {
-                g.blocks.capacity() * size_of::<u32>()
-                    + g.blended.capacity() * size_of::<(crate::scene::BlendedKey, Instance)>()
-                    + g.missing.capacity() * size_of::<String>()
-                    + g.missing.iter().map(String::capacity).sum::<usize>()
+                g.sections.capacity() * size_of::<SectionCounts>()
+                    + g.section_data.capacity() * size_of::<SectionLive>()
+                    + g.section_data
+                        .iter()
+                        .map(SectionLive::cpu_bytes)
+                        .sum::<usize>()
+                    + g.heights.cpu_bytes()
+            })
+            .sum();
+        let unit_maps: usize = self
+            .solid_unit
+            .iter()
+            .chain(self.cutout_unit.iter())
+            .chain(self.cutout_inner_unit.iter())
+            .map(|a| {
+                a.ranges.capacity() * size_of::<((i32, i32), (usize, u32, u32))>()
+                    + a.pool.cpu_bytes()
             })
             .sum();
         let placed = |list: &Vec<entities::Placed>| {
@@ -174,9 +668,11 @@ impl Scene {
         };
         (self.tiles.capacity() * size_of::<(i32, i32)>()
             + self.geometry.capacity() * size_of::<((i32, i32), TileGeom)>()
+            + self.sections.cpu_bytes()
             + tiles
-            + (self.arena.ranges.capacity() + self.arena.rooms.capacity())
-                * size_of::<((i32, i32), (usize, u32, u32))>()
+            + unit_maps
+            + self.arena.ranges.capacity() * size_of::<((i32, i32), (usize, u32, u32))>()
+            + self.arena.pool.cpu_bytes()
             + placed(&self.sorted.solid)
             + placed(&self.sorted.blended)
             + placed(&self.sorted.facing)) as u64
@@ -184,15 +680,16 @@ impl Scene {
             + values_bytes(&self.entities)
             + self.lit.as_ref().map_or(0, |l| {
                 lit_bytes(&l.world)
-                    + (l.states.capacity() * size_of::<u32>() + l.map.capacity() * size_of::<u16>())
-                        as u64
+                    + (l.states.capacity() * size_of::<u32>()
+                        + l.map.capacity() * size_of::<u16>()
+                        + l.sec_cache.cpu_bytes()) as u64
             })
     }
 
     pub fn quads(&self) -> usize {
         self.geometry
             .values()
-            .map(|g| g.opaque_count + g.blended.len())
+            .map(|g| g.solid_count + g.cutout_count + g.opaque_count + g.blended_count())
             .sum()
     }
 
@@ -200,16 +697,305 @@ impl Scene {
         let mut m: Vec<String> = self
             .geometry
             .values()
-            .flat_map(|g| g.missing.iter().cloned())
+            .flat_map(|g| g.section_data.iter().flat_map(|s| s.missing.iter().cloned()))
             .collect();
         m.sort();
         m.dedup();
         m
     }
 
-    // The opaque block buffers: every tile's opaque quads in tile order.
+    // The general opaque block buffers: every tile's non-unit opaque quads in tile order.
     pub fn block_batches(&self) -> Vec<&Batches> {
         vec![&self.arena.batches]
+    }
+
+    // Frustum-culled general opaque (buffer, first_quad, count) runs into `scratch`,
+    // merged across contiguous visible tiles/sections in the same buffer.
+    pub fn cull_opaque_into(
+        &self,
+        frustum: &crate::camera::Frustum,
+        scratch: &mut CullScratch,
+    ) {
+        scratch.raw_opaque.clear();
+        for at in &self.tiles {
+            let geom = &self.geometry[at];
+            if geom.opaque_count == 0
+                || !frustum.intersects_aabb(geom.opaque_bounds[0], geom.opaque_bounds[1])
+            {
+                continue;
+            }
+            if geom.opaque_contiguous {
+                if let Some(&(b, first, n)) = self.arena.ranges.get(at) {
+                    if n > 0 {
+                        scratch.raw_opaque.push((b, first, n));
+                    }
+                }
+            } else {
+                for (sec, live) in geom.sections.iter().zip(geom.section_data.iter()) {
+                    let s = live.opaque;
+                    if s.len > 0
+                        && frustum.intersects_aabb(sec.opaque_bounds[0], sec.opaque_bounds[1])
+                    {
+                        scratch.raw_opaque.push((s.buf, s.off, s.len));
+                    }
+                }
+            }
+        }
+        scratch.opaque_runs.clear();
+        if scratch.raw_opaque.is_empty() {
+            return;
+        }
+        scratch.raw_opaque.sort_unstable_by_key(|&(b, first, _)| (b, first));
+        for &(b, first, n) in &scratch.raw_opaque {
+            match scratch.opaque_runs.last_mut() {
+                Some((pb, pfirst, pn)) if *pb == b && *pfirst + *pn == first => *pn += n,
+                _ => scratch.opaque_runs.push((b, first, n)),
+            }
+        }
+    }
+
+    // Frustum- and 6-direction normal-cone-culled unit draws into `scratch`,
+    // sorted into coarse front-to-back distance bands (`band_size` blocks) with
+    // contiguous run merging within each band. `eye` is in page coordinates;
+    // `ortho_to_cam` is `Some([view[2], view[6], view[10]])` for orthographic
+    // cameras; `proj_scale` is the pixels-per-block-at-unit-distance scale
+    // (`max(|proj[0]|*w, |proj[5]|*h) * 0.5`) used to skip leaf-to-leaf interior
+    // faces and promote leaf outer faces to the non-discard solid HSR pipeline
+    // when guaranteed at mip >= 2 (<= 3.8 px/block).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cull_unit_into(
+        &self,
+        frustum: &crate::camera::Frustum,
+        eye: [f64; 3],
+        ortho_to_cam: Option<[f64; 3]>,
+        proj_scale: f64,
+        band_size: f64,
+        solid_hsr: bool,
+        scratch: &mut CullScratch,
+    ) {
+        for d in 0..6 {
+            scratch.raw_solid[d].clear();
+            scratch.raw_sfc[d].clear();
+            scratch.raw_cutout[d].clear();
+            scratch.raw_cutout_inner[d].clear();
+        }
+        let inv_band = if band_size.is_finite() {
+            1.0 / band_size.max(1.0)
+        } else {
+            0.0
+        };
+        let band_of = |min: [f32; 3], max: [f32; 3]| -> i32 {
+            if inv_band == 0.0 {
+                return 0;
+            }
+            let cx = (min[0] as f64 + max[0] as f64) * 0.5;
+            let cy = (min[1] as f64 + max[1] as f64) * 0.5;
+            let cz = (min[2] as f64 + max[2] as f64) * 0.5;
+            let d = match ortho_to_cam {
+                Some(tc) => -(cx * tc[0] + cy * tc[1] + cz * tc[2]),
+                None => {
+                    let (dx, dy, dz) = (cx - eye[0], cy - eye[1], cz - eye[2]);
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                }
+            };
+            (d * inv_band).floor() as i32
+        };
+        const MIP2_PX_THRESHOLD: f64 = 3.8;
+        let is_mip2_far = |min: [f32; 3], max: [f32; 3]| -> bool {
+            if !proj_scale.is_finite() {
+                return false;
+            }
+            if ortho_to_cam.is_some() {
+                return proj_scale <= MIP2_PX_THRESHOLD;
+            }
+            let d = dist_to_aabb(eye, min, max);
+            d > 1.5 && proj_scale <= MIP2_PX_THRESHOLD * (d - 1.5)
+        };
+        // Whether ANY part of the AABB could be far enough for mip >= 2.
+        let any_mip2_far = |min: [f32; 3], max: [f32; 3]| -> bool {
+            if !proj_scale.is_finite() {
+                return false;
+            }
+            if ortho_to_cam.is_some() {
+                return proj_scale <= MIP2_PX_THRESHOLD;
+            }
+            let dx = (eye[0] - min[0] as f64)
+                .abs()
+                .max((eye[0] - max[0] as f64).abs());
+            let dy = (eye[1] - min[1] as f64)
+                .abs()
+                .max((eye[1] - max[1] as f64).abs());
+            let dz = (eye[2] - min[2] as f64)
+                .abs()
+                .max((eye[2] - max[2] as f64).abs());
+            let d_max = (dx * dx + dy * dy + dz * dz).sqrt();
+            d_max > 1.5 && proj_scale <= MIP2_PX_THRESHOLD * (d_max - 1.5)
+        };
+        for at in &self.tiles {
+            let geom = &self.geometry[at];
+            if geom.solid_count == 0 && geom.cutout_count == 0 {
+                continue;
+            }
+            let vis = frustum.classify_aabb(geom.unit_bounds[0], geom.unit_bounds[1]);
+            if vis == Visibility::Outside {
+                continue;
+            }
+            let tile_band = band_of(geom.unit_bounds[0], geom.unit_bounds[1]);
+            // On TBDR GPUs with hardware HSR (Apple Silicon), non-discard opaque
+            // passes gain nothing from distance banding, so band 0 lets adjacent
+            // tiles merge into single draw calls. Cutout passes with `discard`
+            // keep front-to-back banding for Early-Z.
+            let solid_band = if solid_hsr { 0 } else { tile_band };
+            let mut dir_vis = [0u8; 6];
+            for (d, dv) in dir_vis.iter_mut().enumerate() {
+                *dv = dir_vis_aabb(d, geom.unit_bounds[0], geom.unit_bounds[1], eye, ortho_to_cam);
+            }
+            let tile_can_promote =
+                geom.cutout_count > 0 && any_mip2_far(geom.unit_bounds[0], geom.unit_bounds[1]);
+            let tile_far =
+                tile_can_promote && is_mip2_far(geom.unit_bounds[0], geom.unit_bounds[1]);
+            let tile_all_far = tile_far && geom.all_cutout_mip2_opaque;
+            let uniform_cutout = !tile_can_promote || tile_all_far;
+            // Whole-tile fast paths run independently for solid vs cutout so one
+            // non-mip2-opaque cutout block never shatters the tile's solid draws.
+            // Keep per-section culling on frustum-intersecting tiles (saving
+            // 2x vertex/tiler load on M3), while merging `dv == 1` tiles inside
+            // the frustum when small enough that hardware backface culling beats
+            // splitting into 16 draws.
+            let mut solid_per_sec_mask = 0u8;
+            let mut cutout_per_sec_mask = 0u8;
+            for (d, &dv) in dir_vis.iter().enumerate() {
+                if dv == 0 {
+                    continue;
+                }
+                if geom.solid_count > 0 {
+                    if geom.unit_contiguous && vis == Visibility::Inside {
+                        if let Some(&(b, first, n)) = self.solid_unit[d].ranges.get(at) {
+                            if n > 0 {
+                                if dv == 2 || n <= 2048 {
+                                    scratch.raw_solid[d].push((solid_band, b, first, n));
+                                } else {
+                                    solid_per_sec_mask |= 1u8 << d;
+                                }
+                            }
+                        }
+                    } else {
+                        solid_per_sec_mask |= 1u8 << d;
+                    }
+                }
+                if geom.cutout_count > 0 {
+                    if geom.unit_contiguous
+                        && vis == Visibility::Inside
+                        && uniform_cutout
+                        && (dv == 2 || tile_all_far)
+                    {
+                        if tile_all_far {
+                            if let Some(&(b, first, n)) = self.cutout_unit[d].ranges.get(at) {
+                                if n > 0 {
+                                    if dv == 2 || n <= 2048 {
+                                        scratch.raw_sfc[d].push((solid_band, b, first, n));
+                                    } else {
+                                        cutout_per_sec_mask |= 1u8 << d;
+                                    }
+                                }
+                            }
+                        } else {
+                            if let Some(&(b, first, n)) = self.cutout_unit[d].ranges.get(at) {
+                                if n > 0 {
+                                    scratch.raw_cutout[d].push((tile_band, b, first, n));
+                                }
+                            }
+                            if !tile_far {
+                                if let Some(&(b, first, n)) =
+                                    self.cutout_inner_unit[d].ranges.get(at)
+                                {
+                                    if n > 0 {
+                                        scratch.raw_cutout_inner[d]
+                                            .push((tile_band, b, first, n));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        cutout_per_sec_mask |= 1u8 << d;
+                    }
+                }
+            }
+            let any_per_sec = solid_per_sec_mask | cutout_per_sec_mask;
+            if any_per_sec == 0 {
+                continue;
+            }
+            for (sec, live) in geom.sections.iter().zip(geom.section_data.iter()) {
+                if vis == Visibility::Intersect
+                    && !frustum.intersects_aabb(sec.aabb_min, sec.aabb_max)
+                {
+                    continue;
+                }
+                let sec_far =
+                    tile_far || (tile_can_promote && is_mip2_far(sec.aabb_min, sec.aabb_max));
+                for d in 0..6 {
+                    if (any_per_sec >> d) & 1 == 0 {
+                        continue;
+                    }
+                    if dir_vis[d] == 1
+                        && dir_vis_aabb(d, sec.aabb_min, sec.aabb_max, eye, ortho_to_cam) == 0
+                    {
+                        continue;
+                    }
+                    if (solid_per_sec_mask >> d) & 1 != 0 {
+                        let s = live.solid[d];
+                        if s.len > 0 {
+                            scratch.raw_solid[d].push((solid_band, s.buf, s.off, s.len));
+                        }
+                    }
+                    if (cutout_per_sec_mask >> d) & 1 != 0 {
+                        let c = live.cutout[d];
+                        if c.len > 0 {
+                            if sec_far && sec.cutout_mip2_opaque {
+                                scratch.raw_sfc[d].push((solid_band, c.buf, c.off, c.len));
+                            } else {
+                                scratch.raw_cutout[d].push((tile_band, c.buf, c.off, c.len));
+                            }
+                        }
+                        if !sec_far {
+                            let ci = live.cutout_inner[d];
+                            if ci.len > 0 {
+                                scratch.raw_cutout_inner[d]
+                                    .push((tile_band, ci.buf, ci.off, ci.len));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for d in 0..6 {
+            merge_unit_runs(&mut scratch.raw_solid[d], &mut scratch.solid_runs[d]);
+            merge_unit_runs(
+                &mut scratch.raw_sfc[d],
+                &mut scratch.solid_from_cutout_runs[d],
+            );
+            merge_unit_runs(&mut scratch.raw_cutout[d], &mut scratch.cutout_runs[d]);
+            merge_unit_runs(
+                &mut scratch.raw_cutout_inner[d],
+                &mut scratch.cutout_inner_runs[d],
+            );
+        }
+    }
+
+    pub fn unit_draws<'a>(&'a self, scratch: &'a CullScratch) -> UnitDraws<'a> {
+        UnitDraws {
+            sections: &self.sections.buffer,
+            sections_version: self.sections.version,
+            solid: std::array::from_fn(|d| &self.solid_unit[d].batches),
+            solid_runs: std::array::from_fn(|d| scratch.solid_runs[d].as_slice()),
+            solid_from_cutout_runs: std::array::from_fn(|d| {
+                scratch.solid_from_cutout_runs[d].as_slice()
+            }),
+            cutout: std::array::from_fn(|d| &self.cutout_unit[d].batches),
+            cutout_runs: std::array::from_fn(|d| scratch.cutout_runs[d].as_slice()),
+            cutout_inner: std::array::from_fn(|d| &self.cutout_inner_unit[d].batches),
+            cutout_inner_runs: std::array::from_fn(|d| scratch.cutout_inner_runs[d].as_slice()),
+        }
     }
 
     // Each tile's digest, in tile order.
@@ -221,41 +1007,173 @@ impl Scene {
     }
 }
 
+#[inline]
+pub fn proj_scale(proj: &crate::camera::Mat4, size: [u32; 2]) -> f64 {
+    (proj[0].abs() * size[0] as f64).max(proj[5].abs() * size[1] as f64) * 0.5
+}
+
+#[inline]
+fn dist_to_aabb(p: [f64; 3], min: [f32; 3], max: [f32; 3]) -> f64 {
+    let dx = (min[0] as f64 - p[0]).max(0.0).max(p[0] - max[0] as f64);
+    let dy = (min[1] as f64 - p[1]).max(0.0).max(p[1] - max[1] as f64);
+    let dz = (min[2] as f64 - p[2]).max(0.0).max(p[2] - max[2] as f64);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+// Normal-cone visibility of cardinal direction `dir` (-Y,+Y,-Z,+Z,-X,+X) over an
+// AABB: 0 = strictly back-facing (cull), 2 = uniformly front-facing, 1 = split.
+#[inline]
+fn dir_vis_aabb(
+    dir: usize,
+    min: [f32; 3],
+    max: [f32; 3],
+    eye: [f64; 3],
+    ortho_to_cam: Option<[f64; 3]>,
+) -> u8 {
+    if let Some(tc) = ortho_to_cam {
+        let visible = match dir {
+            0 => tc[1] < -1e-6,
+            1 => tc[1] > 1e-6,
+            2 => tc[2] < -1e-6,
+            3 => tc[2] > 1e-6,
+            4 => tc[0] < -1e-6,
+            _ => tc[0] > 1e-6,
+        };
+        return if visible { 2 } else { 0 };
+    }
+    match dir {
+        0 => {
+            if eye[1] >= max[1] as f64 {
+                0
+            } else if eye[1] < min[1] as f64 {
+                2
+            } else {
+                1
+            }
+        }
+        1 => {
+            if eye[1] <= min[1] as f64 {
+                0
+            } else if eye[1] > max[1] as f64 {
+                2
+            } else {
+                1
+            }
+        }
+        2 => {
+            if eye[2] >= max[2] as f64 {
+                0
+            } else if eye[2] < min[2] as f64 {
+                2
+            } else {
+                1
+            }
+        }
+        3 => {
+            if eye[2] <= min[2] as f64 {
+                0
+            } else if eye[2] > max[2] as f64 {
+                2
+            } else {
+                1
+            }
+        }
+        4 => {
+            if eye[0] >= max[0] as f64 {
+                0
+            } else if eye[0] < min[0] as f64 {
+                2
+            } else {
+                1
+            }
+        }
+        _ => {
+            if eye[0] <= min[0] as f64 {
+                0
+            } else if eye[0] > max[0] as f64 {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
 // A scene's translucent block quads on the GPU, section after section (in
 // tile order, a tile's sections in their key's order), and what ordering
 // them for a camera needs: each Minecraft section's place, each quad's
 // centroid within its section as Minecraft takes it. A section's quads are
 // in one buffer.
+#[derive(Default)]
+struct TranslucentCache {
+    // Cached octree visit order for the camera's 16x16x16 Minecraft section.
+    cam_section: Option<[i32; 3]>,
+    drawn: Vec<usize>,
+    // Cached last uploaded order: when eye and visible section list match,
+    // `self.order[last_slot]` already holds the exact indices.
+    last_eye: Option<[f64; 3]>,
+    last_slot: usize,
+    last_visible: Vec<usize>,
+    last_runs: Vec<(usize, u32, u32)>,
+    // Reusable scratch buffers to avoid per-frame allocations.
+    visible_scratch: Vec<usize>,
+    order_scratch: Vec<u32>,
+    keys_scratch: Vec<u64>,
+}
+
+const ORDER_RING: usize = 3;
+
 pub struct Translucent {
     pub batches: Batches,
-    order: wgpu::Buffer,
+    order: [wgpu::Buffer; ORDER_RING],
+    ordered_groups: [Mutex<Vec<Option<wgpu::BindGroup>>>; ORDER_RING],
+    cache: Mutex<TranslucentCache>,
     sections: Vec<Section>,
-    // By quad, in section order: (v0 + v2) / 2 relative to its section's
-    // origin, in f32 (MeshData.unpackQuadCentroids).
-    centroids: Vec<[f32; 3]>,
+    // Fast lookup from (tile, Minecraft section) -> index into `sections`.
+    index: HashMap<((i32, i32), [i32; 3]), usize>,
+    pool: PoolAlloc,
     // The page's height offset (its heights are Minecraft's less it), and
     // the overworld's height (the octree's).
     y_offset: i32,
     level: crate::assets::Level,
-    // The live view's layout (per_tile): each tile's buffer.
-    buffers: HashMap<(i32, i32), usize>,
 }
 
 struct Section {
     // Its position (Minecraft's section coordinates) and its tile.
     at: [i32; 3],
     tile: (i32, i32),
-    buffer: usize,
-    // Its first quad's index in its buffer, and in `centroids`.
-    first: u32,
-    start: usize,
-    count: u32,
+    slot: GpuSlot,
+    // By quad in this section: (v0 + v2) / 2 relative to its section's
+    // origin, in f32 (MeshData.unpackQuadCentroids).
+    centroids: Vec<[f32; 3]>,
 }
 
 // Minecraft's default render distance in chunks (Options.renderDistance).
 const RENDER_DISTANCE: i32 = 12;
 
 impl Translucent {
+    pub fn empty(gpu: &Gpu, y_offset: i32, level: crate::assets::Level) -> Translucent {
+        let order = std::array::from_fn(|_| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("translucent order"),
+                size: 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        Translucent {
+            batches: Batches::new(Vec::new(), 0),
+            order,
+            ordered_groups: std::array::from_fn(|_| Mutex::new(Vec::new())),
+            cache: Mutex::new(TranslucentCache::default()),
+            sections: Vec::new(),
+            index: HashMap::new(),
+            pool: PoolAlloc::default(),
+            y_offset,
+            level,
+        }
+    }
+
     pub fn new(
         gpu: &Gpu,
         tiles: &[(i32, i32)],
@@ -264,9 +1182,9 @@ impl Translucent {
         level: crate::assets::Level,
     ) -> Result<Option<Translucent>, DeviceError> {
         let per_buffer = Batches::per_buffer(gpu) as u32;
-        let mut quads: Vec<&Instance> = Vec::new();
+        let mut quads: Vec<Instance> = Vec::new();
         let mut sections: Vec<Section> = Vec::new();
-        let mut centroids: Vec<[f32; 3]> = Vec::new();
+        let mut index: HashMap<((i32, i32), [i32; 3]), usize> = HashMap::new();
         // Each buffer's count of quads.
         let mut counts: Vec<u32> = vec![0];
         // Each tile's blended quads by section, and in a section in the
@@ -274,16 +1192,19 @@ impl Translucent {
         // meshed): the order of its buffer, which the stable sort keeps for
         // quads equally far; with their centroids. Tiles in parallel.
         use rayon::prelude::*;
-        let per_tile: Vec<(Vec<usize>, Vec<[f32; 3]>)> = tiles
+        let per_tile: Vec<(Vec<(crate::scene::BlendedKey, Instance)>, Vec<[f32; 3]>)> = tiles
             .par_iter()
             .map(|at| {
-                let blended = &geometry[at].blended;
-                let mut by_key: Vec<usize> = (0..blended.len()).collect();
-                by_key.sort_by_key(|&i| blended[i].0);
-                let centroids = by_key
+                let geom = &geometry[at];
+                let mut sorted: Vec<(crate::scene::BlendedKey, Instance)> = geom
+                    .section_data
                     .iter()
-                    .map(|&i| {
-                        let (key, q) = &blended[i];
+                    .flat_map(|s| s.blended.iter().copied())
+                    .collect();
+                sorted.sort_by_key(|q| q.0);
+                let centroids = sorted
+                    .iter()
+                    .map(|(key, q)| {
                         // The section's origin at the page's heights.
                         let origin = [key.0[0] * 16, key.0[1] * 16 - y_offset, key.0[2] * 16]
                             .map(|v| v as f32);
@@ -292,30 +1213,35 @@ impl Translucent {
                         [0, 1, 2].map(|k| (v0[k] + v2[k]) / 2.0)
                     })
                     .collect();
-                (by_key, centroids)
+                (sorted, centroids)
             })
             .collect();
-        for (at, (by_key, tile_centroids)) in tiles.iter().zip(per_tile) {
-            let blended = &geometry[at].blended;
+        for (at, (sorted, tile_centroids)) in tiles.iter().zip(per_tile) {
             let mut done = 0;
-            for group in by_key.chunk_by(|&a, &b| blended[a].0 .0 == blended[b].0 .0) {
-                let key = blended[group[0]].0 .0;
+            for group in sorted.chunk_by(|a, b| a.0 .0 == b.0 .0) {
+                let key = group[0].0 .0;
                 let n = group.len() as u32;
                 if counts.last().unwrap() + n > per_buffer && *counts.last().unwrap() > 0 {
                     counts.push(0);
                 }
                 let buffer = counts.len() - 1;
+                let first = counts[buffer];
+                let sec_idx = sections.len();
                 sections.push(Section {
                     at: key,
                     tile: *at,
-                    buffer,
-                    first: counts[buffer],
-                    start: quads.len(),
-                    count: n,
+                    slot: GpuSlot {
+                        buf: buffer,
+                        off: first,
+                        len: n,
+                        cap: n,
+                        pooled: false,
+                    },
+                    centroids: tile_centroids[done..done + group.len()].to_vec(),
                 });
+                index.insert((*at, key), sec_idx);
                 counts[buffer] += n;
-                quads.extend(group.iter().map(|&i| &blended[i].1));
-                centroids.extend_from_slice(&tile_centroids[done..done + group.len()]);
+                quads.extend(group.iter().map(|q| q.1));
                 done += group.len();
             }
         }
@@ -327,166 +1253,212 @@ impl Translucent {
         let mut at = 0;
         for &n in &counts {
             let part = &quads[at..at + n as usize];
-            let size = (part.len() * crate::scene::INSTANCE_BYTES) as u64;
+            let size = (part.len() * INSTANCE_BYTES) as u64;
             let buffer = crate::gpu::quads_buffer(gpu, size, "translucent", &mut |write| {
-                for (k, q) in part.iter().enumerate() {
-                    write(k * crate::scene::INSTANCE_BYTES, bytemuck::bytes_of(*q));
-                }
+                write(0, bytemuck::cast_slice(part));
             });
             bytes += size;
             buffers.push((buffer, n));
             at += n as usize;
-            // Its staging freed before the next is written (the last waited
-            // for with the scene's other uploads).
-            gpu.queue.submit([]);
-            if at < quads.len() {
-                gpu.wait()?;
+            // Its staging freed before the next is written (direct unified
+            // memory buffers use no staging copy; the last is waited for with
+            // the scene's other uploads).
+            if !gpu.direct {
+                gpu.queue.submit([]);
+                if at < quads.len() {
+                    gpu.wait()?;
+                }
             }
         }
-        let order = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("translucent order"),
-            size: (quads.len() * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let order = std::array::from_fn(|_| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("translucent order"),
+                size: (quads.len() * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
         Ok(Some(Translucent {
-            batches: Batches { buffers, bytes },
+            batches: Batches::new(buffers, bytes),
             order,
+            ordered_groups: std::array::from_fn(|_| Mutex::new(Vec::new())),
+            cache: Mutex::new(TranslucentCache::default()),
             sections,
-            centroids,
+            index,
+            pool: PoolAlloc::default(),
             y_offset,
             level,
-            buffers: HashMap::new(),
         }))
     }
 
-    // A tile's translucent quads: (buffer, first quad, count) by section.
-    pub fn tile_runs(&self, at: (i32, i32)) -> Vec<(&wgpu::Buffer, u32, u32)> {
-        self.sections
-            .iter()
-            .filter(|s| s.tile == at)
-            .map(|s| (&self.batches.buffers[s.buffer].0, s.first, s.count))
-            .collect()
-    }
-
-    // The live view's layout: each tile's translucent quads in a buffer of
-    // its own, so a tile meshed again replaces its own quads alone
-    // (replace_tile) and nothing else is uploaded again.
-    pub fn per_tile(
-        gpu: &Gpu,
-        tiles: &[(i32, i32)],
-        geometry: &HashMap<(i32, i32), TileGeom>,
-        y_offset: i32,
-        level: crate::assets::Level,
-    ) -> Translucent {
-        let order = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("translucent order"),
-            size: 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut t = Translucent {
-            batches: Batches {
-                buffers: Vec::new(),
-                bytes: 0,
-            },
-            order,
-            sections: Vec::new(),
-            centroids: Vec::new(),
-            y_offset,
-            level,
-            buffers: HashMap::new(),
-        };
-        for at in tiles {
-            t.replace_tile(gpu, *at, &geometry[at].blended);
+    fn ensure_order(&mut self, gpu: &Gpu) {
+        let total_quads: usize = self.sections.iter().map(|s| s.slot.len as usize).sum();
+        let needed = ((total_quads * 4) as u64).max(4);
+        if self.order[0].size() < needed {
+            let cap = (needed + needed / 2).div_ceil(4) * 4;
+            for i in 0..ORDER_RING {
+                self.order[i] = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("translucent order"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.ordered_groups[i].lock().unwrap().clear();
+            }
+            self.cache.lock().unwrap().last_eye = None;
         }
-        t
     }
 
-    // One tile's translucent quads replaced (none for a tile gone or without
-    // any): its sections and centroids laid out as `new` lays out a tile's,
-    // in its own buffer.
-    pub fn replace_tile(
+    fn alloc_slot(&mut self, gpu: &Gpu, need: u32) -> GpuSlot {
+        let max_per_buffer = Batches::per_buffer(gpu) as u32;
+        let batches = &mut self.batches;
+        self.pool.alloc(need, 4_096, 65_536, max_per_buffer, |cap| {
+            let size = cap as u64 * INSTANCE_BYTES as u64;
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("translucent pool"),
+                size,
+                usage: crate::gpu::quads_usage(gpu),
+                mapped_at_creation: false,
+            });
+            let b = batches.buffers.len();
+            batches.buffers.push((buffer, cap));
+            batches.bytes += size;
+            b
+        })
+    }
+
+    fn remove_section_at(&mut self, idx: usize) {
+        let removed = self.sections.swap_remove(idx);
+        self.index.remove(&(removed.tile, removed.at));
+        if idx < self.sections.len() {
+            let moved = &self.sections[idx];
+            self.index.insert((moved.tile, moved.at), idx);
+        }
+        self.pool.free_slot(removed.slot);
+        let mut cache = self.cache.lock().unwrap();
+        cache.cam_section = None;
+        cache.last_eye = None;
+    }
+
+    // Prepares one `(tile, mc_at)` translucent section update (in place when
+    // it fits, else from the shared pool), returning `(buf_idx, byte_offset,
+    // instances)` to be flushed in the caller's batched write pass.
+    pub fn prepare_section(
+        &mut self,
+        gpu: &Gpu,
+        tile: (i32, i32),
+        mc_at: [i32; 3],
+        blended: &[(crate::scene::BlendedKey, Instance)],
+    ) -> Option<(usize, u64, Vec<Instance>)> {
+        if blended.is_empty() {
+            if let Some(&idx) = self.index.get(&(tile, mc_at)) {
+                self.remove_section_at(idx);
+            }
+            return None;
+        }
+        let mut by_key: Vec<usize> = (0..blended.len()).collect();
+        by_key.sort_by_key(|&i| blended[i].0);
+        let origin = [mc_at[0] * 16, mc_at[1] * 16 - self.y_offset, mc_at[2] * 16].map(|v| v as f32);
+        let mut instances = Vec::with_capacity(by_key.len());
+        let mut centroids = Vec::with_capacity(by_key.len());
+        for &i in &by_key {
+            let q = blended[i].1;
+            let local = |c: usize| [0, 1, 2].map(|k| q.corners[c][k] - origin[k]);
+            let (v0, v2) = (local(0), local(2));
+            centroids.push([0, 1, 2].map(|k| (v0[k] + v2[k]) / 2.0));
+            instances.push(q);
+        }
+        let n = instances.len() as u32;
+        if let Some(&idx) = self.index.get(&(tile, mc_at)) {
+            let old_slot = self.sections[idx].slot;
+            if n <= old_slot.cap {
+                let sec = &mut self.sections[idx];
+                let same_layout = sec.slot.len == n && sec.centroids == centroids;
+                sec.slot.len = n;
+                if !same_layout {
+                    sec.centroids = centroids;
+                    self.cache.lock().unwrap().last_eye = None;
+                }
+                return Some((
+                    old_slot.buf,
+                    old_slot.off as u64 * INSTANCE_BYTES as u64,
+                    instances,
+                ));
+            }
+            self.pool.free_slot(old_slot);
+            let new_slot = self.alloc_slot(gpu, n);
+            let sec = &mut self.sections[idx];
+            sec.slot = new_slot;
+            sec.centroids = centroids;
+            self.cache.lock().unwrap().last_eye = None;
+            self.ensure_order(gpu);
+            return Some((
+                new_slot.buf,
+                new_slot.off as u64 * INSTANCE_BYTES as u64,
+                instances,
+            ));
+        }
+        let slot = self.alloc_slot(gpu, n);
+        let idx = self.sections.len();
+        self.sections.push(Section {
+            at: mc_at,
+            tile,
+            slot,
+            centroids,
+        });
+        self.index.insert((tile, mc_at), idx);
+        {
+            let mut cache = self.cache.lock().unwrap();
+            cache.cam_section = None;
+            cache.last_eye = None;
+        }
+        self.ensure_order(gpu);
+        Some((
+            slot.buf,
+            slot.off as u64 * INSTANCE_BYTES as u64,
+            instances,
+        ))
+    }
+
+    // Prepares all translucent sections of one tile (none for a removed tile),
+    // returning pending `(buf_idx, byte_offset, instances)` writes.
+    pub fn prepare_tile(
         &mut self,
         gpu: &Gpu,
         at: (i32, i32),
         blended: &[(crate::scene::BlendedKey, Instance)],
-    ) {
-        // The tile's sections out, the others' centroids moved up.
-        let mut centroids = Vec::with_capacity(self.centroids.len());
-        let mut sections = Vec::with_capacity(self.sections.len());
-        for mut s in std::mem::take(&mut self.sections) {
-            if s.tile == at {
-                continue;
-            }
-            let start = centroids.len();
-            centroids.extend_from_slice(&self.centroids[s.start..s.start + s.count as usize]);
-            s.start = start;
-            sections.push(s);
-        }
-        self.centroids = centroids;
-        self.sections = sections;
-        if let Some(&b) = self.buffers.get(&at) {
-            self.batches.bytes -= self.batches.buffers[b].0.size();
-            self.batches.buffers[b].1 = 0;
-        }
+    ) -> Vec<(usize, u64, Vec<Instance>)> {
         if blended.is_empty() {
-            return;
+            let mut i = 0;
+            while i < self.sections.len() {
+                if self.sections[i].tile == at {
+                    self.remove_section_at(i);
+                } else {
+                    i += 1;
+                }
+            }
+            return Vec::new();
         }
-        let y_offset = self.y_offset;
-        let mut by_key: Vec<usize> = (0..blended.len()).collect();
-        by_key.sort_by_key(|&i| blended[i].0);
-        let size = (blended.len() * crate::scene::INSTANCE_BYTES) as u64;
-        let buffer = crate::gpu::quads_buffer(gpu, size, "translucent", &mut |write| {
-            for (k, &i) in by_key.iter().enumerate() {
-                write(
-                    k * crate::scene::INSTANCE_BYTES,
-                    bytemuck::bytes_of(&blended[i].1),
-                );
-            }
-        });
-        let b = match self.buffers.get(&at) {
-            Some(&b) => {
-                self.batches.buffers[b] = (buffer, blended.len() as u32);
-                b
-            }
-            None => {
-                self.batches.buffers.push((buffer, blended.len() as u32));
-                self.buffers.insert(at, self.batches.buffers.len() - 1);
-                self.batches.buffers.len() - 1
-            }
-        };
-        self.batches.bytes += size;
-        let mut first = 0u32;
-        for group in by_key.chunk_by(|&a, &b| blended[a].0 .0 == blended[b].0 .0) {
-            let key = blended[group[0]].0 .0;
-            self.sections.push(Section {
-                at: key,
-                tile: at,
-                buffer: b,
-                first,
-                start: self.centroids.len(),
-                count: group.len() as u32,
-            });
-            first += group.len() as u32;
-            let origin = [key[0] * 16, key[1] * 16 - y_offset, key[2] * 16].map(|v| v as f32);
-            for &i in group {
-                let q = &blended[i].1;
-                let local = |c: usize| [0, 1, 2].map(|k| q.corners[c][k] - origin[k]);
-                let (v0, v2) = (local(0), local(2));
-                self.centroids
-                    .push([0, 1, 2].map(|k| (v0[k] + v2[k]) / 2.0));
+        let mut by_sec: HashMap<[i32; 3], Vec<(crate::scene::BlendedKey, Instance)>> =
+            HashMap::new();
+        for &item in blended {
+            by_sec.entry(item.0 .0).or_default().push(item);
+        }
+        let mut i = 0;
+        while i < self.sections.len() {
+            if self.sections[i].tile == at && !by_sec.contains_key(&self.sections[i].at) {
+                self.remove_section_at(i);
+            } else {
+                i += 1;
             }
         }
-        let needed = (self.centroids.len() * 4) as u64;
-        if self.order.size() < needed {
-            self.order = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("translucent order"),
-                size: (needed + needed / 2).div_ceil(4) * 4,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+        let mut writes = Vec::with_capacity(by_sec.len());
+        for (mc_at, quads) in by_sec {
+            if let Some(w) = self.prepare_section(gpu, at, mc_at, &quads) {
+                writes.push(w);
+            }
         }
+        writes
     }
 
     pub fn bytes(&self) -> u64 {
@@ -495,14 +1467,20 @@ impl Translucent {
 
     // Its quads and their order on the GPU.
     pub fn gpu_bytes(&self) -> u64 {
-        self.batches.bytes + self.order.size()
+        self.batches.bytes + self.order.iter().map(wgpu::Buffer::size).sum::<u64>()
     }
 
     // Its sections and centroids on the CPU.
     pub fn cpu_bytes(&self) -> u64 {
-        (self.centroids.capacity() * 12
+        let centroids_bytes: usize = self
+            .sections
+            .iter()
+            .map(|s| s.centroids.capacity() * 12)
+            .sum();
+        (centroids_bytes
             + self.sections.capacity() * std::mem::size_of::<Section>()
-            + self.buffers.capacity() * std::mem::size_of::<((i32, i32), usize)>()) as u64
+            + self.index.capacity() * std::mem::size_of::<(((i32, i32), [i32; 3]), usize)>()
+            + self.pool.cpu_bytes()) as u64
     }
 
     // The quads as Minecraft draws them for a camera at `eye` (the page's
@@ -515,45 +1493,176 @@ impl Translucent {
     // (RenderSection.createVertexSorting): farthest first by the squared
     // distance to each quad's centroid, a stable sort. Written into `order`.
     pub fn ordered(&self, gpu: &Gpu, eye: [f64; 3]) -> Ordered<'_> {
+        self.ordered_in_frustum(gpu, eye, None)
+    }
+
+    // Like `ordered`, optionally frustum-culling 16^3 sections (padded by 1
+    // block on all sides so protruding models are never clipped), caching
+    // octree visits per camera section and reusing the GPU order buffer when
+    // `(eye, visible_sections)` is unchanged (e.g. rotating in place or idle
+    // overlay updates).
+    pub fn ordered_in_frustum(
+        &self,
+        gpu: &Gpu,
+        eye: [f64; 3],
+        frustum: Option<&crate::camera::Frustum>,
+    ) -> Ordered<'_> {
+        self.ordered_in_frustum_slot(gpu, eye, frustum, 0)
+    }
+
+    pub fn ordered_in_frustum_slot(
+        &self,
+        gpu: &Gpu,
+        eye: [f64; 3],
+        frustum: Option<&crate::camera::Frustum>,
+        slot: usize,
+    ) -> Ordered<'_> {
         use rayon::prelude::*;
         let camera = [eye[0], eye[1] + self.y_offset as f64, eye[2]];
-        let visits = octree_visits(
-            &self.sections.iter().map(|s| s.at).collect::<Vec<_>>(),
-            camera,
-            self.level,
-        );
-        let mut drawn: Vec<usize> = (0..self.sections.len()).collect();
-        drawn.sort_unstable_by(|&a, &b| visits[b].cmp(&visits[a]));
-        let parts: Vec<Vec<u32>> = drawn
-            .par_iter()
-            .map(|&i| {
-                let s = &self.sections[i];
-                let origin = [s.at[0] * 16, s.at[1] * 16, s.at[2] * 16];
-                let local = [0, 1, 2].map(|k| (camera[k] - origin[k] as f64) as f32);
-                sort_quads(local, &self.centroids[s.start..s.start + s.count as usize])
-                    .into_iter()
-                    .map(|k| s.first + k)
-                    .collect()
-            })
-            .collect();
-        let mut order = Vec::with_capacity(self.centroids.len());
-        let mut runs: Vec<(usize, u32, u32)> = Vec::new();
-        for (&i, part) in drawn.iter().zip(&parts) {
-            let s = &self.sections[i];
-            let first = order.len() as u32;
-            order.extend_from_slice(part);
-            match runs.last_mut() {
-                Some((buffer, _, count)) if *buffer == s.buffer => *count += s.count,
-                _ => runs.push((s.buffer, first, s.count)),
+        let cam_section = camera.map(|v| (v.floor() as i32).div_euclid(16));
+        let mut cache = self.cache.lock().unwrap();
+        if cache.cam_section != Some(cam_section) {
+            let section_coords: Vec<[i32; 3]> = self.sections.iter().map(|s| s.at).collect();
+            let visits = octree_visits(&section_coords, camera, self.level);
+            let mut drawn: Vec<usize> = (0..self.sections.len()).collect();
+            drawn.sort_unstable_by(|&a, &b| visits[b].cmp(&visits[a]));
+            cache.cam_section = Some(cam_section);
+            cache.drawn = drawn;
+        }
+        {
+            let TranslucentCache {
+                drawn,
+                visible_scratch,
+                ..
+            } = &mut *cache;
+            visible_scratch.clear();
+            match frustum {
+                Some(f) => {
+                    for &i in drawn.iter() {
+                        let s = &self.sections[i];
+                        let min = [
+                            (s.at[0] * 16) as f32 - 1.0,
+                            (s.at[1] * 16 - self.y_offset) as f32 - 1.0,
+                            (s.at[2] * 16) as f32 - 1.0,
+                        ];
+                        let max = [min[0] + 18.0, min[1] + 18.0, min[2] + 18.0];
+                        if f.intersects_aabb(min, max) {
+                            visible_scratch.push(i);
+                        }
+                    }
+                }
+                None => visible_scratch.extend_from_slice(drawn),
             }
         }
-        gpu.queue
-            .write_buffer(&self.order, 0, bytemuck::cast_slice(&order));
+        let slot = slot % ORDER_RING;
+        if cache.visible_scratch.is_empty() {
+            return Ordered {
+                batches: &self.batches,
+                order: &self.order[slot],
+                groups: &self.ordered_groups[slot],
+                runs: Vec::new(),
+            };
+        }
+        if cache.last_eye == Some(eye) && cache.last_visible == cache.visible_scratch {
+            let s = cache.last_slot;
+            return Ordered {
+                batches: &self.batches,
+                order: &self.order[s],
+                groups: &self.ordered_groups[s],
+                runs: cache.last_runs.clone(),
+            };
+        }
+        let total_quads: usize = cache
+            .visible_scratch
+            .iter()
+            .map(|&i| self.sections[i].slot.len as usize)
+            .sum();
+        let mut runs: Vec<(usize, u32, u32)> = Vec::new();
+        let TranslucentCache {
+            visible_scratch,
+            order_scratch,
+            keys_scratch,
+            ..
+        } = &mut *cache;
+        order_scratch.resize(total_quads, 0);
+        keys_scratch.resize(total_quads, 0);
+        let mut order_rest = &mut order_scratch[..total_quads];
+        let mut keys_rest = &mut keys_scratch[..total_quads];
+        let mut tasks: Vec<(&Section, &mut [u64], &mut [u32])> =
+            Vec::with_capacity(visible_scratch.len());
+        let mut cursor = 0u32;
+        for &i in visible_scratch.iter() {
+            let s = &self.sections[i];
+            let n = s.slot.len as usize;
+            let (order_slice, o_rem) = order_rest.split_at_mut(n);
+            order_rest = o_rem;
+            let (keys_slice, k_rem) = keys_rest.split_at_mut(n);
+            keys_rest = k_rem;
+            if n == 1 {
+                order_slice[0] = s.slot.off;
+            } else {
+                tasks.push((s, keys_slice, order_slice));
+            }
+            match runs.last_mut() {
+                Some((buffer, _, count)) if *buffer == s.slot.buf => *count += s.slot.len,
+                _ => runs.push((s.slot.buf, cursor, s.slot.len)),
+            }
+            cursor += s.slot.len;
+        }
+        let sort_section = |(s, keys, out): (&Section, &mut [u64], &mut [u32])| {
+            let origin = [s.at[0] * 16, s.at[1] * 16, s.at[2] * 16];
+            let local = [0, 1, 2].map(|k| (camera[k] - origin[k] as f64) as f32);
+            sort_quads_into_slice(local, &s.centroids, s.slot.off, keys, out);
+        };
+        if total_quads <= 4096 {
+            tasks.into_iter().for_each(sort_section);
+        } else {
+            tasks.into_par_iter().for_each(sort_section);
+        }
+        gpu.queue.write_buffer(
+            &self.order[slot],
+            0,
+            bytemuck::cast_slice(&order_scratch[..total_quads]),
+        );
+        let c = &mut *cache;
+        c.last_eye = Some(eye);
+        c.last_slot = slot;
+        std::mem::swap(&mut c.last_visible, &mut c.visible_scratch);
+        c.last_runs = runs.clone();
         Ordered {
             batches: &self.batches,
-            order: &self.order,
+            order: &self.order[slot],
+            groups: &self.ordered_groups[slot],
             runs,
         }
+    }
+}
+
+// Bit-exact farthest-first stable sort of a section's quads using packed u64
+// keys: `((!d2.to_bits() as u64) << 32) | (first + k as u32) as u64`.
+// Because `d2 = dx*dx + dy*dy + dz*dz >= +0.0` (IEEE-754 sign bit 0), bitwise
+// complement of `d2.to_bits()` strictly reverses `f32::total_cmp`, while the
+// ascending low 32 bits break ties in exact buffer order with zero auxiliary
+// merge memory.
+#[inline]
+fn sort_quads_into_slice(
+    camera: [f32; 3],
+    centroids: &[[f32; 3]],
+    first: u32,
+    keys: &mut [u64],
+    out: &mut [u32],
+) {
+    let [cx, cy, cz] = camera;
+    for (dst, (k, &[px, py, pz])) in keys.iter_mut().zip(centroids.iter().enumerate()) {
+        let dx = cx - px;
+        let dy = cy - py;
+        let dz = cz - pz;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        *dst = ((!d2.to_bits() as u64) << 32) | (first + k as u32) as u64;
+    }
+    keys.sort_unstable();
+    for (dst, &key) in out.iter_mut().zip(keys.iter()) {
+        *dst = key as u32;
     }
 }
 
@@ -563,17 +1672,10 @@ impl Translucent {
 // farthest first (Floats.compare(d[b], d[a]) in IntArrays.mergeSort: a
 // stable sort, ties in the buffer's order).
 pub fn sort_quads(camera: [f32; 3], centroids: &[[f32; 3]]) -> Vec<u32> {
-    let d2 = |c: &[f32; 3]| {
-        let (dx, dy, dz) = (camera[0] - c[0], camera[1] - c[1], camera[2] - c[2]);
-        dx * dx + dy * dy + dz * dz
-    };
-    let mut quads: Vec<(f32, u32)> = centroids
-        .iter()
-        .enumerate()
-        .map(|(k, c)| (d2(c), k as u32))
-        .collect();
-    quads.sort_by(|a, b| b.0.total_cmp(&a.0));
-    quads.into_iter().map(|(_, k)| k).collect()
+    let mut keys = vec![0u64; centroids.len()];
+    let mut out = vec![0u32; centroids.len()];
+    sort_quads_into_slice(camera, centroids, 0, &mut keys, &mut out);
+    out
 }
 
 // Where Minecraft's octree of sections (Octree, built around the camera's
@@ -659,25 +1761,30 @@ fn axis_shifts(x: i32, y: i32, z: i32) -> [u64; 3] {
     }
 }
 
-fn digest(out: &crate::scene::TileOut) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytemuck::cast_slice::<Instance, u8>(&out.opaque).hash(&mut h);
-    for (key, i) in &out.blended {
-        key.hash(&mut h);
-        bytemuck::bytes_of(i).hash(&mut h);
-    }
-    out.missing.hash(&mut h);
-    h.finish()
-}
-
 pub fn tile_geom(out: &mut crate::scene::TileOut, names: &[String]) -> TileGeom {
-    let digest = digest(out);
-    TileGeom {
-        opaque_count: out.opaque.len(),
-        blocks: std::mem::take(&mut out.blocks),
-        missing: out
-            .missing
+    let solid_count = out.solid_quads.iter().map(Vec::len).sum();
+    let cutout_count = out.cutout_quads.iter().map(Vec::len).sum::<usize>()
+        + out.cutout_inner_quads.iter().map(Vec::len).sum::<usize>();
+    let has_cutout_inner = out
+        .sections
+        .iter()
+        .any(|s| s.cutout_inner_len.iter().any(|&n| n > 0));
+    let all_cutout_mip2_opaque = out.sections.iter().all(|s| s.cutout_mip2_opaque);
+    let sections = std::mem::take(&mut out.sections);
+    let mut section_heights = std::mem::take(&mut out.section_heights);
+    let section_hashes = std::mem::take(&mut out.section_hashes);
+    let blocks_all = std::mem::take(&mut out.blocks);
+    let blended_all = std::mem::take(&mut out.blended);
+    let missing_all = std::mem::take(&mut out.missing);
+    let mut section_data = Vec::with_capacity(sections.len());
+    for (idx, s) in sections.iter().enumerate() {
+        let bo = s.opaque_off as usize;
+        let bl = s.opaque_len as usize;
+        let to = s.blended_off as usize;
+        let tl = s.blended_len as usize;
+        let mo = s.missing_off as usize;
+        let ml = s.missing_len as usize;
+        let missing = missing_all[mo..mo + ml]
             .iter()
             .map(|&m| {
                 names
@@ -685,9 +1792,395 @@ pub fn tile_geom(out: &mut crate::scene::TileOut, names: &[String]) -> TileGeom 
                     .cloned()
                     .unwrap_or_else(|| format!("material {m}"))
             })
-            .collect(),
-        blended: std::mem::take(&mut out.blended),
-        digest,
+            .collect();
+        let heights = section_heights
+            .get_mut(idx)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let hashes = section_hashes.get(idx).copied().unwrap_or_default();
+        section_data.push(SectionLive {
+            sec_id: 0,
+            solid: [GpuSlot::default(); 6],
+            cutout: [GpuSlot::default(); 6],
+            cutout_inner: [GpuSlot::default(); 6],
+            opaque: GpuSlot::default(),
+            blocks: blocks_all[bo..bo + bl].to_vec(),
+            blended: blended_all[to..to + tl].to_vec(),
+            missing,
+            heights,
+            hashes,
+        });
+    }
+    TileGeom {
+        solid_count,
+        cutout_count,
+        opaque_count: out.opaque.len(),
+        has_cutout_inner,
+        all_cutout_mip2_opaque,
+        sections,
+        section_data,
+        unit_contiguous: false,
+        opaque_contiguous: false,
+        unit_bounds: out.unit_bounds,
+        digest: out.digest,
+        opaque_bounds: out.opaque_bounds,
+        heights: std::mem::take(&mut out.heights),
+    }
+}
+
+fn populate_tile_slots(
+    geometry: &mut HashMap<(i32, i32), TileGeom>,
+    solid_unit: &[UnitArena; 6],
+    cutout_unit: &[UnitArena; 6],
+    cutout_inner_unit: &[UnitArena; 6],
+    arena: &Arena,
+) {
+    for (&at, geom) in geometry.iter_mut() {
+        let solid_base: [Option<(usize, u32)>; 6] =
+            std::array::from_fn(|d| solid_unit[d].ranges.get(&at).map(|&(b, f, _)| (b, f)));
+        let cutout_base: [Option<(usize, u32)>; 6] =
+            std::array::from_fn(|d| cutout_unit[d].ranges.get(&at).map(|&(b, f, _)| (b, f)));
+        let cutout_inner_base: [Option<(usize, u32)>; 6] = std::array::from_fn(|d| {
+            cutout_inner_unit[d]
+                .ranges
+                .get(&at)
+                .map(|&(b, f, _)| (b, f))
+        });
+        let opaque_base = arena.ranges.get(&at).map(|&(b, f, _)| (b, f));
+        for (sec, live) in geom.sections.iter().zip(geom.section_data.iter_mut()) {
+            for d in 0..6 {
+                if sec.solid_len[d] > 0 {
+                    let (b, f) = solid_base[d].expect("solid tile range");
+                    live.solid[d] = GpuSlot {
+                        buf: b,
+                        off: f + sec.solid_off[d],
+                        len: sec.solid_len[d],
+                        cap: sec.solid_len[d],
+                        pooled: false,
+                    };
+                }
+                if sec.cutout_len[d] > 0 {
+                    let (b, f) = cutout_base[d].expect("cutout tile range");
+                    live.cutout[d] = GpuSlot {
+                        buf: b,
+                        off: f + sec.cutout_off[d],
+                        len: sec.cutout_len[d],
+                        cap: sec.cutout_len[d],
+                        pooled: false,
+                    };
+                }
+                if sec.cutout_inner_len[d] > 0 {
+                    let (b, f) = cutout_inner_base[d].expect("cutout_inner tile range");
+                    live.cutout_inner[d] = GpuSlot {
+                        buf: b,
+                        off: f + sec.cutout_inner_off[d],
+                        len: sec.cutout_inner_len[d],
+                        cap: sec.cutout_inner_len[d],
+                        pooled: false,
+                    };
+                }
+            }
+            if sec.opaque_len > 0 {
+                let (b, f) = opaque_base.expect("opaque tile range");
+                live.opaque = GpuSlot {
+                    buf: b,
+                    off: f + sec.opaque_off,
+                    len: sec.opaque_len,
+                    cap: sec.opaque_len,
+                    pooled: false,
+                };
+            }
+        }
+        geom.unit_contiguous = true;
+        geom.opaque_contiguous = true;
+    }
+}
+
+// Every tile's compact unit-grid quads for one cardinal direction in bounded
+// buffers of UnitQuads + NightLights.
+pub struct UnitArena {
+    pub batches: UnitBatches,
+    // By tile: (buffer, first_quad, count) for contiguous whole-tile draws.
+    pub ranges: HashMap<(i32, i32), (usize, u32, u32)>,
+    pub pool: PoolAlloc,
+}
+
+impl UnitArena {
+    pub fn empty() -> UnitArena {
+        UnitArena {
+            batches: UnitBatches::new(Vec::new(), 0),
+            ranges: HashMap::new(),
+            pool: PoolAlloc::default(),
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.batches.bytes
+    }
+
+    pub fn free_slot(&mut self, slot: GpuSlot) {
+        self.pool.free_slot(slot);
+    }
+
+    // Reserves or reuses a GPU slot for `n` quads without writing yet; returns
+    // `(new_slot, same_place)` where `same_place` is true when `(buf, off, len)`
+    // are unchanged (so unchanged quad or light substreams can be skipped).
+    pub fn reserve_slot(&mut self, gpu: &Gpu, slot: GpuSlot, n: u32) -> (GpuSlot, bool) {
+        if n == 0 {
+            let same = slot.len == 0;
+            if slot.pooled {
+                self.pool.free_slot(slot);
+                return (GpuSlot::default(), same);
+            }
+            return (GpuSlot { len: 0, ..slot }, same);
+        }
+        if n <= slot.cap {
+            let same = slot.len == n;
+            return (GpuSlot { len: n, ..slot }, same);
+        }
+        self.pool.free_slot(slot);
+        let max_per_buffer = UnitBatches::per_buffer(gpu) as u32;
+        let batches = &mut self.batches;
+        let usage = crate::gpu::quads_usage(gpu);
+        let new_slot = self.pool.alloc(n, 16_384, 262_144, max_per_buffer, |cap| {
+            let qsize = cap as u64 * UNIT_QUAD_BYTES as u64;
+            let lsize = cap as u64 * NIGHT_LIGHT_BYTES as u64;
+            let qbuf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("unit pool quads"),
+                size: qsize,
+                usage,
+                mapped_at_creation: false,
+            });
+            let lbuf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("unit pool lights"),
+                size: lsize,
+                usage,
+                mapped_at_creation: false,
+            });
+            let b = batches.buffers.len();
+            batches.buffers.push((qbuf, lbuf, cap));
+            batches.bytes += qsize + lsize;
+            b
+        });
+        (new_slot, false)
+    }
+}
+
+enum UnitPart {
+    Meshed(Vec<UnitQuad>, Vec<NightLight>),
+    Kept(usize, u32, u32),
+    KeptRuns(Vec<(usize, u32, u32)>, u32),
+}
+
+impl UnitPart {
+    fn count(&self) -> u32 {
+        match self {
+            UnitPart::Meshed(v, _) => v.len() as u32,
+            UnitPart::Kept(_, _, n) | UnitPart::KeptRuns(_, n) => *n,
+        }
+    }
+}
+
+type UnitEditOf = (UnitArena, Vec<usize>);
+
+struct UnitArenaBuilder<'a> {
+    gpu: &'a Gpu,
+    per_buffer: u32,
+    pending: Vec<((i32, i32), UnitPart)>,
+    count: u32,
+    buffers: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    ranges: HashMap<(i32, i32), (usize, u32, u32)>,
+    old: Vec<Option<(wgpu::Buffer, wgpu::Buffer)>>,
+    old_last: Vec<usize>,
+    pushed: usize,
+}
+
+impl<'a> UnitArenaBuilder<'a> {
+    fn new(gpu: &'a Gpu, old: Option<UnitEditOf>) -> UnitArenaBuilder<'a> {
+        let (old, old_last) = match old {
+            None => (Vec::new(), Vec::new()),
+            Some((arena, last)) => (
+                arena
+                    .batches
+                    .buffers
+                    .into_iter()
+                    .map(|(q, l, _)| Some((q, l)))
+                    .collect(),
+                last,
+            ),
+        };
+        UnitArenaBuilder {
+            gpu,
+            per_buffer: UnitBatches::per_buffer(gpu) as u32,
+            pending: Vec::new(),
+            count: 0,
+            buffers: Vec::new(),
+            ranges: HashMap::new(),
+            old,
+            old_last,
+            pushed: 0,
+        }
+    }
+
+    fn push(&mut self, at: (i32, i32), part: UnitPart) -> Result<bool, DeviceError> {
+        let n = part.count();
+        let flushed = self.count + n > self.per_buffer && self.count > 0;
+        if flushed {
+            self.flush(true)?;
+        }
+        if n > 0 {
+            self.pending.push((at, part));
+            self.count += n;
+        }
+        self.pushed += 1;
+        Ok(flushed)
+    }
+
+    fn flush(&mut self, wait: bool) -> Result<(), DeviceError> {
+        let qsize = UNIT_QUAD_BYTES;
+        let lsize = NIGHT_LIGHT_BYTES;
+        let b = self.buffers.len();
+        let mut first = 0u32;
+        let mut copies = Vec::new();
+        for (at, part) in &self.pending {
+            let n = part.count();
+            self.ranges.insert(*at, (b, first, n));
+            match part {
+                UnitPart::Kept(ob, of, _) if n > 0 => {
+                    copies.push((*ob, *of, first, n));
+                }
+                UnitPart::KeptRuns(runs, _) => {
+                    let mut dst = first;
+                    for &(ob, of, rn) in runs {
+                        if rn > 0 {
+                            copies.push((ob, of, dst, rn));
+                            dst += rn;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            first += n;
+        }
+        let had_copies = !copies.is_empty();
+        if self.count > 0 {
+            let pending = &self.pending;
+            let qbytes = self.count as u64 * qsize as u64;
+            let lbytes = self.count as u64 * lsize as u64;
+            let (qbuf, lbuf) = if copies.is_empty() {
+                let qbuf = crate::gpu::quads_buffer(self.gpu, qbytes, "unit quads", &mut |write| {
+                    let mut at = 0usize;
+                    for (_, part) in pending {
+                        if let UnitPart::Meshed(q, _) = part {
+                            if !q.is_empty() {
+                                write(at * qsize, bytemuck::cast_slice(q));
+                            }
+                        }
+                        at += part.count() as usize;
+                    }
+                });
+                let lbuf =
+                    crate::gpu::quads_buffer(self.gpu, lbytes, "unit lights", &mut |write| {
+                        let mut at = 0usize;
+                        for (_, part) in pending {
+                            if let UnitPart::Meshed(_, l) = part {
+                                if !l.is_empty() {
+                                    write(at * lsize, bytemuck::cast_slice(l));
+                                }
+                            }
+                            at += part.count() as usize;
+                        }
+                    });
+                (qbuf, lbuf)
+            } else {
+                let usage = crate::gpu::quads_usage(self.gpu);
+                let qbuf = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("unit quads"),
+                    size: qbytes,
+                    usage,
+                    mapped_at_creation: false,
+                });
+                let lbuf = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("unit lights"),
+                    size: lbytes,
+                    usage,
+                    mapped_at_creation: false,
+                });
+                let mut at = 0u64;
+                for (_, part) in pending {
+                    if let UnitPart::Meshed(q, l) = part {
+                        if !q.is_empty() {
+                            self.gpu.queue.write_buffer(
+                                &qbuf,
+                                at * qsize as u64,
+                                bytemuck::cast_slice(q),
+                            );
+                            self.gpu.queue.write_buffer(
+                                &lbuf,
+                                at * lsize as u64,
+                                bytemuck::cast_slice(l),
+                            );
+                        }
+                    }
+                    at += part.count() as u64;
+                }
+                let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+                for (ob, of, to, n) in copies {
+                    let (from_q, from_l) = self.old[ob]
+                        .as_ref()
+                        .expect("an old buffer is kept until its tiles are copied");
+                    encoder.copy_buffer_to_buffer(
+                        from_q,
+                        of as u64 * qsize as u64,
+                        &qbuf,
+                        to as u64 * qsize as u64,
+                        n as u64 * qsize as u64,
+                    );
+                    encoder.copy_buffer_to_buffer(
+                        from_l,
+                        of as u64 * lsize as u64,
+                        &lbuf,
+                        to as u64 * lsize as u64,
+                        n as u64 * lsize as u64,
+                    );
+                }
+                self.gpu.queue.submit([encoder.finish()]);
+                (qbuf, lbuf)
+            };
+            self.buffers.push((qbuf, lbuf, self.count));
+        }
+        for (ob, last) in self.old_last.iter().enumerate() {
+            if *last < self.pushed {
+                self.old[ob] = None;
+            }
+        }
+        if had_copies || !self.gpu.direct {
+            self.gpu.queue.submit([]);
+            if wait {
+                self.gpu.wait()?;
+            }
+        }
+        self.pending.clear();
+        self.count = 0;
+        Ok(())
+    }
+
+    fn bytes(&self) -> u64 {
+        self.buffers
+            .iter()
+            .map(|(_, _, c)| *c as u64 * (UNIT_QUAD_BYTES + NIGHT_LIGHT_BYTES) as u64)
+            .sum()
+    }
+
+    fn finish(mut self) -> Result<UnitArena, DeviceError> {
+        self.flush(false)?;
+        let bytes = self.bytes();
+        let ranges = std::mem::take(&mut self.ranges);
+        Ok(UnitArena {
+            batches: UnitBatches::new(std::mem::take(&mut self.buffers), bytes),
+            ranges,
+            pool: PoolAlloc::default(),
+        })
     }
 }
 
@@ -695,16 +2188,51 @@ pub fn tile_geom(out: &mut crate::scene::TileOut, names: &[String]) -> TileGeom 
 // after tile in tile order; where each tile's are.
 pub struct Arena {
     pub batches: Batches,
-    // By tile: buffer, first instance, count.
+    // By tile: buffer, first instance, count (for contiguous whole-tile draws).
     pub ranges: HashMap<(i32, i32), (usize, u32, u32)>,
-    // By tile: the instances its place in its buffer holds (the live view
-    // writes a tile meshed again in place when it fits: live/world.rs).
-    pub rooms: HashMap<(i32, i32), u32>,
+    pub pool: PoolAlloc,
 }
 
 impl Arena {
     pub fn bytes(&self) -> u64 {
         self.batches.bytes
+    }
+
+    pub fn free_slot(&mut self, slot: GpuSlot) {
+        self.pool.free_slot(slot);
+    }
+
+    pub fn reserve_slot(&mut self, gpu: &Gpu, slot: GpuSlot, n: u32) -> (GpuSlot, bool) {
+        if n == 0 {
+            let same = slot.len == 0;
+            if slot.pooled {
+                self.pool.free_slot(slot);
+                return (GpuSlot::default(), same);
+            }
+            return (GpuSlot { len: 0, ..slot }, same);
+        }
+        if n <= slot.cap {
+            let same = slot.len == n;
+            return (GpuSlot { len: n, ..slot }, same);
+        }
+        self.pool.free_slot(slot);
+        let max_per_buffer = Batches::per_buffer(gpu) as u32;
+        let batches = &mut self.batches;
+        let usage = crate::gpu::quads_usage(gpu);
+        let new_slot = self.pool.alloc(n, 4_096, 65_536, max_per_buffer, |cap| {
+            let size = cap as u64 * INSTANCE_BYTES as u64;
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("blocks pool"),
+                size,
+                usage,
+                mapped_at_creation: false,
+            });
+            let b = batches.buffers.len();
+            batches.buffers.push((buffer, cap));
+            batches.bytes += size;
+            b
+        });
+        (new_slot, false)
     }
 }
 
@@ -714,13 +2242,14 @@ impl Arena {
 enum Part {
     Meshed(Vec<Instance>),
     Kept(usize, u32, u32),
+    KeptRuns(Vec<(usize, u32, u32)>, u32),
 }
 
 impl Part {
     fn count(&self) -> u32 {
         match self {
             Part::Meshed(v) => v.len() as u32,
-            Part::Kept(_, _, n) => *n,
+            Part::Kept(_, _, n) | Part::KeptRuns(_, n) => *n,
         }
     }
 }
@@ -731,13 +2260,7 @@ impl Part {
 // buffer's size (the tile order and the buffers are those of the whole
 // world laid out at once). Kept tiles are copied on the GPU from `old`, and
 // each of old's buffers is let go once every tile it holds is copied.
-// The arena an edit is made of, the edited world's tiles and the tiles
-// meshed again.
-type EditOf<'b> = (
-    Arena,
-    &'b [(i32, i32)],
-    &'b HashMap<(i32, i32), crate::scene::TileOut>,
-);
+type EditOf = (Arena, Vec<usize>);
 
 struct ArenaBuilder<'a> {
     gpu: &'a Gpu,
@@ -756,23 +2279,15 @@ impl<'a> ArenaBuilder<'a> {
     fn new(gpu: &'a Gpu, old: Option<EditOf>) -> ArenaBuilder<'a> {
         let (old, old_last) = match old {
             None => (Vec::new(), Vec::new()),
-            Some((arena, tiles, changed)) => {
-                let mut last = vec![0; arena.batches.buffers.len()];
-                for (k, t) in tiles.iter().enumerate() {
-                    if !changed.contains_key(t) {
-                        last[arena.ranges[t].0] = k;
-                    }
-                }
-                (
-                    arena
-                        .batches
-                        .buffers
-                        .into_iter()
-                        .map(|(b, _)| Some(b))
-                        .collect(),
-                    last,
-                )
-            }
+            Some((arena, last)) => (
+                arena
+                    .batches
+                    .buffers
+                    .into_iter()
+                    .map(|(b, _)| Some(b))
+                    .collect(),
+                last,
+            ),
         };
         ArenaBuilder {
             gpu,
@@ -795,8 +2310,10 @@ impl<'a> ArenaBuilder<'a> {
         if flushed {
             self.flush(true)?;
         }
-        self.pending.push((at, part));
-        self.count += n;
+        if n > 0 {
+            self.pending.push((at, part));
+            self.count += n;
+        }
         self.pushed += 1;
         Ok(flushed)
     }
@@ -804,20 +2321,31 @@ impl<'a> ArenaBuilder<'a> {
     // The pending tiles into a buffer; with `wait`, the GPU waited for (the
     // upload's staging then freed before the next buffer is meshed).
     fn flush(&mut self, wait: bool) -> Result<(), DeviceError> {
-        let size = crate::scene::INSTANCE_BYTES;
+        let size = INSTANCE_BYTES;
         let b = self.buffers.len();
         let mut first = 0u32;
         let mut copies = Vec::new();
         for (at, part) in &self.pending {
             let n = part.count();
             self.ranges.insert(*at, (b, first, n));
-            if let Part::Kept(ob, of, _) = part {
-                if n > 0 {
+            match part {
+                Part::Kept(ob, of, _) if n > 0 => {
                     copies.push((*ob, *of, first, n));
                 }
+                Part::KeptRuns(runs, _) => {
+                    let mut dst = first;
+                    for &(ob, of, rn) in runs {
+                        if rn > 0 {
+                            copies.push((ob, of, dst, rn));
+                            dst += rn;
+                        }
+                    }
+                }
+                _ => {}
             }
             first += n;
         }
+        let had_copies = !copies.is_empty();
         if self.count > 0 {
             let pending = &self.pending;
             let bytes = self.count as u64 * size as u64;
@@ -840,7 +2368,7 @@ impl<'a> ArenaBuilder<'a> {
                 let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("blocks"),
                     size: bytes,
-                    usage: crate::gpu::QUADS,
+                    usage: crate::gpu::quads_usage(self.gpu),
                     mapped_at_creation: false,
                 });
                 let mut at = 0u64;
@@ -880,10 +2408,14 @@ impl<'a> ArenaBuilder<'a> {
                 self.old[ob] = None;
             }
         }
-        // The upload's staging (and the old buffers) freed once the GPU has the buffer.
-        self.gpu.queue.submit([]);
-        if wait {
-            self.gpu.wait()?;
+        // The upload's staging (and the old buffers) freed once the GPU has
+        // the buffer. Direct unified-memory uploads without GPU copies have no
+        // staging buffer to wait on.
+        if had_copies || !self.gpu.direct {
+            self.gpu.queue.submit([]);
+            if wait {
+                self.gpu.wait()?;
+            }
         }
         self.pending.clear();
         self.count = 0;
@@ -904,17 +2436,13 @@ impl<'a> ArenaBuilder<'a> {
         let bytes = self
             .buffers
             .iter()
-            .map(|(_, c)| *c as u64 * crate::scene::INSTANCE_BYTES as u64)
+            .map(|(_, c)| *c as u64 * INSTANCE_BYTES as u64)
             .sum();
         let ranges = std::mem::take(&mut self.ranges);
-        let rooms = ranges.iter().map(|(&at, &(_, _, n))| (at, n)).collect();
         Ok(Arena {
-            batches: Batches {
-                buffers: std::mem::take(&mut self.buffers),
-                bytes,
-            },
+            batches: Batches::new(std::mem::take(&mut self.buffers), bytes),
             ranges,
-            rooms,
+            pool: PoolAlloc::default(),
         })
     }
 }
@@ -1033,12 +2561,30 @@ pub fn make_scene(
             [c.max[0], c.max[1] + y, c.max[2]],
         )
     });
-    let clipped = blueprint::clip(&kept.blueprint, lifted)?;
-    let (lo, hi) = clipped
-        .bounds
-        .ok_or("Nothing to draw: the world holds no blocks there")?;
-    let world = World::read(&assets.pack, &clipped.bytes, EVERYWHERE)?;
-    drop(clipped.bytes);
+    let (world, (lo, hi), blocks) = match lifted {
+        None => {
+            let scanned = blueprint::scan(&kept.blueprint)?;
+            let bounds = scanned
+                .bounds
+                .ok_or("Nothing to draw: the world holds no blocks there")?;
+            if scanned.normalized {
+                let world = World::read(&assets.pack, &kept.blueprint, EVERYWHERE)?;
+                (world, bounds, scanned.blocks)
+            } else {
+                let clipped = blueprint::clip(&kept.blueprint, None)?;
+                let world = World::read(&assets.pack, &clipped.bytes, EVERYWHERE)?;
+                (world, bounds, clipped.blocks)
+            }
+        }
+        Some(_) => {
+            let clipped = blueprint::clip(&kept.blueprint, lifted)?;
+            let bounds = clipped
+                .bounds
+                .ok_or("Nothing to draw: the world holds no blocks there")?;
+            let world = World::read(&assets.pack, &clipped.bytes, EVERYWHERE)?;
+            (world, bounds, clipped.blocks)
+        }
+    };
     times.read = crate::now_ms() - t0;
     let mut scene = mesh_world(
         assets,
@@ -1048,7 +2594,7 @@ pub fn make_scene(
         &kept.entities,
         clip,
         (lo, hi),
-        clipped.blocks,
+        blocks,
         room,
         &mut times,
     )?;
@@ -1056,7 +2602,12 @@ pub fn make_scene(
     if clip.is_none() {
         let states = blueprint::palette_states(&assets.pack, &kept.blueprint)?;
         let map = (0..states.len() as u16).collect();
-        scene.lit = Some(Lit { world, states, map });
+        scene.lit = Some(Lit {
+            world,
+            states,
+            map,
+            sec_cache: crate::scene::SectionCache::default(),
+        });
     }
     times.total = crate::now_ms() - t0;
     Ok((scene, times))
@@ -1086,8 +2637,15 @@ pub fn mesh_world(
     };
     let tiles = mcbench_renderer::mesh::tiles(world);
     let world_bytes = lit_bytes(world);
-    // Meshing and the upload of its opaque quads, group by group.
+    // Meshing and the upload of unit-grid and general opaque quads, group by group.
     let mut geometry: HashMap<(i32, i32), TileGeom> = HashMap::new();
+    let mut sections = SectionTable::new(gpu);
+    let mut solid_builders: [UnitArenaBuilder; 6] =
+        std::array::from_fn(|_| UnitArenaBuilder::new(gpu, None));
+    let mut cutout_builders: [UnitArenaBuilder; 6] =
+        std::array::from_fn(|_| UnitArenaBuilder::new(gpu, None));
+    let mut cutout_inner_builders: [UnitArenaBuilder; 6] =
+        std::array::from_fn(|_| UnitArenaBuilder::new(gpu, None));
     let mut builder = ArenaBuilder::new(gpu, None);
     let mut upload = 0.0;
     // What waits on the CPU: the tiles being meshed and a few ahead
@@ -1099,10 +2657,51 @@ pub fn mesh_world(
         &tiles,
         &mut |at, mut out| -> Result<(), Failure> {
             let u = crate::now_ms();
-            geometry.insert(at, tile_geom(&mut out, &assets.names));
-            if builder.push(at, Part::Meshed(out.opaque))? {
+            let mut geom = tile_geom(&mut out, &assets.names);
+            sections.stamp_tile(
+                &geom.sections,
+                &mut geom.section_data,
+                &mut out.solid_quads,
+                &mut out.cutout_quads,
+                &mut out.cutout_inner_quads,
+            );
+            geometry.insert(at, geom);
+            let mut flushed = false;
+            for (d, (q, l)) in out
+                .solid_quads
+                .into_iter()
+                .zip(out.solid_lights)
+                .enumerate()
+            {
+                flushed |= solid_builders[d].push(at, UnitPart::Meshed(q, l))?;
+            }
+            for (d, (q, l)) in out
+                .cutout_quads
+                .into_iter()
+                .zip(out.cutout_lights)
+                .enumerate()
+            {
+                flushed |= cutout_builders[d].push(at, UnitPart::Meshed(q, l))?;
+            }
+            for (d, (q, l)) in out
+                .cutout_inner_quads
+                .into_iter()
+                .zip(out.cutout_inner_lights)
+                .enumerate()
+            {
+                flushed |= cutout_inner_builders[d].push(at, UnitPart::Meshed(q, l))?;
+            }
+            flushed |= builder.push(at, Part::Meshed(out.opaque))?;
+            if flushed {
+                let gpu_so_far = builder.bytes()
+                    + solid_builders
+                        .iter()
+                        .chain(cutout_builders.iter())
+                        .chain(cutout_inner_builders.iter())
+                        .map(UnitArenaBuilder::bytes)
+                        .sum::<u64>();
                 room(Growing {
-                    gpu: builder.bytes(),
+                    gpu: gpu_so_far,
                     cpu: world_bytes,
                 });
             }
@@ -1111,7 +2710,31 @@ pub fn mesh_world(
         },
     )?;
     let u = crate::now_ms();
+    sections.sync_gpu(gpu);
+    let mut solid_unit_vec = Vec::with_capacity(6);
+    for b in solid_builders {
+        solid_unit_vec.push(b.finish()?);
+    }
+    let solid_unit: [UnitArena; 6] = solid_unit_vec.try_into().ok().expect("6 dirs");
+    let mut cutout_unit_vec = Vec::with_capacity(6);
+    for b in cutout_builders {
+        cutout_unit_vec.push(b.finish()?);
+    }
+    let cutout_unit: [UnitArena; 6] = cutout_unit_vec.try_into().ok().expect("6 dirs");
+    let mut cutout_inner_unit_vec = Vec::with_capacity(6);
+    for b in cutout_inner_builders {
+        cutout_inner_unit_vec.push(b.finish()?);
+    }
+    let cutout_inner_unit: [UnitArena; 6] =
+        cutout_inner_unit_vec.try_into().ok().expect("6 dirs");
     let arena = builder.finish()?;
+    populate_tile_slots(
+        &mut geometry,
+        &solid_unit,
+        &cutout_unit,
+        &cutout_inner_unit,
+        &arena,
+    );
     upload += crate::now_ms() - u;
     times.mesh = crate::now_ms() - t - upload;
     let t = crate::now_ms();
@@ -1128,6 +2751,10 @@ pub fn mesh_world(
     Ok(Scene {
         tiles,
         geometry,
+        sections,
+        solid_unit,
+        cutout_unit,
+        cutout_inner_unit,
         arena,
         translucent,
         solid: solid_batches,
@@ -1138,6 +2765,8 @@ pub fn mesh_world(
         blocks_count: blocks,
         used: 0,
         lit: None,
+        unit_layout_version: 1,
+        dirty_lights: HashMap::new(),
     })
 }
 
@@ -1157,6 +2786,7 @@ pub fn patch_scene(
     let mut times = SceneTimes::default();
     let y = kept.y_offset;
     let mut lit = base.lit.take().ok_or("The base scene keeps no lit world")?;
+    lit.sec_cache = crate::scene::SectionCache::default();
     let edit = blueprint::edit(
         &assets.pack,
         &lit.states,
@@ -1191,46 +2821,265 @@ pub fn patch_scene(
     let t = crate::now_ms();
     let mut geometry = std::mem::take(&mut base.geometry);
     geometry.retain(|at, _| tiles.binary_search(at).is_ok());
+    let mut sections = std::mem::replace(&mut base.sections, SectionTable::new(gpu));
     let mut outs: HashMap<(i32, i32), crate::scene::TileOut> =
         changed.iter().copied().zip(outs).collect();
     for (at, out) in outs.iter_mut() {
-        geometry.insert(*at, tile_geom(out, &assets.names));
+        let mut geom = tile_geom(out, &assets.names);
+        sections.stamp_tile(
+            &geom.sections,
+            &mut geom.section_data,
+            &mut out.solid_quads,
+            &mut out.cutout_quads,
+            &mut out.cutout_inner_quads,
+        );
+        geometry.insert(*at, geom);
     }
-    // The arena again, buffer by buffer: the tiles kept copied on the GPU
+    sections.sync_gpu(gpu);
+    // The arenas again, buffer by buffer: the tiles kept copied on the GPU
     // from the base's (each of its buffers let go once copied), the tiles
     // meshed again written.
+    let old_solid = std::mem::replace(
+        &mut base.solid_unit,
+        std::array::from_fn(|_| UnitArena::empty()),
+    );
+    let old_cutout = std::mem::replace(
+        &mut base.cutout_unit,
+        std::array::from_fn(|_| UnitArena::empty()),
+    );
+    let old_cutout_inner = std::mem::replace(
+        &mut base.cutout_inner_unit,
+        std::array::from_fn(|_| UnitArena::empty()),
+    );
     let old = std::mem::replace(
         &mut base.arena,
         Arena {
-            batches: Batches {
-                buffers: Vec::new(),
-                bytes: 0,
-            },
+            batches: Batches::new(Vec::new(), 0),
             ranges: HashMap::new(),
-            rooms: HashMap::new(),
+            pool: PoolAlloc::default(),
         },
     );
+    let solid_ranges: [HashMap<(i32, i32), (usize, u32, u32)>; 6] =
+        std::array::from_fn(|d| old_solid[d].ranges.clone());
+    let cutout_ranges: [HashMap<(i32, i32), (usize, u32, u32)>; 6] =
+        std::array::from_fn(|d| old_cutout[d].ranges.clone());
+    let cutout_inner_ranges: [HashMap<(i32, i32), (usize, u32, u32)>; 6] =
+        std::array::from_fn(|d| old_cutout_inner[d].ranges.clone());
     let ranges = old.ranges.clone();
+    // Compute the last kept tile index that reads each old buffer (covering
+    // both contiguous initial tiles and section-patched pooled tiles).
+    let mut solid_last: [Vec<usize>; 6] =
+        std::array::from_fn(|d| vec![0; old_solid[d].batches.buffers.len()]);
+    let mut cutout_last: [Vec<usize>; 6] =
+        std::array::from_fn(|d| vec![0; old_cutout[d].batches.buffers.len()]);
+    let mut cutout_inner_last: [Vec<usize>; 6] =
+        std::array::from_fn(|d| vec![0; old_cutout_inner[d].batches.buffers.len()]);
+    let mut opaque_last = vec![0; old.batches.buffers.len()];
+    for (k, t) in tiles.iter().enumerate() {
+        if outs.contains_key(t) {
+            continue;
+        }
+        if let Some(geom) = geometry.get(t) {
+            for live in &geom.section_data {
+                for d in 0..6 {
+                    if live.solid[d].len > 0 {
+                        solid_last[d][live.solid[d].buf] = k;
+                    }
+                    if live.cutout[d].len > 0 {
+                        cutout_last[d][live.cutout[d].buf] = k;
+                    }
+                    if live.cutout_inner[d].len > 0 {
+                        cutout_inner_last[d][live.cutout_inner[d].buf] = k;
+                    }
+                }
+                if live.opaque.len > 0 {
+                    opaque_last[live.opaque.buf] = k;
+                }
+            }
+        }
+    }
     // The base's buffers are counted until the edit's are made (each is let
     // go as soon as its tiles are copied).
-    let (old_bytes, world_bytes) = (old.bytes(), lit_bytes(&lit.world));
-    let mut builder = ArenaBuilder::new(gpu, Some((old, &tiles, &outs)));
+    let old_bytes = old.bytes()
+        + old_solid
+            .iter()
+            .chain(old_cutout.iter())
+            .chain(old_cutout_inner.iter())
+            .map(UnitArena::bytes)
+            .sum::<u64>();
+    let world_bytes = lit_bytes(&lit.world);
+    let mut solid_builders: [UnitArenaBuilder; 6] = old_solid
+        .into_iter()
+        .zip(solid_last)
+        .map(|(a, last)| UnitArenaBuilder::new(gpu, Some((a, last))))
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
+        .expect("6 dirs");
+    let mut cutout_builders: [UnitArenaBuilder; 6] = old_cutout
+        .into_iter()
+        .zip(cutout_last)
+        .map(|(a, last)| UnitArenaBuilder::new(gpu, Some((a, last))))
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
+        .expect("6 dirs");
+    let mut cutout_inner_builders: [UnitArenaBuilder; 6] = old_cutout_inner
+        .into_iter()
+        .zip(cutout_inner_last)
+        .map(|(a, last)| UnitArenaBuilder::new(gpu, Some((a, last))))
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
+        .expect("6 dirs");
+    let mut builder = ArenaBuilder::new(gpu, Some((old, opaque_last)));
     for at in &tiles {
-        let part = match outs.remove(at) {
-            Some(out) => Part::Meshed(out.opaque),
-            None => {
-                let (b, first, n) = ranges[at];
-                Part::Kept(b, first, n)
+        let mut flushed = false;
+        match outs.remove(at) {
+            Some(out) => {
+                for (d, (q, l)) in out
+                    .solid_quads
+                    .into_iter()
+                    .zip(out.solid_lights)
+                    .enumerate()
+                {
+                    flushed |= solid_builders[d].push(*at, UnitPart::Meshed(q, l))?;
+                }
+                for (d, (q, l)) in out
+                    .cutout_quads
+                    .into_iter()
+                    .zip(out.cutout_lights)
+                    .enumerate()
+                {
+                    flushed |= cutout_builders[d].push(*at, UnitPart::Meshed(q, l))?;
+                }
+                for (d, (q, l)) in out
+                    .cutout_inner_quads
+                    .into_iter()
+                    .zip(out.cutout_inner_lights)
+                    .enumerate()
+                {
+                    flushed |= cutout_inner_builders[d].push(*at, UnitPart::Meshed(q, l))?;
+                }
+                flushed |= builder.push(*at, Part::Meshed(out.opaque))?;
             }
-        };
-        if builder.push(*at, part)? {
+            None => {
+                let geom = geometry.get_mut(at).expect("kept tile has geometry");
+                if geom.unit_contiguous {
+                    for d in 0..6 {
+                        if let Some(&(b, first, n)) = solid_ranges[d].get(at) {
+                            flushed |= solid_builders[d].push(*at, UnitPart::Kept(b, first, n))?;
+                        } else {
+                            flushed |= solid_builders[d]
+                                .push(*at, UnitPart::Meshed(Vec::new(), Vec::new()))?;
+                        }
+                        if let Some(&(b, first, n)) = cutout_ranges[d].get(at) {
+                            flushed |= cutout_builders[d].push(*at, UnitPart::Kept(b, first, n))?;
+                        } else {
+                            flushed |= cutout_builders[d]
+                                .push(*at, UnitPart::Meshed(Vec::new(), Vec::new()))?;
+                        }
+                        if let Some(&(b, first, n)) = cutout_inner_ranges[d].get(at) {
+                            flushed |=
+                                cutout_inner_builders[d].push(*at, UnitPart::Kept(b, first, n))?;
+                        } else {
+                            flushed |= cutout_inner_builders[d]
+                                .push(*at, UnitPart::Meshed(Vec::new(), Vec::new()))?;
+                        }
+                    }
+                } else {
+                    for d in 0..6 {
+                        let (mut s_runs, mut s_tot) = (Vec::new(), 0u32);
+                        let (mut c_runs, mut c_tot) = (Vec::new(), 0u32);
+                        let (mut ci_runs, mut ci_tot) = (Vec::new(), 0u32);
+                        for (sec, live) in geom.sections.iter_mut().zip(geom.section_data.iter()) {
+                            sec.solid_off[d] = s_tot;
+                            sec.solid_len[d] = live.solid[d].len;
+                            if live.solid[d].len > 0 {
+                                s_runs.push((live.solid[d].buf, live.solid[d].off, live.solid[d].len));
+                                s_tot += live.solid[d].len;
+                            }
+                            sec.cutout_off[d] = c_tot;
+                            sec.cutout_len[d] = live.cutout[d].len;
+                            if live.cutout[d].len > 0 {
+                                c_runs.push((live.cutout[d].buf, live.cutout[d].off, live.cutout[d].len));
+                                c_tot += live.cutout[d].len;
+                            }
+                            sec.cutout_inner_off[d] = ci_tot;
+                            sec.cutout_inner_len[d] = live.cutout_inner[d].len;
+                            if live.cutout_inner[d].len > 0 {
+                                ci_runs.push((
+                                    live.cutout_inner[d].buf,
+                                    live.cutout_inner[d].off,
+                                    live.cutout_inner[d].len,
+                                ));
+                                ci_tot += live.cutout_inner[d].len;
+                            }
+                        }
+                        flushed |= solid_builders[d].push(*at, UnitPart::KeptRuns(s_runs, s_tot))?;
+                        flushed |= cutout_builders[d].push(*at, UnitPart::KeptRuns(c_runs, c_tot))?;
+                        flushed |= cutout_inner_builders[d]
+                            .push(*at, UnitPart::KeptRuns(ci_runs, ci_tot))?;
+                    }
+                }
+                if geom.opaque_contiguous {
+                    if let Some(&(b, first, n)) = ranges.get(at) {
+                        flushed |= builder.push(*at, Part::Kept(b, first, n))?;
+                    } else {
+                        flushed |= builder.push(*at, Part::Meshed(Vec::new()))?;
+                    }
+                } else {
+                    let (mut o_runs, mut o_tot) = (Vec::new(), 0u32);
+                    for (sec, live) in geom.sections.iter_mut().zip(geom.section_data.iter()) {
+                        sec.opaque_off = o_tot;
+                        sec.opaque_len = live.opaque.len;
+                        if live.opaque.len > 0 {
+                            o_runs.push((live.opaque.buf, live.opaque.off, live.opaque.len));
+                            o_tot += live.opaque.len;
+                        }
+                    }
+                    flushed |= builder.push(*at, Part::KeptRuns(o_runs, o_tot))?;
+                }
+            }
+        }
+        if flushed {
+            let new_bytes = builder.bytes()
+                + solid_builders
+                    .iter()
+                    .chain(cutout_builders.iter())
+                    .chain(cutout_inner_builders.iter())
+                    .map(UnitArenaBuilder::bytes)
+                    .sum::<u64>();
             room(Growing {
-                gpu: old_bytes + builder.bytes(),
+                gpu: old_bytes + new_bytes,
                 cpu: world_bytes,
             });
         }
     }
+    let mut solid_unit_vec = Vec::with_capacity(6);
+    for b in solid_builders {
+        solid_unit_vec.push(b.finish()?);
+    }
+    let solid_unit: [UnitArena; 6] = solid_unit_vec.try_into().ok().expect("6 dirs");
+    let mut cutout_unit_vec = Vec::with_capacity(6);
+    for b in cutout_builders {
+        cutout_unit_vec.push(b.finish()?);
+    }
+    let cutout_unit: [UnitArena; 6] = cutout_unit_vec.try_into().ok().expect("6 dirs");
+    let mut cutout_inner_unit_vec = Vec::with_capacity(6);
+    for b in cutout_inner_builders {
+        cutout_inner_unit_vec.push(b.finish()?);
+    }
+    let cutout_inner_unit: [UnitArena; 6] =
+        cutout_inner_unit_vec.try_into().ok().expect("6 dirs");
     let arena = builder.finish()?;
+    populate_tile_slots(
+        &mut geometry,
+        &solid_unit,
+        &cutout_unit,
+        &cutout_inner_unit,
+        &arena,
+    );
     drop(base);
     let translucent = Translucent::new(gpu, &tiles, &geometry, y, assets.level)?;
     let solid_batches = (!solid.is_empty()).then(|| Batches::upload(gpu, &solid, "entities"));
@@ -1244,6 +3093,10 @@ pub fn patch_scene(
         Scene {
             tiles,
             geometry,
+            sections,
+            solid_unit,
+            cutout_unit,
+            cutout_inner_unit,
             arena,
             translucent,
             solid: solid_batches,
@@ -1254,6 +3107,8 @@ pub fn patch_scene(
             blocks_count: edit.blocks,
             used: 0,
             lit: Some(lit),
+            unit_layout_version: 1,
+            dirty_lights: HashMap::new(),
         },
         times,
         meshed,
@@ -1269,7 +3124,8 @@ pub fn draw_shot(
     shot: &Shot,
     supersample: u32,
 ) -> Result<(Vec<u8>, crate::gpu::PictureTimes), Failure> {
-    let draws = prepare(assets, gpu, renderer, scene, shot, supersample)?;
+    let mut cull = CullScratch::default();
+    let draws = prepare(assets, gpu, renderer, scene, shot, supersample, &mut cull)?;
     renderer
         .picture(
             gpu,
@@ -1292,7 +3148,8 @@ pub fn draw_shot_phases(
     shot: &Shot,
     supersample: u32,
 ) -> Result<(Vec<u8>, crate::gpu::Phases), Failure> {
-    let draws = prepare(assets, gpu, renderer, scene, shot, supersample)?;
+    let mut cull = CullScratch::default();
+    let draws = prepare(assets, gpu, renderer, scene, shot, supersample, &mut cull)?;
     renderer
         .phases(
             gpu,
@@ -1313,6 +3170,7 @@ fn prepare<'a>(
     scene: &'a Scene,
     shot: &Shot,
     supersample: u32,
+    cull: &'a mut CullScratch,
 ) -> Result<Draws<'a>, Failure> {
     let side = gpu.device.limits().max_texture_dimension_2d;
     if shot.width == 0 || shot.height == 0 || shot.width.max(shot.height) * supersample > side {
@@ -1339,12 +3197,24 @@ fn prepare<'a>(
     if !scene.entities.is_empty() {
         renderer.entity_atlas(gpu, &assets.entity()?.atlas);
     }
+    let frustum = crate::camera::Frustum::from_view_proj(&frame.view, &frame.proj, frame.ortho);
+    let ortho_to_cam = frame
+        .ortho
+        .then_some([frame.view[2], frame.view[6], frame.view[10]]);
+    let ps = proj_scale(&frame.proj, [bw, bh]);
+    let solid_hsr = gpu.info.transient_saves_memory == Some(true);
+    scene.cull_unit_into(&frustum, frame.eye, ortho_to_cam, ps, 64.0, solid_hsr, cull);
+    scene.cull_opaque_into(&frustum, cull);
+    let cull_ref: &CullScratch = cull;
     Ok(Draws {
+        unit: Some(scene.unit_draws(cull_ref)),
+        hiz: None,
         blocks: scene.block_batches(),
+        block_runs: Some(&cull_ref.opaque_runs),
         translucent: scene
             .translucent
             .as_ref()
-            .map(|t| t.ordered(gpu, frame.eye)),
+            .map(|t| t.ordered_in_frustum(gpu, frame.eye, Some(&frustum))),
         solid: scene.solid.as_ref(),
         behind: (!behind.is_empty()).then(|| Batches::upload(gpu, &behind, "behind")),
     })
@@ -1369,6 +3239,21 @@ pub struct Limits {
 pub const DEFAULT_BYTES: u64 = 1 << 30;
 pub const DEFAULT_SOFTWARE_BYTES: u64 = 768 << 20;
 
+// Default renderer memory budget scaled to this machine's physical RAM
+// (25% of RAM, clamped to [1 GiB, 4 GiB] on hardware adapters and
+// [768 MiB, 2 GiB] on software adapters).
+pub fn default_bytes(software: bool) -> u64 {
+    let (floor, ceiling) = if software {
+        (DEFAULT_SOFTWARE_BYTES, 2u64 << 30)
+    } else {
+        (DEFAULT_BYTES, 4u64 << 30)
+    };
+    match crate::memory::total_ram() {
+        Some(ram) => (ram / 4).clamp(floor, ceiling),
+        None => floor,
+    }
+}
+
 impl Limits {
     // A software adapter keeps fewer worlds and scenes too.
     pub fn new(bytes: Option<u64>, software: bool) -> Limits {
@@ -1376,13 +3261,13 @@ impl Limits {
             Limits {
                 worlds: 2,
                 scenes: 3,
-                bytes: bytes.unwrap_or(DEFAULT_SOFTWARE_BYTES),
+                bytes: bytes.unwrap_or_else(|| default_bytes(true)),
             }
         } else {
             Limits {
                 worlds: 4,
                 scenes: 6,
-                bytes: bytes.unwrap_or(DEFAULT_BYTES),
+                bytes: bytes.unwrap_or_else(|| default_bytes(false)),
             }
         }
     }
@@ -1759,7 +3644,7 @@ pub fn keep_world(
     }
     let used = store.tick();
     let kept = Kept {
-        blueprint,
+        blueprint: Arc::new(blueprint),
         y_offset,
         entities,
         used,

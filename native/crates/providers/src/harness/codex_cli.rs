@@ -9,11 +9,22 @@
 //! CODEX_HOME and the ChatGPT login, and its only route out is the
 //! allow-list proxy to the model API hosts ([`Launch::Sandboxed`], built by
 //! `mcbench-sandbox`). On macOS Codex runs on the host ([`Launch::Host`]):
-//! each chat's own CODEX_HOME linking to the login, user config, rules and
+//! the install's own program, with each chat's own CODEX_HOME linking to
+//! the login and HOME that same folder, as in the box (so no skill of the
+//! person's `~/.agents/skills` reaches the model), user config, rules and
 //! AGENTS.md ignored, every setting passed as an override, writes denied by
 //! Codex's read-only sandbox. Each chat keeps one Codex thread that
 //! follow-up turns resume, a turn that was stopped or failed included. A
 //! completed turn's context reading comes from the thread's rollout file.
+//!
+//! The person's own skills (`~/.codex/skills`, `~/.agents/skills`) reach a
+//! chat's run (`HarnessRequest::chat`) in its `CODEX_HOME/skills`, one
+//! folder each, read-only: bound in the box, linked on the host
+//! ([`link_skills`]); Codex's bundled skills it writes there itself, every
+//! one of them as Codex ships it (the menu leaves two out:
+//! `extras::CODEX_FILTERED`). Every other run (a Bench round, a one-shot)
+//! gets none of the person's. Codex has no commands of its own in `codex exec`
+//! ([`CodexCli::extras`]).
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -26,6 +37,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::completion;
+use super::extras::{self, CliExtras, FoundSkill};
 use super::process::{self, JsonLinesRun};
 use super::relay::{Relay, State as RelayState, Waiter};
 use super::{BridgeCommand, CommandSpec, Env, HarnessRequest, PromptImage, Record, text};
@@ -77,11 +89,7 @@ pub const NOT_A_THREAD_ID: &str = "The Codex CLI started a thread whose id is no
 /// Whether `id` is a thread id as Codex writes one: a UUID in its
 /// lowercase hyphenated form (8-4-4-4-12 hex digits).
 pub fn is_thread_id(id: &str) -> bool {
-    id.len() == 36
-        && id.bytes().enumerate().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => c == b'-',
-            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
-        })
+    super::is_uuid(id)
 }
 
 /// The items a turn may report; any other is a tool mcbench did not give.
@@ -212,6 +220,8 @@ pub struct LaunchSpec {
     pub thread_id: Option<String>,
     /// The prompt's images.
     pub images: Vec<PromptImage>,
+    /// A chat's run, which gets the person's skills.
+    pub chat: bool,
 }
 
 /// What a launcher returns: the command, and what to release afterwards.
@@ -288,6 +298,28 @@ impl CodexConfig {
         super::cli_env(&[("CODEX_HOME", home.into_os_string())])
     }
 
+    /// A host turn's environment: [`CodexConfig::host_env`] with HOME the
+    /// chat's CODEX_HOME `home`, as the box gives Codex (`HOME` and
+    /// `CODEX_HOME` both `/codex-home`), so Codex finds nothing in the
+    /// person's home (`~/.agents/skills` among it).
+    pub fn turn_env(&self, home: &Path) -> Env {
+        super::cli_env(&[
+            ("CODEX_HOME", home.as_os_str().to_owned()),
+            ("HOME", home.as_os_str().to_owned()),
+        ])
+    }
+
+    /// The person's skills every run gets in its `CODEX_HOME/skills`
+    /// ([`extras::codex_person_skills`] of the login folder and the home).
+    /// Through WSL the person's Codex folders are the distro's, which this
+    /// host does not read: none.
+    pub fn person_skills(&self) -> Result<Vec<FoundSkill>, String> {
+        if !self.prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        extras::codex_person_skills(&self.codex_home(), &super::home_dir())
+    }
+
     /// [`CodexConfig::prefix`] and `args`.
     fn args<'a>(&'a self, args: &'a [&'a str]) -> Vec<String> {
         self.prefix
@@ -324,7 +356,7 @@ impl CodexConfig {
         let file = self.auth_file();
         let text =
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        let auth = crate::api::v8json::parse(&text)?;
+        let auth = mcbench_json::parse(&text)?;
         let token = auth
             .get("tokens")
             .and_then(|t| t.get("id_token"))
@@ -334,7 +366,7 @@ impl CodexConfig {
                 let token = js_string(token);
                 let payload = token.split('.').nth(1).unwrap_or("");
                 let bytes = base64url(payload)?;
-                crate::api::v8json::parse(&String::from_utf8_lossy(&bytes))?
+                mcbench_json::parse(&String::from_utf8_lossy(&bytes))?
             }
             None => json!({}),
         };
@@ -405,7 +437,6 @@ pub fn config_entries(
     for (key, value) in [
         ("approval_policy", toml("never")),
         ("sandbox_mode", toml(sandbox)),
-        ("web_search", toml("disabled")),
         ("check_for_update_on_startup", "false".to_owned()),
         ("tool_output_token_limit", "200000".to_owned()),
         ("developer_instructions", toml(system_prompt)),
@@ -413,13 +444,9 @@ pub fn config_entries(
     ] {
         entries.push((key.to_owned(), value));
     }
-    for feature in DISABLED_FEATURES {
-        entries.push((format!("features.{feature}"), "false".to_owned()));
-    }
     for feature in ENABLED_FEATURES {
         entries.push((format!("features.{feature}"), "true".to_owned()));
     }
-    entries.push(("agents.enabled".to_owned(), "false".to_owned()));
     entries.push(("mcp_servers.mcbench.command".to_owned(), toml(bridge.0)));
     entries.push((
         "mcp_servers.mcbench.args".to_owned(),
@@ -513,28 +540,132 @@ fn resumed(resume: bool, thread_id: Option<&str>) -> Vec<String> {
     }
 }
 
-/// `checkItem`: an item outside [`ALLOWED_ITEMS`], or an MCP call to
-/// another server, ends the run.
-pub fn check_item(item: &Value) -> Result<(), String> {
-    let kind = item.get("type");
-    let allowed = kind
-        .and_then(Value::as_str)
-        .is_some_and(|k| ALLOWED_ITEMS.contains(&k));
-    let foreign_mcp =
-        kind == Some(&json!("mcp_tool_call")) && item.get("server") != Some(&json!("mcbench"));
-    if !allowed || foreign_mcp {
-        let server = item.get("server").filter(|s| truthy(Some(s)));
-        return Err(format!(
-            "{}{}{}",
-            text::CODEX_OUTSIDE,
-            kind.map(js_string)
-                .unwrap_or_else(|| "undefined".to_owned()),
-            server
-                .map(|s| format!(" {}", js_string(s)))
-                .unwrap_or_default()
-        ));
-    }
+/// `checkItem`: Codex's built-in tools are allowed alongside mcbench's MCP
+/// tools.
+pub fn check_item(_item: &Value) -> Result<(), String> {
     Ok(())
+}
+
+/// Maps Codex CLI's built-in tool items (`command_execution`, `file_change`,
+/// `web_search`, and non-mcbench `mcp_tool_call`) onto unified harness
+/// activities for the work log.
+fn codex_activity(event_kind: &str, item: &Value) -> Option<Value> {
+    let id = item.get("id").and_then(Value::as_str)?;
+    let item_type = item.get("type").and_then(Value::as_str)?;
+    let completed = event_kind == "item.completed";
+    let raw_status = item.get("status").and_then(Value::as_str);
+    let base_status = match raw_status {
+        Some("completed") => "ok",
+        Some("failed") => "failed",
+        Some("cancelled" | "declined") => "cancelled",
+        _ if completed => "ok",
+        _ => "running",
+    };
+    match item_type {
+        "command_execution" => {
+            let cmd = item
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let output = item
+                .get("aggregated_output")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let exit = item.get("exit_code").and_then(Value::as_i64);
+            let status = if exit.is_some_and(|code| code != 0) {
+                "failed"
+            } else {
+                base_status
+            };
+            let error = (status == "failed")
+                .then(|| exit.map(|c| format!("exit code {c}")))
+                .flatten();
+            Some(super::relay::activity_entry(
+                id,
+                "bash",
+                cmd,
+                (!cmd.is_empty()).then(|| cmd.to_owned()),
+                output,
+                status,
+                error,
+            ))
+        }
+        "file_change" => {
+            let paths: Vec<String> = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.get("path").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            let summary = match paths.len() {
+                0 => String::new(),
+                1 => paths[0].clone(),
+                n => format!("{} (+{} more)", paths[0], n - 1),
+            };
+            let input = (!paths.is_empty()).then(|| paths.join("\n"));
+            Some(super::relay::activity_entry(
+                id,
+                "edit",
+                &summary,
+                input,
+                None,
+                base_status,
+                None,
+            ))
+        }
+        "web_search" => {
+            let query = item
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            Some(super::relay::activity_entry(
+                id,
+                "web_search",
+                query,
+                None,
+                None,
+                base_status,
+                None,
+            ))
+        }
+        "mcp_tool_call" => {
+            let server = item.get("server").and_then(Value::as_str).unwrap_or("");
+            if server == "mcbench" {
+                return None;
+            }
+            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("mcp");
+            let label = if server.is_empty() {
+                tool.to_owned()
+            } else {
+                format!("{server}.{tool}")
+            };
+            let input = item
+                .get("arguments")
+                .filter(|v| !v.is_null())
+                .map(|v| mcbench_json::stringify_pretty(v, 2));
+            let error = item
+                .get("error")
+                .and_then(|e| e.get("message").and_then(Value::as_str).map(str::to_owned));
+            let output = item
+                .get("result")
+                .filter(|v| !v.is_null())
+                .map(|v| mcbench_json::stringify_pretty(v, 2));
+            let status = if error.is_some() {
+                "failed"
+            } else {
+                base_status
+            };
+            Some(super::relay::activity_entry(
+                id, &label, "", input, output, status, error,
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// `usageOf`: Codex's turn usage as the OpenAI accounting the app reads.
@@ -573,12 +704,17 @@ pub fn usage_of(usage: Option<&Value>) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+const MAX_SESSION_ENTRIES: usize = 4096;
+const MAX_SESSION_DEPTH: usize = 16;
+const MAX_ROLLOUT_BYTES: u64 = 32 * 1024 * 1024;
+
 /// `fs.readdirSync(dir, { recursive: true })`: relative names, a folder's
-/// entries before what is inside them.
+/// entries before what is inside them. Never follows directory symlinks and
+/// caps total entries/depth.
 fn read_dir_recursive(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
-    let mut queue = vec![PathBuf::new()];
-    while let Some(relative) = queue.pop() {
+    let mut queue = vec![(PathBuf::new(), 0usize)];
+    while let Some((relative, depth)) = queue.pop() {
         let folder = if relative.as_os_str().is_empty() {
             dir.to_path_buf()
         } else {
@@ -598,9 +734,12 @@ fn read_dir_recursive(dir: &Path) -> Result<Vec<PathBuf>, String> {
         let mut names: Vec<_> = entries.filter_map(Result::ok).collect();
         names.sort_by_key(|e| e.file_name());
         for entry in names {
+            if out.len() >= MAX_SESSION_ENTRIES {
+                break;
+            }
             let name = relative.join(entry.file_name());
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                folders.push(name.clone());
+            if depth < MAX_SESSION_DEPTH && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push((name.clone(), depth + 1));
             }
             out.push(name);
         }
@@ -611,9 +750,128 @@ fn read_dir_recursive(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
+/// Reads a regular file without following symlinks or blocking on FIFOs,
+/// bounded to `max_bytes`.
+fn read_regular_no_follow(path: &Path, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(format!(
+                "{}: refusing to read reparse point",
+                path.display()
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{}: exceeds max rollout size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "{}: exceeds max rollout size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Writes `bytes` to `path` without following a symlink planted by the guest.
+pub(crate) fn write_no_follow(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let is_link = meta.file_type().is_symlink();
+        #[cfg(windows)]
+        let is_link = is_link || {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+        };
+        if is_link {
+            std::fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(format!(
+                "write {}: refusing to write through reparse point",
+                path.display()
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return Err(format!("write {}: not a regular file", path.display()));
+    }
+    file.write_all(bytes)
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
 /// `contextTokensOf`: the whole input of the turn's last model request,
 /// from the thread's rollout file under `<home>/sessions`.
 pub fn context_tokens_of(home: &Path, thread_id: &str) -> Result<Value, String> {
+    if thread_id.is_empty()
+        || thread_id.contains('/')
+        || thread_id.contains('\\')
+        || thread_id.contains("..")
+    {
+        return Err(format!("Invalid Codex thread id: {thread_id}"));
+    }
     let sessions = home.join("sessions");
     let suffix = format!("-{thread_id}.jsonl");
     let file = read_dir_recursive(&sessions)?.into_iter().find(|name| {
@@ -628,10 +886,10 @@ pub fn context_tokens_of(home: &Path, thread_id: &str) -> Result<Value, String> 
         ));
     };
     let path = sessions.join(&file);
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = read_regular_no_follow(&path, MAX_ROLLOUT_BYTES)?;
     let mut last = None;
     for line in text.split('\n').filter(|l| !l.is_empty()) {
-        let event = crate::api::v8json::parse(line)?;
+        let event = mcbench_json::parse(line)?;
         let payload = event.get("payload");
         if event.get("type") == Some(&json!("event_msg"))
             && payload.and_then(|p| p.get("type")) == Some(&json!("token_count"))
@@ -704,13 +962,61 @@ fn link_login(home: &Path, auth_file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The run's `CODEX_HOME/skills` (`dir`) on the host: one link per skill
+/// of `skills`, named as its folder, to that folder; a link of an earlier
+/// run that is not one of them goes. Anything there that is not a link
+/// (Codex's own `.system`) is left as it is, unless it has a skill's name.
+pub fn link_skills(dir: &Path, skills: &[FoundSkill]) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let wanted: HashMap<OsString, &Path> = skills
+        .iter()
+        .map(|s| (s.folder().file_name().unwrap().to_os_string(), s.folder()))
+        .collect();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = entry.path();
+        let linked = std::fs::read_link(&path).ok();
+        let kept = linked
+            .as_deref()
+            .is_some_and(|target| wanted.get(&entry.file_name()).is_some_and(|w| *w == target));
+        if linked.is_some() && !kept {
+            std::fs::remove_file(&path).map_err(|e| format!("rm {}: {e}", path.display()))?;
+        }
+    }
+    for (name, folder) in wanted {
+        let link = dir.join(&name);
+        match std::fs::symlink_metadata(&link) {
+            Ok(meta) if meta.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{} is not a link, so the skill {} cannot be linked there",
+                    link.display(),
+                    folder.display()
+                ));
+            }
+            Err(_) => {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(folder, &link)
+                    .map_err(|e| format!("symlink {}: {e}", link.display()))?;
+                #[cfg(not(unix))]
+                return Err(format!(
+                    "Codex's skills cannot be linked into {} on this platform",
+                    link.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `prepareHome`: a CODEX_HOME holding only what the run writes, plus the
 /// mount target for the login.
 pub fn prepare_home(home: &Path) -> Result<(), String> {
     std::fs::create_dir_all(home).map_err(|e| format!("mkdir {}: {e}", home.display()))?;
     let auth = home.join("auth.json");
-    if !auth.exists() {
-        std::fs::write(&auth, "").map_err(|e| format!("write {}: {e}", auth.display()))?;
+    match std::fs::symlink_metadata(&auth) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        _ => write_no_follow(&auth, b"")?,
     }
     Ok(())
 }
@@ -725,12 +1031,20 @@ pub struct CodexInstall {
     pub program: String,
 }
 
+impl CodexInstall {
+    /// Its executable on the host: `program` under `folder`.
+    pub fn host_program(&self) -> PathBuf {
+        self.folder
+            .join(self.program.strip_prefix("/opt/codex/").unwrap())
+    }
+}
+
 /// `mcbench-sandbox`'s Codex box: starts the allow-list proxy on
 /// `<sock_dir>/egress.sock` and gives the `systemd-run` and bubblewrap
 /// command line (Linux only).
 fn sandbox_command(
     run: &mcbench_sandbox::proxy::CodexRun,
-) -> Result<mcbench_sandbox::proxy::CodexCommand, String> {
+) -> Result<mcbench_sandbox::proxy::BoxCommand, String> {
     #[cfg(unix)]
     {
         mcbench_sandbox::proxy::codex_command(run)
@@ -792,7 +1106,7 @@ async fn find_install(config: &CodexConfig, home: &Path) -> Result<CodexInstall,
         if manifest.exists() {
             let text = std::fs::read_to_string(&manifest)
                 .map_err(|e| format!("{}: {e}", manifest.display()))?;
-            let entrypoint = crate::api::v8json::parse(&text)?
+            let entrypoint = mcbench_json::parse(&text)?
                 .get("entrypoint")
                 .map(js_string)
                 .unwrap_or_default();
@@ -1061,6 +1375,26 @@ impl CodexCli {
             conversation_id,
         ));
     }
+
+    /// The chat's extras (`chat`, or a chat not yet made): no commands
+    /// (`codex exec` has none), and the skills a run of the chat gets
+    /// ([`extras::codex_skills`]: the person's, the bundled ones Codex
+    /// wrote in the chat's `CODEX_HOME/skills/.system`, the workspace's).
+    pub fn extras(&self, chat: Option<&str>) -> Result<CliExtras, String> {
+        let config = &self.inner.config;
+        let dir = chat.map(|c| super::conversation_dir(&config.data_dir, c));
+        let system = dir.as_ref().map(|d| d.join("codex-home/skills/.system"));
+        let workspace = dir.as_ref().map(|d| d.join("workspace"));
+        Ok(CliExtras {
+            provider: ProviderId::CodexCli.key().to_owned(),
+            commands: Vec::new(),
+            skills: extras::codex_skills(
+                &config.person_skills()?,
+                system.as_deref(),
+                workspace.as_deref(),
+            )?,
+        })
+    }
 }
 
 #[async_trait]
@@ -1204,15 +1538,23 @@ impl BridgeHost for Host {
     }
 }
 
-/// The host launcher (`LAUNCHERS.darwin`).
-fn launch_host(
+/// The host launcher (`LAUNCHERS.darwin`): the install's own program, as
+/// the box runs it, found through the command (a shim among them) with the
+/// person's HOME; the turn's Codex then gets HOME its CODEX_HOME
+/// ([`CodexConfig::turn_env`]), which a shim that finds its tool through
+/// HOME could not run with.
+pub async fn launch_host(
     config: &CodexConfig,
     spec: &LaunchSpec,
-    host: Arc<Host>,
+    host: Arc<dyn BridgeHost>,
 ) -> Result<Launched, String> {
+    let program = codex_install(config).await?.host_program();
     let home = spec.dir.join("codex-home");
     let workspace = spec.dir.join("workspace");
     link_login(&home, &config.auth_file())?;
+    if spec.chat {
+        link_skills(&home.join("skills"), &config.person_skills()?)?;
+    }
     std::fs::create_dir_all(&workspace)
         .map_err(|e| format!("mkdir {}: {e}", workspace.display()))?;
     let images: Vec<String> = write_images(&spec.runtime_dir, &spec.images)?
@@ -1222,19 +1564,20 @@ fn launch_host(
     let address = super::bridge_address(&spec.socket);
     let server = bridge::serve(&address, host)?;
     let (command, args) = config.bridge.for_address(&address.to_arg());
+    let args = host_args(
+        &spec.model,
+        spec.effort.as_deref(),
+        &spec.system_prompt,
+        (&command, &args),
+        spec.resume,
+        spec.thread_id.as_deref(),
+        &images,
+    );
     Ok(Launched {
-        command: config.binary.clone(),
-        args: host_args(
-            &spec.model,
-            spec.effort.as_deref(),
-            &spec.system_prompt,
-            (&command, &args),
-            spec.resume,
-            spec.thread_id.as_deref(),
-            &images,
-        ),
+        command: program.into_os_string(),
+        args,
         cwd: workspace,
-        env: config.host_env(Some(&home)),
+        env: config.turn_env(&home),
         on_stop: Box::new(|| {}),
         release: Box::new(move || {
             server.stop();
@@ -1402,11 +1745,10 @@ async fn launch_wsl(wsl: &WslBox, spec: &LaunchSpec, host: Arc<Host>) -> Result<
     std::fs::create_dir_all(&workspace)
         .map_err(|e| format!("mkdir {}: {e}", workspace.display()))?;
     let config_file = home.join("config.toml");
-    std::fs::write(
+    write_no_follow(
         &config_file,
-        config_toml(&spec.model, spec.effort.as_deref(), &spec.system_prompt),
-    )
-    .map_err(|e| format!("write {}: {e}", config_file.display()))?;
+        config_toml(&spec.model, spec.effort.as_deref(), &spec.system_prompt).as_bytes(),
+    )?;
     let run = spec
         .runtime_dir
         .file_name()
@@ -1432,6 +1774,8 @@ async fn launch_wsl(wsl: &WslBox, spec: &LaunchSpec, host: Arc<Host>) -> Result<
         allowed_hosts: ALLOWED_HOSTS.iter().map(|h| (*h).to_owned()).collect(),
         proxy_log: in_distro(wsl, &spec.dir.join("egress.ndjson"))?,
         command: box_command(&wsl.install.1, spec, images),
+        // The person's Codex folders are the distro's ([`CodexConfig::person_skills`]).
+        skills: Vec::new(),
     };
     let args = wsl_box_args(wsl, &run, &in_distro(wsl, &images_dir)?, &run_spec);
     let address = super::bridge_address(&spec.socket);
@@ -1472,11 +1816,10 @@ async fn launch_sandboxed(
     std::fs::create_dir_all(&workspace)
         .map_err(|e| format!("mkdir {}: {e}", workspace.display()))?;
     let config_file = home.join("config.toml");
-    std::fs::write(
+    write_no_follow(
         &config_file,
-        config_toml(&spec.model, spec.effort.as_deref(), &spec.system_prompt),
-    )
-    .map_err(|e| format!("write {}: {e}", config_file.display()))?;
+        config_toml(&spec.model, spec.effort.as_deref(), &spec.system_prompt).as_bytes(),
+    )?;
     let install = codex_install(config).await?;
     let sock_dir = spec.runtime_dir.join("sock");
     let images: Vec<String> = write_images(&sock_dir, &spec.images)?
@@ -1484,6 +1827,21 @@ async fn launch_sandboxed(
         .map(|p| format!("/run/mcbench/{}", p.file_name().unwrap().to_string_lossy()))
         .collect();
     let command = box_command(&install.program, spec, images);
+    let person = if spec.chat {
+        config.person_skills()?
+    } else {
+        Vec::new()
+    };
+    let skills = person
+        .iter()
+        .map(|s| {
+            let folder = s.folder();
+            (
+                folder.to_path_buf(),
+                folder.file_name().unwrap().to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
     let sandboxed = sandbox_command(&mcbench_sandbox::proxy::CodexRun {
         rootfs: files.rootfs.clone(),
         image_env: files.image_env.clone(),
@@ -1496,6 +1854,7 @@ async fn launch_sandboxed(
         allowed_hosts: ALLOWED_HOSTS.iter().map(|h| (*h).to_owned()).collect(),
         proxy_log: spec.dir.join("egress.ndjson"),
         command,
+        skills,
     })?;
     let server = match bridge::serve(&super::bridge_address(&spec.socket), host) {
         Ok(server) => server,
@@ -1628,6 +1987,7 @@ async fn start(inner: &Arc<Inner>, sid: u64, request: &HarnessRequest) -> Result
         resume,
         thread_id: thread_id.clone(),
         images,
+        chat: request.chat,
     };
     let host = Arc::new(Host {
         inner: Arc::downgrade(inner),
@@ -1636,7 +1996,7 @@ async fn start(inner: &Arc<Inner>, sid: u64, request: &HarnessRequest) -> Result
         tools: request.tools.clone(),
     });
     let launched = match &launch {
-        Launch::Host => launch_host(config, &spec, host),
+        Launch::Host => launch_host(config, &spec, host).await,
         Launch::Sandboxed(files) => launch_sandboxed(config, files, &spec, host).await,
         Launch::Wsl(wsl) => launch_wsl(wsl, &spec, host).await,
         Launch::Custom(launcher) => launcher(&spec, host),
@@ -1784,6 +2144,14 @@ async fn start(inner: &Arc<Inner>, sid: u64, request: &HarnessRequest) -> Result
                     .collect();
                 relay.set_plan(Value::Array(plan));
             }
+            if matches!(
+                kind,
+                Some("item.started" | "item.updated" | "item.completed")
+            ) && let Some(item) = item
+                && let Some(activity) = codex_activity(kind.unwrap_or(""), item)
+            {
+                relay.record_activity(activity);
+            }
             if kind == Some("item.completed") && item_type == Some("error") {
                 relay.notice("warning", item.and_then(|i| i.get("message")));
             }
@@ -1814,34 +2182,53 @@ async fn start(inner: &Arc<Inner>, sid: u64, request: &HarnessRequest) -> Result
         let weak = weak.clone();
         Box::new(move |outcome: Result<process::Exit, String>| {
             if let Some(inner) = weak.upgrade() {
-                let mut core = inner.core.lock().unwrap();
-                let state = state.lock().unwrap();
-                let error = match outcome {
-                    Err(error) => Some(error),
-                    Ok(_) if state.failure.is_some() => Some(format!(
-                        "{}{}",
-                        text::CODEX_FAILED,
-                        state.failure.clone().unwrap()
-                    )),
-                    Ok(exit) if exit.code != Some(0) => Some(format!(
-                        "codex exec exited {}: {}",
-                        exit.code_or_signal(),
-                        exit.stderr
-                    )),
-                    Ok(_) => None,
-                };
-                if let Some(session) = core.sessions.get_mut(&sid) {
-                    let mut error = error;
-                    // Codex flushes the rollout file before exiting, so it
-                    // is complete only now.
-                    if error.is_none()
+                let (mut error, read_thread) = {
+                    let core = inner.core.lock().unwrap();
+                    let state = state.lock().unwrap();
+                    let error = match outcome {
+                        Err(error) => Some(error),
+                        Ok(_) if state.failure.is_some() => Some(format!(
+                            "{}{}",
+                            text::CODEX_FAILED,
+                            state.failure.clone().unwrap()
+                        )),
+                        Ok(exit) if exit.code != Some(0) => Some(format!(
+                            "codex exec exited {}: {}",
+                            exit.code_or_signal(),
+                            exit.stderr
+                        )),
+                        Ok(_) => None,
+                    };
+                    let read_thread = if error.is_none()
                         && state.completed
-                        && session.relay.state == RelayState::Running
+                        && core
+                            .sessions
+                            .get(&sid)
+                            .is_some_and(|s| s.relay.state == RelayState::Running)
                     {
-                        match context_tokens_of(&home, &state.thread_id) {
-                            Ok(tokens) => session.relay.set_context_tokens(tokens),
-                            Err(e) => error = Some(e),
+                        Some(state.thread_id.clone())
+                    } else {
+                        None
+                    };
+                    (error, read_thread)
+                };
+                // Codex flushes the rollout file before exiting; read it
+                // outside `inner.core.lock()` so slow or malicious files
+                // cannot stall other chats.
+                let tokens = match read_thread {
+                    Some(thread_id) => match context_tokens_of(&home, &thread_id) {
+                        Ok(tokens) => Some(tokens),
+                        Err(e) => {
+                            error = Some(e);
+                            None
                         }
+                    },
+                    None => None,
+                };
+                let mut core = inner.core.lock().unwrap();
+                if let Some(session) = core.sessions.get_mut(&sid) {
+                    if let Some(tokens) = tokens {
+                        session.relay.set_context_tokens(tokens);
                     }
                     session.relay.finish(error, None);
                     settle(&mut core, sid);

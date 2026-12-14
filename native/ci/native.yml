@@ -7,10 +7,12 @@
 name: native
 on:
   pull_request:
-    paths: ["native/**", "core/**", "renderer/**"]
+    paths: ["native/**", "core/**", "renderer/**", "server/**", "README.md"]
   push:
     branches: [main]
-    paths: ["native/**", "core/**", "renderer/**"]
+    paths: ["native/**", "core/**", "renderer/**", "server/**", "README.md"]
+permissions:
+  contents: read
 jobs:
   check:
     strategy:
@@ -22,7 +24,7 @@ jobs:
       run:
         working-directory: native
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The toolchain of native/rust-toolchain.toml.
       - run: rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt
       - run: cargo fmt --check

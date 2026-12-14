@@ -281,6 +281,36 @@ impl<M: Member> Pool<M> {
         // acquire runs in the microtask after the call).
         let first = previous.is_none().then(|| self.wait_for_member());
         async move {
+            struct QueueGuard<M: Member> {
+                pool: Pool<M>,
+                key: String,
+                tail: u64,
+                done: Option<oneshot::Sender<()>>,
+            }
+            impl<M: Member> Drop for QueueGuard<M> {
+                fn drop(&mut self) {
+                    if let Some(done) = self.done.take() {
+                        self.pool.unqueue(&self.key, self.tail, done);
+                    }
+                }
+            }
+            struct LeaseGuard<M: Member> {
+                pool: Pool<M>,
+                lease: Option<Arc<Lease<M>>>,
+            }
+            impl<M: Member> Drop for LeaseGuard<M> {
+                fn drop(&mut self) {
+                    if let Some(lease) = self.lease.take() {
+                        self.pool.release(lease);
+                    }
+                }
+            }
+            let _queue_guard = QueueGuard {
+                pool: pool.clone(),
+                key,
+                tail,
+                done: Some(done),
+            };
             let member = match (previous, first) {
                 (_, Some(first)) => first.await,
                 (Some(previous), None) => {
@@ -289,9 +319,13 @@ impl<M: Member> Pool<M> {
                 }
                 (None, None) => unreachable!(),
             };
-            let result = match member {
+            match member {
                 Err(error) => Err(error),
                 Ok(lease) => {
+                    let lease_guard = LeaseGuard {
+                        pool: pool.clone(),
+                        lease: Some(lease.clone()),
+                    };
                     let wall = pool.shared.wall;
                     let outcome = tokio::time::timeout(wall, job(lease.clone())).await;
                     let result = match outcome {
@@ -304,12 +338,10 @@ impl<M: Member> Pool<M> {
                             )))
                         }
                     };
-                    pool.release(lease);
+                    drop(lease_guard);
                     result
                 }
-            };
-            pool.unqueue(&key, tail, done);
-            result
+            }
         }
     }
 
@@ -328,12 +360,29 @@ impl<M: Member> Pool<M> {
         let pool = self.clone();
         let key = key.to_string();
         async move {
+            struct QueueGuard<M: Member> {
+                pool: Pool<M>,
+                key: String,
+                tail: u64,
+                done: Option<oneshot::Sender<()>>,
+            }
+            impl<M: Member> Drop for QueueGuard<M> {
+                fn drop(&mut self) {
+                    if let Some(done) = self.done.take() {
+                        self.pool.unqueue(&self.key, self.tail, done);
+                    }
+                }
+            }
+            let _queue_guard = QueueGuard {
+                pool,
+                key,
+                tail,
+                done: Some(done),
+            };
             if let Some(previous) = previous {
                 let _ = previous.await;
             }
-            let result = job.await;
-            pool.unqueue(&key, tail, done);
-            result
+            job.await
         }
     }
 
@@ -382,11 +431,27 @@ impl<M: Member> Pool<M> {
             }
             state.stopped
         };
+        let pool = self.clone();
         async move {
             if stopped {
                 return Err(stopped_pool());
             }
-            receiver.await.unwrap_or_else(|_| Err(stopped_pool()))
+            struct ReceiverGuard<M: Member> {
+                pool: Pool<M>,
+                receiver: oneshot::Receiver<Result<Arc<Lease<M>>, EngineError>>,
+            }
+            impl<M: Member> Drop for ReceiverGuard<M> {
+                fn drop(&mut self) {
+                    self.receiver.close();
+                    if let Ok(Ok(lease)) = self.receiver.try_recv() {
+                        self.pool.release(lease);
+                    }
+                }
+            }
+            let mut guard = ReceiverGuard { pool, receiver };
+            (&mut guard.receiver)
+                .await
+                .unwrap_or_else(|_| Err(stopped_pool()))
         }
     }
 
@@ -480,12 +545,18 @@ impl<M: Member> Pool<M> {
             let closing: Vec<_> = state.closing.values().cloned().collect();
             (members, closing)
         };
-        for lease in &members {
-            lease.member.stop().await;
+        let mut stops = tokio::task::JoinSet::new();
+        for lease in members {
+            stops.spawn(async move {
+                lease.member.stop().await;
+            });
         }
         for mut closed in closing {
-            let _ = closed.wait_for(|exited| *exited).await;
+            stops.spawn(async move {
+                let _ = closed.wait_for(|exited| *exited).await;
+            });
         }
+        while stops.join_next().await.is_some() {}
     }
 
     /// How many members the pool holds now, free or running a job, and

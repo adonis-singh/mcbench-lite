@@ -120,7 +120,16 @@ fn hut() -> (Value, Value) {
 }
 
 fn record_of(extra: Value) -> serde_json::Map<String, Value> {
-    let mut record = json!({ "sessionId": "sess-1", "cwd": cwd().to_string_lossy() });
+    record_in(&cwd(), extra)
+}
+
+/// A chat's record: its run works in the chat's folder.
+fn chat_record_of(extra: Value) -> serde_json::Map<String, Value> {
+    record_in(&claude_code::chat_cwd(), extra)
+}
+
+fn record_in(dir: &Path, extra: Value) -> serde_json::Map<String, Value> {
+    let mut record = json!({ "sessionId": "sess-1", "cwd": dir.to_string_lossy() });
     for (k, v) in terms().as_object().unwrap() {
         record[k] = v.clone();
     }
@@ -187,9 +196,15 @@ pub async fn arguments_remove_built_in_tools_pin_settings_off_and_carry_the_sess
     assert_eq!(flag(&fresh, "--tools"), Some(""));
     assert!(
         fresh.contains(&"--strict-mcp-config".to_owned())
-            && fresh.contains(&"--disable-slash-commands".to_owned())
+            && !fresh.contains(&"--disable-slash-commands".to_owned())
     );
     assert_eq!(flag(&fresh, "--setting-sources"), Some(""));
+    // Every run, a chat's or a Bench round's, loads the same: no settings
+    // file, hooks off, and the bundled skills mcbench never offers off.
+    assert_eq!(
+        serde_json::from_str::<Value>(flag(&fresh, "--settings").unwrap()).unwrap(),
+        json!({ "disableAllHooks": true, "disableSkillShellExecution": true, "skillOverrides": { "run": "off", "verify": "off", "batch": "off", "debug": "off", "loop": "off", "doctor": "off", "claude-api": "off", "run-skill-generator": "off", "simplify": "off", "code-review": "off", "update-config": "off", "fewer-permission-prompts": "off", "plugin-authoring": "off", "deep-research": "off" } })
+    );
     assert_eq!(
         serde_json::from_str::<Value>(flag(&fresh, "--mcp-config").unwrap()).unwrap(),
         json!({ "mcpServers": { "mcbench": { "type": "stdio", "command": "/app/mcbench-lite", "args": ["tool-bridge", "/tmp/x.sock"] } } })
@@ -440,7 +455,7 @@ pub async fn a_first_turn_starts_a_saved_session_relays_its_tool_call_and_record
     );
     assert_eq!(
         read_session(&dir.join("data"), "conv-1", "claude-code").unwrap(),
-        Some(record_of(json!({ "lastSeen": "u1", "tasks": [] })))
+        Some(chat_record_of(json!({ "lastSeen": "u1", "tasks": [] })))
     );
     provider.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -803,7 +818,7 @@ pub async fn a_turn_stopped_mid_turn_leaves_its_session_recorded_from_init_and_t
         .unwrap();
     assert_eq!(
         read_session(&dir.join("data"), "conv-stopped", "claude-code").unwrap(),
-        Some(record_of(json!({ "lastSeen": "u1", "tasks": [] })))
+        Some(chat_record_of(json!({ "lastSeen": "u1", "tasks": [] })))
     );
     cancel.cancel();
     provider.close_chat("conv-stopped");
@@ -836,7 +851,7 @@ pub async fn a_turn_stopped_mid_turn_leaves_its_session_recorded_from_init_and_t
     );
     assert_eq!(
         read_session(&dir.join("data"), "conv-stopped", "claude-code").unwrap(),
-        Some(record_of(json!({ "lastSeen": "u2", "tasks": [] })))
+        Some(chat_record_of(json!({ "lastSeen": "u2", "tasks": [] })))
     );
     provider.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -1133,7 +1148,7 @@ pub async fn claude_code_files_a_session_of_the_shared_working_directory_under_i
         bridge: bridge(),
     };
     assert_eq!(
-        config.transcript_file("s-1"),
+        config.transcript_file(&cwd(), "s-1"),
         home.join(".claude")
             .join("projects")
             .join(&dashed)
@@ -1144,7 +1159,7 @@ pub async fn claude_code_files_a_session_of_the_shared_working_directory_under_i
         ..config
     };
     assert_eq!(
-        elsewhere.transcript_file("s-1"),
+        elsewhere.transcript_file(&cwd(), "s-1"),
         Path::new("/config/projects")
             .join(&dashed)
             .join("s-1.jsonl")
@@ -1161,8 +1176,12 @@ pub async fn deleting_a_chat_deletes_its_session_transcript_once_its_process_has
         home: Some(dir.join("config")),
         bridge: bridge(),
     };
-    let provider = ClaudeCode::new(config.clone(), None);
-    let folder = config.transcript_file("x").parent().unwrap().to_path_buf();
+    let provider = ClaudeCode::new(config.clone());
+    let folder = config
+        .transcript_file(&cwd(), "x")
+        .parent()
+        .unwrap()
+        .to_path_buf();
     std::fs::create_dir_all(&folder).unwrap();
     let files: Vec<_> = ["sess-1", "other-session", "sess-1-2"]
         .iter()

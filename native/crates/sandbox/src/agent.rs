@@ -927,12 +927,13 @@ fn raise_open_files() {
     }
 }
 
-/// Waits for the host's one connection on the vsock `port` (any CID).
+/// Listens on the vsock `port` (any CID): the host's first connection is
+/// the calls' stream, each later one a stream of `crate::vm_cli`'s.
 #[cfg(target_os = "linux")]
-fn vsock_accept(port: u32) -> std::io::Result<std::os::fd::OwnedFd> {
+fn vsock_listen(port: u32) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    // SAFETY: socket, bind, listen and accept on descriptors made here, with
-    // a zeroed sockaddr_vm of the right size.
+    // SAFETY: socket, bind and listen on a descriptor made here, with a
+    // zeroed sockaddr_vm of the right size.
     unsafe {
         let listener = libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
         if listener < 0 {
@@ -948,24 +949,51 @@ fn vsock_accept(port: u32) -> std::io::Result<std::os::fd::OwnedFd> {
             &address as *const libc::sockaddr_vm as *const libc::sockaddr,
             std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
         ) != 0
-            || libc::listen(listener.as_raw_fd(), 1) != 0
+            || libc::listen(listener.as_raw_fd(), 16) != 0
         {
             return Err(std::io::Error::last_os_error());
         }
+        Ok(listener)
+    }
+}
+
+/// The next connection on `listener`, and the CID it came from.
+#[cfg(target_os = "linux")]
+pub(crate) fn vsock_accept(
+    listener: &std::os::fd::OwnedFd,
+) -> std::io::Result<(std::os::fd::OwnedFd, u32)> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: accept4 on a listening descriptor we hold, into a zeroed
+    // sockaddr_vm of the size given.
+    unsafe {
+        let mut address: libc::sockaddr_vm = std::mem::zeroed();
+        let mut length = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
         let connection = libc::accept4(
             listener.as_raw_fd(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            &mut address as *mut libc::sockaddr_vm as *mut libc::sockaddr,
+            &mut length,
             libc::SOCK_CLOEXEC,
         );
         if connection < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(OwnedFd::from_raw_fd(connection))
+        Ok((OwnedFd::from_raw_fd(connection), address.svm_cid))
     }
 }
 
-const USAGE: &str = "usage: sandbox-agent serve <sandbox folder> <rootfs.tar.zst> <sha256> | guest <vsock port>|- <uid>:<gid> <cgroup folder> <sandbox folder> <rootfs.tar.zst> <sha256> | clock <file> | keep | netinit <spec> | binfmt <folder> <program...> | relay <port> <socket> -- <command...> | tool-bridge <socket> | codex <login> <tools> <harness> <uid>:<gid> cli|bridge|box ...";
+/// Waits for the host's first connection on `listener` (a connection from
+/// any other CID is closed unread).
+#[cfg(target_os = "linux")]
+fn host_connection(listener: &std::os::fd::OwnedFd) -> std::io::Result<std::os::fd::OwnedFd> {
+    loop {
+        let (connection, cid) = vsock_accept(listener)?;
+        if cid == libc::VMADDR_CID_HOST {
+            return Ok(connection);
+        }
+    }
+}
+
+const USAGE: &str = "usage: sandbox-agent serve <sandbox folder> <rootfs.tar.zst> <sha256> | guest <vsock port>|- <uid>:<gid> <cgroup folder> <sandbox folder> <rootfs.tar.zst> <sha256> | clock <file> | keep | netinit <spec> | binfmt <folder> <program...> | relay <port> <socket> -- <command...> | tool-bridge <socket> | codex <login> <tools> <harness> <uid>:<gid> cli|bridge|box ... | agy bridge|box ... | vm-stream <gateway> <argv...>";
 
 /// The agent program. `helper` is how this program is started (the
 /// program, and `sandbox-agent` before the arguments when it is
@@ -979,7 +1007,16 @@ const USAGE: &str = "usage: sandbox-agent serve <sandbox folder> <rootfs.tar.zst
 /// | `netinit <spec>` | the networked box's set-up inside pasta's namespaces |
 /// | `binfmt <folder> <program...>` | a guest's box start: the program (bubblewrap, or pasta) in a user and mount namespace of the box's own with an empty binfmt_misc mounted on the folder (`linux::keeper::own_binfmt`) |
 /// | `codex <login> <tools> <harness> <uid>:<gid> <verb> ...` | the Codex CLI in the app's WSL distro, started as root by `wsl.exe` (`crate::wsl_codex`): its login, tools and harness folders mounted, then Codex outside the box (`cli`), the run's tool bridge (`bridge`) or the box (`box`) |
+/// | `agy bridge <run>` \| `agy box <run> <log> <hosts> -- <box...>` | a stream's process in the macOS VM, started by the agent for a stream of the host's (`crate::vm_cli`): the run's tool bridge, or the Antigravity CLI's box |
+/// | `vm-stream <gateway> <argv...>` | on the Mac: the stream of `argv` in the app's VM through its socket `gateway`, on this process's stdin, stdout and stderr (`crate::vm_cli::stream_main`) |
 pub fn main(helper: Vec<OsString>, args: &[String]) -> ! {
+    #[cfg(unix)]
+    if let [verb, gateway, argv @ ..] = args
+        && verb == "vm-stream"
+        && !argv.is_empty()
+    {
+        crate::vm_cli::stream_main(gateway, argv)
+    }
     #[cfg(target_os = "linux")]
     match args
         .iter()
@@ -1005,6 +1042,9 @@ pub fn main(helper: Vec<OsString>, args: &[String]) -> ! {
         ["codex", login, tools, harness, ids, verb @ ..] if !verb.is_empty() => {
             crate::wsl_codex::main(login, tools, harness, ids, &args[5..])
         }
+        // A stream's process in the macOS VM (`crate::vm_cli`), as the
+        // agent's user.
+        ["agy", verb @ ..] if !verb.is_empty() => crate::vm_cli::main(&args[1..]),
         ["keep"] => crate::linux::keeper::keep(),
         ["clock", file] => clock(std::path::Path::new(file)),
         ["netinit", spec] => crate::linux::keeper::netinit(std::path::Path::new(spec)),
@@ -1044,7 +1084,16 @@ pub fn main(helper: Vec<OsString>, args: &[String]) -> ! {
             raise_open_files();
             become_user(uid, gid);
             let connection = port.map(|port| {
-                vsock_accept(port).unwrap_or_else(|error| {
+                let accepted = vsock_listen(port).and_then(|listener| {
+                    let first = host_connection(&listener)?;
+                    // The host's later connections are streams (the
+                    // Antigravity CLI's box and bridge), each process's
+                    // cgroup under the delegated folder.
+                    let cgroup = std::path::PathBuf::from(cgroup);
+                    std::thread::spawn(move || crate::vm_cli::serve_streams(listener, cgroup));
+                    Ok(first)
+                });
+                accepted.unwrap_or_else(|error| {
                     eprintln!("mcbench sandbox agent: vsock port {port}: {error}");
                     std::process::exit(1)
                 })

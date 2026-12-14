@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vm-build.sh [--no-profile] <tree> <data bundle> <update key file> <linux files folder> <out folder>
 #
-# On adipc: the release build of the Windows x64 payload with MSVC in a fresh
+# On linux-host: the release build of the Windows x64 payload with MSVC in a fresh
 # overlay of the Windows 11 VM's hold slot (hold.sh), with
 # native/packaging/build/windows.ps1, as bench: with the profile (pgo.md),
 # or with --no-profile its -NoProfile (for tests only: pgo.md, Windows builds
@@ -9,7 +9,7 @@
 # the cache disk between runs. The payload comes back to
 # <out folder>, which must not exist.
 #
-#   <tree>               a tree brought to adipc by content (git ls-files of native
+#   <tree>               a tree brought to linux-host by content (git ls-files of native
 #                        core renderer server scripts package.json package-lock.json
 #                        README.md LICENSE NOTICE.md: the corpus recording's
 #                        maker, pgo-workload.js, copies server/, scripts/,
@@ -22,7 +22,7 @@
 # The build's update feed is the address of the staging feed's latest.json as
 # the guest sees the host, $FEED, where vm-test.sh serves release B.
 #
-# Stage five's own cache disk, ~/mcbench-native-scratch/s5/win/cache.qcow2 (a
+# Stage five's own cache disk, ~/mcbench-scratch/s5/win/cache.qcow2 (a
 # sparse 40 GiB qcow2, an NTFS volume labelled mcbs5cache, made when missing),
 # holds only cargo's registry, so each build is cold and the disk stays at
 # about the registry's size; deleting it is always safe. It is never the
@@ -71,4 +71,4 @@ mkdir -p "$(dirname "$DEST")"
 bg_wait from_guest C:/mcb/out "$DEST"
 (cd "$DEST" && sha256sum -- *)
 if [ "$PROFILE" = 1 ]; then bg_wait from_guest C:/mcb/out.profdata "$DEST.profdata"; bg_wait from_guest C:/mcb/out.pgo.log "$DEST.pgo.log"; fi
-echo "vm-build: the payload is in $DEST; the cache disk takes $(du -h "$CACHE" | cut -f1) on adipc"
+echo "vm-build: the payload is in $DEST; the cache disk takes $(du -h "$CACHE" | cut -f1) on linux-host"

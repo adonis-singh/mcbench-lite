@@ -60,7 +60,7 @@
 # key that signed release B), so its updater reads release B from the host.
 #
 # Results (logs, listings, timings, screenshots) go to
-# ~/mcbench-native-scratch/s5/win/results/vm-test-<time>/.
+# ~/mcbench-scratch/s5/win/results/vm-test-<time>/.
 set -euo pipefail
 
 fail() { echo "vm-test.sh: $*" >&2; exit 1; }

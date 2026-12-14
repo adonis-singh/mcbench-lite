@@ -58,9 +58,12 @@
 //! overwriting or deleting it failed), a tampered `latest.json` or asset
 //! refused, and key rotation (the current key signs the next public key).
 //! This crate's tests: `tests/updater.rs` (a local file server, the app's
-//! own client, key pairs made at test time with the `minisign` crate),
-//! `tests/feed.rs` (keygen, pack, sign, serve, check, download, install and
-//! the start's swap of a waiting download, end to end) and the
+//! own client, key pairs made at test time with the `minisign` crate; no
+//! test there starts a process, whose child would share its lock files
+//! until it execs), `tests/moved_payload.rs` (a program in a moved payload
+//! run as a child process), `tests/feed.rs` (keygen, pack, sign, serve,
+//! check, download, install and the start's swap of a waiting download,
+//! end to end) and the
 //! failure-injection tests of `src/swap.rs`, which fail every step of every
 //! swap once, with the exchange and without it, and compare the install's
 //! files before and after.
@@ -545,6 +548,16 @@ impl Installed {
                 let file = appimage.ok_or_else(|| {
                     "APPIMAGE is not set, so the AppImage file to replace is unknown.".to_string()
                 })?;
+                if !file.is_absolute()
+                    || file
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(format!(
+                        "APPIMAGE ({}) must be a normalized absolute path.",
+                        file.display()
+                    ));
+                }
                 Ok(Installed {
                     target,
                     path: file.clone(),

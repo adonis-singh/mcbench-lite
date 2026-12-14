@@ -10,7 +10,7 @@
 #   <version>   MAJOR.MINOR.PATCH
 #
 # Where makensis runs:
-#   Linux (adipc)    NSIS 3.11-1 from Debian 13's snapshot of 2026-11-04 in a
+#   Linux (linux-host)    NSIS 3.11-1 from Debian 13's snapshot of 2026-11-04 in a
 #                    container of debian:13 pinned by digest, --rm --cpus 1,
 #                    named mcbn-s5-win-nsis; it needs Docker and the network
 #                    (apt-get fetches nsis each run, about 2 MB).

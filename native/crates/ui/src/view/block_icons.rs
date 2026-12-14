@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::Core;
 use crate::view::theme::colour;

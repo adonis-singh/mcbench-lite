@@ -16,9 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::{
-    BoxShadow, FontWeight, Hsla, Pixels, Rgba, SharedString, Styled, point, px, relative,
-};
+use gpui::{BoxShadow, FontWeight, Hsla, Pixels, Rgba, SharedString, Styled, point, px, relative};
 
 /// Dark (the default) or light.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,7 +246,7 @@ pub fn fade(a: Rgba, p: f32) -> Rgba {
 /// force).
 pub mod colour {
     use super::{fade, mix, palette};
-    use gpui_kit::Hsla;
+    use gpui::Hsla;
 
     macro_rules! token {
         ($($(#[$doc:meta])* $name:ident => $field:ident;)*) => {
@@ -371,7 +369,7 @@ pub mod colour {
     // bridge's overlays: `web/bluemap-bridge.js` 51-72, 958-989).
     /// `rgba(12, 12, 12, 0.86)`: a build label's pill (`.mcbench-tag`).
     pub fn live_tag() -> Hsla {
-        gpui_kit::Rgba {
+        gpui::Rgba {
             r: 12. / 255.,
             g: 12. / 255.,
             b: 12. / 255.,
@@ -381,11 +379,11 @@ pub mod colour {
     }
     /// `#f5f5f5`: a build label's text.
     pub fn live_tag_text() -> Hsla {
-        gpui_kit::rgb(0xf5f5f5).into()
+        gpui::rgb(0xf5f5f5).into()
     }
     /// `rgba(12, 12, 12, 0.62)`: the player hint's pill.
     pub fn live_hud() -> Hsla {
-        gpui_kit::Rgba {
+        gpui::Rgba {
             r: 12. / 255.,
             g: 12. / 255.,
             b: 12. / 255.,
@@ -395,25 +393,25 @@ pub mod colour {
     }
     /// `#d8d3c8`: the player hint's text.
     pub fn live_hud_text() -> Hsla {
-        gpui_kit::rgb(0xd8d3c8).into()
+        gpui::rgb(0xd8d3c8).into()
     }
     /// `#ffd7a8`: a player note's text.
     pub fn live_note_text() -> Hsla {
-        gpui_kit::rgb(0xffd7a8).into()
+        gpui::rgb(0xffd7a8).into()
     }
     /// White: the crosshair, the centre mark.
     pub fn live_mark() -> Hsla {
-        gpui_kit::rgb(0xffffff).into()
+        gpui::rgb(0xffffff).into()
     }
     /// `#f5f5f5`: a selection marker's ring (`.mcbench-icon`,
     /// web/bluemap-bridge.js:71).
     pub fn live_mark_ring() -> Hsla {
-        gpui_kit::rgb(0xf5f5f5).into()
+        gpui::rgb(0xf5f5f5).into()
     }
     /// `rgba(12, 12, 12, 0.86)`: an empty selection marker
     /// (`.mcbench-icon.empty`, web/bluemap-bridge.js:72).
     pub fn live_mark_empty() -> Hsla {
-        gpui_kit::Rgba {
+        gpui::Rgba {
             r: 12. / 255.,
             g: 12. / 255.,
             b: 12. / 255.,
@@ -424,27 +422,27 @@ pub mod colour {
     /// BlueMap's bar's buttons (`--theme-bg` of BlueMap 5.22's dark theme,
     /// `.theme-dark` in its baked `index-BgiqB2rB.css`): `#181818`.
     pub fn live_bar() -> Hsla {
-        gpui_kit::rgb(0x181818).into()
+        gpui::rgb(0x181818).into()
     }
     /// A hovered button (`--theme-bg-hover`): `#222`.
     pub fn live_bar_hover() -> Hsla {
-        gpui_kit::rgb(0x222222).into()
+        gpui::rgb(0x222222).into()
     }
     /// An active button and the separators (`--theme-bg-light`): `#444`.
     pub fn live_bar_light() -> Hsla {
-        gpui_kit::rgb(0x444444).into()
+        gpui::rgb(0x444444).into()
     }
     /// The bar's text (`--theme-fg`): `#fff`.
     pub fn live_bar_text() -> Hsla {
-        gpui_kit::rgb(0xffffff).into()
+        gpui::rgb(0xffffff).into()
     }
     /// Its icons and labels (`--theme-fg-light`): `#aaa`.
     pub fn live_bar_dim() -> Hsla {
-        gpui_kit::rgb(0xaaaaaa).into()
+        gpui::rgb(0xaaaaaa).into()
     }
     /// `rgba(0, 0, 0, 0.78)`: the lightbox's backdrop (`.lightbox`).
     pub fn lightbox_scrim() -> Hsla {
-        gpui_kit::Rgba {
+        gpui::Rgba {
             r: 0.,
             g: 0.,
             b: 0.,
@@ -515,25 +513,10 @@ pub mod colour {
     pub fn error_dismiss_hover() -> Hsla {
         fade(palette().redstone, 0.16).into()
     }
-    // par-chat (stage four's parity pass)
-    /// The composer's Stop (`.composer-controls > .stop`, S:1869-1878):
-    /// `--redstone` mixed into `--well` at 10%, 17% on hover.
+    /// The composer's Stop button fill (T3 Code `bg-destructive/90`, hover
+    /// `bg-destructive`): solid redstone at 90%, 100% on hover.
     pub fn stop_face(hover: bool) -> Hsla {
-        mix(
-            palette().redstone,
-            if hover { 0.17 } else { 0.10 },
-            palette().well,
-        )
-        .into()
-    }
-    /// Its border: `--redstone` mixed into `--line` at 25%, 45% on hover.
-    pub fn stop_border(hover: bool) -> Hsla {
-        mix(
-            palette().redstone,
-            if hover { 0.45 } else { 0.25 },
-            palette().line,
-        )
-        .into()
+        fade(palette().redstone, if hover { 1.0 } else { 0.90 }).into()
     }
     /// Send's hover (`.send:hover:not(:disabled)`): `--bone` 88% with `--ash`.
     pub fn send_hover() -> Hsla {
@@ -750,7 +733,7 @@ pub const LIGHT_SHADOWS: Shadows = Shadows {
 /// The shadows by name, as GPUI box shadows.
 pub mod shadow {
     use super::{DARK_SHADOWS, LIGHT_SHADOWS, Layer, Mode, Shadows, fade, mode, palette};
-    use gpui_kit::{BoxShadow, Rgba};
+    use gpui::{BoxShadow, Rgba};
 
     fn shadows() -> &'static Shadows {
         match mode() {
@@ -927,7 +910,7 @@ fn box_shadow(l: Layer) -> BoxShadow {
 /// 1.16, 1.19).
 pub mod sidebar {
     use super::{fade, layer, mix, palette, shadow};
-    use gpui_kit::{BoxShadow, Hsla, Rgba};
+    use gpui::{BoxShadow, Hsla, Rgba};
 
     /// `conv-pulse`'s `from`: `color-mix(in srgb, var(--bone) 78%, var(--bedrock))`.
     pub fn pulse_light() -> Rgba {
@@ -984,7 +967,7 @@ pub mod sidebar {
 /// Settings' own colours and shadows (`style-viewer-routes.md` 1.10, 1.11).
 pub mod settings {
     use super::{fade, layer, mix, palette, shadow};
-    use gpui_kit::{BoxShadow, Hsla, Rgba};
+    use gpui::{BoxShadow, Hsla, Rgba};
 
     /// `.overlay`: `rgba(0, 0, 0, 0.62)`.
     pub fn scrim() -> Hsla {
@@ -995,6 +978,28 @@ pub mod settings {
             a: 0.62,
         }
         .into()
+    }
+    /// Full-window scrim behind secondary modals (e.g. Add provider).
+    pub fn modal_scrim() -> Hsla {
+        Rgba {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 0.72,
+        }
+        .into()
+    }
+    /// Elevated modal hairline border.
+    pub fn modal_border() -> Hsla {
+        fade(palette().bone, 0.11).into()
+    }
+    /// Selected tile fill in Add provider.
+    pub fn selected_tile_bg() -> Hsla {
+        fade(palette().waiting, 0.11).into()
+    }
+    /// Selected tile border in Add provider.
+    pub fn selected_tile_border() -> Hsla {
+        fade(palette().waiting, 0.65).into()
     }
     /// `.s-section-head h4`: `color-mix(in srgb, var(--bone) 70%, transparent)`.
     pub fn section_head() -> Hsla {

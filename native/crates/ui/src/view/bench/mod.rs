@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::shell::announce::Announcer;
 use super::shell::lists::Lists;

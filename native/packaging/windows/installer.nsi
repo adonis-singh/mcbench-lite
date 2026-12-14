@@ -353,7 +353,11 @@ Function un.UnregisterWslDistro
     Return
   ${EndIf}
   ; The uninstaller is a 32-bit program: wsl.exe is in the 64-bit System32,
-  ; which it reaches as Sysnative.
+  ; which it reaches as Sysnative. If WSL is no longer installed, skip it so
+  ; the uninstaller is not wedged.
+  ${IfNot} ${FileExists} "$WINDIR\Sysnative\wsl.exe"
+    Return
+  ${EndIf}
   ExecWait '"$WINDIR\Sysnative\wsl.exe" --unregister ${NAME}' $0
   ${If} $0 != 0
     !insertmacro STOP_WITH "wsl.exe --unregister ${NAME} failed with exit code $0, so nothing was removed; run it yourself, then the uninstaller again."

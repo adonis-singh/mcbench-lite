@@ -7,9 +7,9 @@
 //! files are read; a new chat without a model says so in a notice. Typing
 //! anywhere outside a field goes into the composer ([`type_ahead`]).
 
-use gpui_kit::component::input::Textarea;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use crate::view::input::Textarea;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::super::icons::{self, Icon};
 use super::super::{Activate, colour, ring};
@@ -267,6 +267,7 @@ impl ChatPane {
                 })
                 .collect(),
             selections: draft.selections.clone(),
+            at_ms: Some(super::now_ms()),
         });
         self.phase = turn::turn_to(&self.phase, Turn::Sending);
         self.pending = Some(Pending {
@@ -349,22 +350,15 @@ impl ChatPane {
                     .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx))),
             )
             .size(px(32.))
+            .flex_none()
             .rounded_full()
             .flex()
             .items_center()
             .justify_center()
-            // par-chat: `.stop`'s border and fills (S:1869-1878).
-            .border_1()
-            .border_color(colour::stop_border(false))
             .bg(colour::stop_face(false))
-            .text_color(colour::err())
             .cursor_pointer()
-            .hover(|s| {
-                s.text_color(colour::bone())
-                    .bg(colour::stop_face(true))
-                    .border_color(colour::stop_border(true))
-            })
-            .child(icons::icon(Icon::Stop, 13.))
+            .hover(|s| s.bg(colour::stop_face(true)))
+            .child(div().size(px(10.)).rounded(px(2.)).bg(colour::white()))
         } else {
             ring(
                 div()
@@ -418,13 +412,15 @@ impl ChatPane {
             (self.bench.surface != super::bench::Surface::Chat).then(|| self.bench_controls(cx));
         let pickers = super::controls::footer_pickers(&self.pickers);
         // bench agent: the prompts button.
-        let palette_open = self.palette.as_ref().is_some_and(|p| p.search.is_some());
+        let palette_open = self.palette.is_some();
         let prompts_button = super::super::controls::Button::icon(
             "prompts-button",
             Icon::Prompts,
             "Insert a saved prompt",
         )
-        .tip("Prompts (type / in the message)")
+        // slash agent: `/` is the CLI's menu now; the palette is this
+        // button's alone.
+        .tip("Prompts")
         .toggled(palette_open)
         .pressed(palette_open)
         .on_press({
@@ -591,7 +587,9 @@ impl ChatPane {
         // bench agent: the prompt palette, and the prompt boxes' look
         // (`.ce-field-input`).
         let palette = self.palette_element(window, cx);
-        let field_style = gpui_kit::component::input::InlineFieldStyle {
+        // slash agent: the `/` menu, where the palette sits.
+        let palette = palette.or_else(|| self.slash_element(window, cx));
+        let field_style = crate::view::input::InlineFieldStyle {
             background: colour::bedrock(),
             border: colour::input_line(),
             focus_border: colour::bone().opacity(0.4),
@@ -650,7 +648,7 @@ impl ChatPane {
                     // A paste of files, pictures or a copied message is the
                     // composer's; plain text goes on to the text box.
                     .capture_action(cx.listener(
-                        |this, _: &gpui_kit::component::input::Paste, window, cx| {
+                        |this, _: &crate::view::input::Paste, window, cx| {
                             if this.paste(window, cx) {
                                 cx.stop_propagation();
                             }
@@ -659,41 +657,51 @@ impl ChatPane {
                     // The text box sends on Enter (`PressEnter`) and passes
                     // the key on; it ends here, or the platform would type
                     // the key's newline into the cleared box.
-                    .on_action(cx.listener(|_, _: &gpui_kit::component::input::Enter, _, _| {}))
+                    .on_action(cx.listener(|_, _: &crate::view::input::Enter, _, _| {}))
                     // bench agent: the palette's keys come first (Up, Down,
-                    // Enter, Tab, Escape); then Tab and Shift+Tab walk a
-                    // prompt's fill-ins while there are any.
+                    // Enter, Tab, Escape), after the `/` menu's (slash
+                    // agent); then Tab and Shift+Tab walk a prompt's
+                    // fill-ins while there are any.
                     .capture_action(cx.listener(
-                        |this, _: &gpui_kit::component::input::MoveDown, window, cx| {
-                            if this.palette_key("down", false, window, cx) {
+                        |this, _: &crate::view::input::MoveDown, window, cx| {
+                            if this.slash_key("down", false, window, cx)
+                                || this.palette_key("down", false, window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         },
                     ))
                     .capture_action(cx.listener(
-                        |this, _: &gpui_kit::component::input::MoveUp, window, cx| {
-                            if this.palette_key("up", false, window, cx) {
+                        |this, _: &crate::view::input::MoveUp, window, cx| {
+                            if this.slash_key("up", false, window, cx)
+                                || this.palette_key("up", false, window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         },
                     ))
                     .capture_action(cx.listener(
-                        |this, e: &gpui_kit::component::input::Enter, window, cx| {
-                            if this.palette_key("enter", e.shift, window, cx) {
+                        |this, e: &crate::view::input::Enter, window, cx| {
+                            if this.slash_key("enter", e.shift, window, cx)
+                                || this.palette_key("enter", e.shift, window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         },
                     ))
                     .capture_action(cx.listener(
-                        |this, _: &gpui_kit::component::input::Escape, window, cx| {
-                            if this.palette_key("escape", false, window, cx) {
+                        |this, _: &crate::view::input::Escape, window, cx| {
+                            if this.slash_key("escape", false, window, cx)
+                                || this.palette_key("escape", false, window, cx)
+                            {
                                 cx.stop_propagation();
                             }
                         },
                     ))
                     .capture_action(cx.listener(
-                        |this, _: &gpui_kit::component::input::IndentInline, window, cx| {
-                            if this.palette_key("tab", false, window, cx)
+                        |this, _: &crate::view::input::IndentInline, window, cx| {
+                            if this.slash_key("tab", false, window, cx)
+                                || this.palette_key("tab", false, window, cx)
                                 || this.step_field(false, cx)
                             {
                                 cx.stop_propagation();
@@ -701,7 +709,7 @@ impl ChatPane {
                         },
                     ))
                     .capture_action(cx.listener(
-                        |this, _: &gpui_kit::component::input::OutdentInline, _, cx| {
+                        |this, _: &crate::view::input::OutdentInline, _, cx| {
                             if this.step_field(true, cx) {
                                 cx.stop_propagation();
                             }

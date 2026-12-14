@@ -2,7 +2,7 @@
 #
 # The release build of the Windows x64 payload folder, with MSVC, on an x64
 # Windows machine (a GitHub windows-2025 runner,
-# or the Windows 11 VM on adipc through native/packaging/test/windows/vm-build.sh).
+# or the Windows 11 VM on linux-host through native/packaging/test/windows/vm-build.sh).
 # Windows PowerShell 5.1 or later.
 #
 # The payload is what native/packaging/windows/installer.sh packs and what
@@ -174,8 +174,17 @@ try {
     New-Item -ItemType Directory -Force $raw | Out-Null
     $pin = (Get-Content -LiteralPath (Join-Path $Repository 'native\packaging\build\node-pins.txt') | Where-Object { $_ -match '^windows-x86_64 ' }) -split ' '
     $zip = Join-Path $pgo 'node.zip'
-    if (-not (Test-Path -LiteralPath $zip)) { Invoke-WebRequest -UseBasicParsing -Uri $pin[1] -OutFile "$zip.part"; Move-Item -LiteralPath "$zip.part" -Destination $zip }
-    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower() -ne $pin[2]) { Fail "$zip from $($pin[1]) is not the pinned file (sha256 $($pin[2]))." }
+    if (-not (Test-Path -LiteralPath $zip)) {
+      $part = "$zip.part.$PID"
+      Invoke-WebRequest -UseBasicParsing -Uri $pin[1] -OutFile $part
+      if ((Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLower() -ne $pin[2]) {
+        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+        Fail "$zip from $($pin[1]) is not the pinned file (sha256 $($pin[2]))."
+      }
+      Move-Item -LiteralPath $part -Destination $zip
+    } else {
+      if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower() -ne $pin[2]) { Fail "$zip from $($pin[1]) is not the pinned file (sha256 $($pin[2]))." }
+    }
     Expand-Archive -LiteralPath $zip -DestinationPath $node
     $nodeExe = (Get-ChildItem -LiteralPath $node -Recurse -Filter 'node.exe' | Select-Object -First 1).FullName
     Invoke-Native 'the instrumented cargo build of mcbench-lite failed' 'cargo' @('build', '--release', '--locked', '--target', $triple, '-p', 'mcbench-lite', '--features', 'shipped-data',

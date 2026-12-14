@@ -15,10 +15,9 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use crate::view::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::library::Library;
 use crate::state::prompts;
@@ -1106,7 +1105,7 @@ impl Render for PromptEditor {
                             // pictures, are the editor's paste; plain text
                             // goes on to the text box.
                             .capture_action(cx.listener(
-                                |this, _: &gpui_kit::component::input::Paste, window, cx| {
+                                |this, _: &crate::view::input::Paste, window, cx| {
                                     if this.paste(window, cx) {
                                         cx.stop_propagation();
                                     }
@@ -1126,23 +1125,18 @@ impl Render for PromptEditor {
     }
 }
 
-/// The empty library's line, its `/` and `{{style}}` marked as the page's
-/// `kbd` and `code`.
+/// The empty library's line, its `{{style}}` marked as the page's `code`
+/// (slash agent: `/` no longer inserts a prompt, so the page's `Type / in
+/// a message to insert a prompt.` is gone; the prompts button does it).
 fn empty_line() -> StyledText {
-    const LINE: &str = "Save build requests you reuse. Type / in a message to insert one, and write {{style}} for parts you fill in each time.";
+    const LINE: &str = "Write {{style}} for parts you fill in each time.";
     let mark = HighlightStyle {
         color: Some(colour::bone()),
         background_color: Some(colour::raised()),
         ..Default::default()
     };
-    let at = |part: &str| {
-        let start = LINE.find(part).expect("the line holds it");
-        start..start + part.len()
-    };
-    StyledText::new(LINE).with_highlights([
-        (at(" / ").start + 1..at(" / ").end - 1, mark),
-        (at("{{style}}"), mark),
-    ])
+    let start = LINE.find("{{style}}").expect("the line holds it");
+    StyledText::new(LINE).with_highlights([(start..start + "{{style}}".len(), mark)])
 }
 
 /// `var(--highlight), var(--shadow-panel)`.
@@ -1152,10 +1146,9 @@ fn raised_panel() -> Vec<BoxShadow> {
     shadows
 }
 
-/// `.pe-ai-menu`: `Choose what the AI works from`, two items each with its
-/// line under it (`Improve the text`, `Rewrites what is in the editor`;
-/// `Write from a note`, `Opens a box for a short description`), the one in
-/// use checked.
+/// `.pe-ai-menu`: `Choose what the AI works from`, two items (`Improve the
+/// text`, `Write from a note`), the one in use checked. The page's line
+/// under each, which restated it, is gone (inventory README, 2.0.1).
 fn ai_menu(
     state: &Entity<PopoverState>,
     from_note: bool,
@@ -1163,14 +1156,7 @@ fn ai_menu(
     cx: &mut App,
 ) -> AnyElement {
     use crate::view::{Activate, MoveFirst, MoveLast, MoveNext, MovePrevious};
-    const ITEMS: [(&str, &str, bool); 2] = [
-        ("Improve the text", "Rewrites what is in the editor", false),
-        (
-            "Write from a note",
-            "Opens a box for a short description",
-            true,
-        ),
-    ];
+    const ITEMS: [(&str, bool); 2] = [("Improve the text", false), ("Write from a note", true)];
     let fonts = fonts(cx);
     let count = ITEMS.len();
     let mut list = div()
@@ -1206,7 +1192,7 @@ fn ai_menu(
             _ => list.on_action(move |_: &MoveLast, w, cx| mover(w, cx)),
         };
     }
-    for (index, (label, hint, note)) in ITEMS.into_iter().enumerate() {
+    for (index, (label, note)) in ITEMS.into_iter().enumerate() {
         let selected = note == from_note;
         let focus = state.update(cx, |s, cx| s.item(index, cx));
         let choose: crate::view::Press = {
@@ -1222,7 +1208,7 @@ fn ai_menu(
                 div()
                     .id(("ai-menu-item", index))
                     .role(Role::MenuItemRadio)
-                    .aria_label(format!("{label} {hint}"))
+                    .aria_label(label)
                     .aria_toggled(if selected {
                         accesskit::Toggled::True
                     } else {
@@ -1246,23 +1232,10 @@ fn ai_menu(
             .cursor_pointer()
             .hover(|s| s.bg(colour::hover()))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(
-                        theme::text(div(), TextKind::Button, &fonts)
-                            .text_size(px(13.))
-                            .font_weight(FontWeight(500.))
-                            .child(label),
-                    )
-                    .child(
-                        theme::text(div(), TextKind::Button, &fonts)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight(400.))
-                            .text_color(colour::dim())
-                            .child(hint),
-                    ),
+                theme::text(div(), TextKind::Button, &fonts)
+                    .text_size(px(13.))
+                    .font_weight(FontWeight(500.))
+                    .child(label),
             )
             .when(selected, |d| d.child(icons::icon(Icon::Check, 14.))),
         );

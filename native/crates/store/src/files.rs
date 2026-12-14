@@ -267,10 +267,8 @@ impl Store {
         };
         let images = self.folder.images();
         let file = normalize(&images.join(chat).join(name));
-        if !file
-            .to_string_lossy()
-            .starts_with(&*images.to_string_lossy())
-        {
+        let inside = format!("{}{}", images.display(), std::path::MAIN_SEPARATOR);
+        if !file.to_string_lossy().starts_with(&inside) {
             return Err(Error::plain("Bad image path"));
         }
         Ok(file)

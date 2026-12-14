@@ -19,6 +19,10 @@ pub const PLACING_BUILDS: &str = "Placing every build\u{2026}";
 pub const EMPTY_PREPARING: &str = "The world shows here once the app is ready.";
 /// Build mode's empty text.
 pub const EMPTY_BUILD: &str = "Open a chat to view its world.";
+/// The cover's text when a chat's world has no blocks yet.
+pub const EMPTY_CHAT: &str = "Nothing built yet. Send a prompt to start building.";
+/// The cover's text when a bench round's world has no blocks yet.
+pub const EMPTY_BENCH: &str = "Nothing built yet.";
 /// The toolbar's name.
 pub const TOOLBAR: &str = "Live world";
 /// The pane's accessible name.
@@ -30,7 +34,7 @@ pub const TICKS_TITLE: &str = "Ticks since the build was placed";
 /// Step's title.
 pub const STEP: &str = "Step one tick";
 /// Restart's title.
-pub const RESTART: &str = "Restart from the build";
+pub const RESTART: &str = "Reset world state";
 /// Fill's title, beside the chat.
 pub const FILL: &str = "Fill the window";
 /// Fill's title, filling the window.
@@ -62,10 +66,11 @@ pub const DAY_NIGHT: &str = "Day/Night";
 pub const ZOOM_IN: &str = "Zoom in";
 /// The zoom out button.
 pub const ZOOM_OUT: &str = "Zoom out";
-/// The hint of player mode before the pointer is taken.
-pub const HINT_FREE: &str = "Click to look around";
 /// The hint of player mode while the pointer is taken.
 pub const HINT_TAKEN: &str = "WASD move \u{b7} Space jump (twice: fly) \u{b7} Shift sneak \u{b7} Ctrl sprint \u{b7} Right-click use \u{b7} Esc frees the mouse";
+/// The hint of spectator mode while the pointer is taken.
+pub const SPECTATOR_HINT_TAKEN: &str =
+    "WASD fly \u{b7} Space up \u{b7} Shift down \u{b7} Scroll speed \u{b7} Esc frees the mouse";
 /// A note shown when player mode is asked of a world that does not run.
 pub const NEEDS_RUNNING: &str = "Player mode needs a running world.";
 /// The note when the world let the player go (`web/bluemap-bridge.js` 203).
@@ -165,6 +170,18 @@ pub fn chrome(seen: &Seen) -> Chrome {
     // The core's state for another view (one asked for and not answered
     // yet) is not this view's.
     let state = seen.state.filter(|s| s.view.as_ref() == Some(view));
+    if state.is_some_and(|s| s.phase == LivePhase::Shown && s.blocks == 0) {
+        let text = if view.0.starts_with("bench:") {
+            EMPTY_BENCH
+        } else {
+            EMPTY_CHAT
+        };
+        return Chrome {
+            cover: Some((text.to_string(), None)),
+            banner: None,
+            toolbar: false,
+        };
+    }
     let banner = state.and_then(|s| match (&s.phase, &s.running) {
         (
             LivePhase::Failed {
@@ -635,6 +652,25 @@ mod tests {
             ..seen(Some(&chat), Some(&s))
         });
         assert_eq!((c.cover, c.banner, c.toolbar), (None, None, true));
+    }
+
+    #[test]
+    fn an_empty_shown_world_shows_a_single_empty_cover_without_an_error_banner() {
+        let chat = ViewKey("c".into());
+        let mut s = state("c", LivePhase::Shown, None);
+        s.blocks = 0;
+        let c = chrome(&seen(Some(&chat), Some(&s)));
+        assert_eq!(c.cover, Some((EMPTY_CHAT.into(), None)));
+        assert_eq!(c.banner, None);
+        assert!(!c.toolbar);
+
+        let bench = ViewKey("bench:b:1".into());
+        let mut sb = state("bench:b:1", LivePhase::Shown, None);
+        sb.blocks = 0;
+        let cb = chrome(&seen(Some(&bench), Some(&sb)));
+        assert_eq!(cb.cover, Some((EMPTY_BENCH.into(), None)));
+        assert_eq!(cb.banner, None);
+        assert!(!cb.toolbar);
     }
 
     #[test]

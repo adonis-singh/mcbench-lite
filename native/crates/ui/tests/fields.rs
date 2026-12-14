@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use common::*;
 use gpui::{Entity, TestAppContext, VisualTestContext, px};
-use gpui_kit::component::input::{InlineField, InlineFieldError, TextareaState};
 use mcbench_ui::state::place::Place;
+use mcbench_ui::view::input::{InlineField, InlineFieldError, TextareaState};
 
 /// The text box's own undo and redo (gpui-base `src/input/base/state.rs`
 /// key bindings): Cmd-Z and Cmd-Shift-Z on macOS, Ctrl-Z and Ctrl-Y

@@ -154,6 +154,7 @@ pub struct Level {
     // torch burnout (RedstoneTorchBlock.Toggle). Java's field is null until
     // the first check, which behaves as an empty deque.
     pub redstone_toggles: VecDeque<(Pos, i64)>,
+    pub redstone_toggle_counts: FastMap<Pos, u32>,
     // RedStoneWireBlock.shouldSignal: the wire block's one field, false only
     // while it reads its neighbours' signals (blocks/wire.rs).
     pub wire_should_signal: bool,
@@ -244,6 +245,7 @@ impl Level {
             tickers_in_level: FastMap::default(),
             changes: None,
             redstone_toggles: VecDeque::new(),
+            redstone_toggle_counts: FastMap::default(),
             wire_should_signal: true,
             entities: Entities::new(),
             shared_random: Random::new(seed),
@@ -588,21 +590,14 @@ impl Level {
     // LevelChunk.setBlockState: the state before, or none if nothing changed
     // (or the block was replaced again while the old one was removed).
     fn chunk_set_block_state(&mut self, pos: Pos, state: State, flags: i32) -> Option<State> {
-        let only_air = self.world.section_has_only_air(pos);
-        if only_air && self.is_air(state) {
-            return None;
-        }
-        let old = self.world.set(pos, state);
-        if old == state {
-            return None;
-        }
-        self.world.update_heightmaps(self.reg, pos, state);
-        let has_only_air = self.world.section_has_only_air(pos);
+        let (old, only_air, has_only_air) = self.world.set_with_heightmaps(self.reg, pos, state)?;
         if only_air != has_only_air {
             self.light.update_section_status(pos.x() >> 4, pos.y() >> 4, pos.z() >> 4, has_only_air);
         }
         if self.has_different_light_properties(old, state) {
-            self.light.check_block(pos);
+            let sky_dirty = (self.reg.light_properties(old) & 0xFF) != (self.reg.light_properties(state) & 0xFF)
+                || (self.reg.flags(old) | self.reg.flags(state)) & crate::registry::USE_SHAPE_FOR_LIGHT != 0;
+            self.light.check_block(pos, sky_dirty);
         }
         let block = self.block(state);
         let block_changed = self.block(old) != block;
@@ -1239,16 +1234,23 @@ impl Level {
                 self.shape_step(direction, neighbor_state, pos, neighbor_pos, flags, recursion);
                 false
             }
-            Updates::ShapeSweep { origin, state: neighbor_state, flags, recursion, idx, len } => {
-                let dir = UPDATE_SHAPE_ORDER[idx as usize];
-                let more = idx + 1 < len;
-                if more {
-                    if let Updates::ShapeSweep { idx, .. } = &mut self.entries[at] {
-                        *idx += 1;
+            Updates::ShapeSweep { origin, state: neighbor_state, flags, recursion, mut idx, len } => {
+                let before = self.entries.len();
+                loop {
+                    let dir = UPDATE_SHAPE_ORDER[idx as usize];
+                    idx += 1;
+                    let more = idx < len;
+                    self.shape_step(dir.opposite(), neighbor_state, origin.relative(dir), origin, flags, recursion);
+                    if !more {
+                        return false;
+                    }
+                    if self.entries.len() > before {
+                        if let Updates::ShapeSweep { idx: slot, .. } = &mut self.entries[at] {
+                            *slot = idx;
+                        }
+                        return true;
                     }
                 }
-                self.shape_step(dir.opposite(), neighbor_state, origin.relative(dir), origin, flags, recursion);
-                more
             }
             Updates::Simple { pos, block } => {
                 self.simple_step(pos, block);
@@ -1258,18 +1260,26 @@ impl Level {
                 blocks::neighbor_changed(self, state, pos, block, moved);
                 false
             }
-            Updates::Multi { source, block, skip, idx } => {
-                let dir = UPDATE_ORDER[idx];
-                let mut next = idx + 1;
-                if next < UPDATE_ORDER.len() && Some(UPDATE_ORDER[next]) == skip {
-                    next += 1;
+            Updates::Multi { source, block, skip, mut idx } => {
+                let before = self.entries.len();
+                loop {
+                    let dir = UPDATE_ORDER[idx];
+                    idx += 1;
+                    if idx < UPDATE_ORDER.len() && Some(UPDATE_ORDER[idx]) == skip {
+                        idx += 1;
+                    }
+                    let more = idx < UPDATE_ORDER.len();
+                    self.simple_step(source.relative(dir), block);
+                    if !more {
+                        return false;
+                    }
+                    if self.entries.len() > before {
+                        if let Updates::Multi { idx: slot, .. } = &mut self.entries[at] {
+                            *slot = idx;
+                        }
+                        return true;
+                    }
                 }
-                let more = next < UPDATE_ORDER.len();
-                if let Updates::Multi { idx, .. } = &mut self.entries[at] {
-                    *idx = next;
-                }
-                self.simple_step(source.relative(dir), block);
-                more
             }
         }
     }

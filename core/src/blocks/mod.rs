@@ -385,6 +385,11 @@ pub const NEEDS_UPDATE_SHAPE: u8 = 1;
 pub const NEEDS_NEIGHBOR_CHANGED: u8 = 2;
 pub const NEEDS_GET_SIGNAL: u8 = 4;
 pub const NEEDS_GET_DIRECT_SIGNAL: u8 = 8;
+pub const NEEDS_ON_PLACE: u8 = 16;
+pub const NEEDS_AFFECT_AFTER_REMOVAL: u8 = 32;
+pub const NEEDS_INDIRECT_SHAPE: u8 = 64;
+
+pub const SIGNAL_DYNAMIC: u32 = 1 << 31;
 
 pub struct Blocks {
     pub kinds: Vec<Kind>,
@@ -395,8 +400,36 @@ pub struct Blocks {
     // refuses where not ported). A method whose bit is clear is Minecraft's
     // default for the block, which does nothing.
     pub state_needs: Vec<u8>,
+    // Precomputed directional signal (4 bits per Dir::Down..=East, bit 31 = dynamic).
+    pub state_signal: Vec<u32>,
+    pub state_direct_signal: Vec<u32>,
+    // Dense wire tables (0 for non-wire states).
+    pub wire_power: Vec<u8>,
+    // Packed wire side connections for redstone_wire states: 2 bits each for North/South/West/East (dir as u8 - 2).
+    pub wire_sides: Vec<u8>,
+    // Bitmask of directions a state connects to redstone wire: bit (dir as u8 - 2) for Some(dir), bit 4 for None.
+    pub wire_connects: Vec<u8>,
+    pub wire_side_props: [u16; 4],
+    pub wire_power_prop: u16,
+    pub wire_default_state: State,
+    pub wire_cross_state: State,
+    pub is_trapdoor_block: Vec<bool>,
+    pub comparator_subtract: Vec<bool>,
+    // Precomputed LeavesBlock.getDistanceAt(state): 0 for #minecraft:logs, 1..=7 for leaves, 7 otherwise.
+    pub leaf_distance: Vec<u8>,
+    pub leaf_distance_prop: u16,
+    // Precomputed waterlogged=true flag per state.
+    pub state_waterlogged: Vec<bool>,
     pub overrides: Vec<u64>,
     pub behaviours: Vec<Behaviour>,
+}
+
+fn pack_dir_signal(f: impl Fn(Dir) -> i32) -> u32 {
+    let mut v = 0u32;
+    for dir in crate::dir::ALL {
+        v |= ((f(dir) as u32) & 15) << (dir as u32 * 4);
+    }
+    v
 }
 
 impl Blocks {
@@ -409,7 +442,7 @@ impl Blocks {
         let overrides: Vec<u64> = reg.blocks.iter().map(|block| block.overrides.iter().fold(0, |mask, name| mask | method(name))).collect();
         let behaviours: Vec<Behaviour> = std::iter::once(NONE).chain(classes().map(|(_, b)| *b)).collect();
         let state_kinds: Vec<Kind> = (0..reg.states.len()).map(|state| kinds[reg.block(state as State) as usize]).collect();
-        let state_needs = (0..reg.states.len())
+        let state_needs: Vec<u8> = (0..reg.states.len())
             .map(|state| {
                 let block = reg.block(state as State) as usize;
                 let behaviour = &behaviours[state_kinds[state] as usize];
@@ -418,9 +451,187 @@ impl Blocks {
                     | (has(behaviour.neighbor_changed.is_some(), bit("neighborChanged")) as u8) * NEEDS_NEIGHBOR_CHANGED
                     | (has(behaviour.get_signal.is_some(), bit("getSignal")) as u8) * NEEDS_GET_SIGNAL
                     | (has(behaviour.get_direct_signal.is_some(), bit("getDirectSignal")) as u8) * NEEDS_GET_DIRECT_SIGNAL
+                    | (has(behaviour.on_place.is_some(), bit("onPlace")) as u8) * NEEDS_ON_PLACE
+                    | (has(behaviour.affect_neighbors_after_removal.is_some(), bit("affectNeighborsAfterRemoval")) as u8) * NEEDS_AFFECT_AFTER_REMOVAL
+                    | (has(behaviour.update_indirect_neighbour_shapes.is_some(), bit("updateIndirectNeighbourShapes")) as u8) * NEEDS_INDIRECT_SHAPE
             })
             .collect();
-        Blocks { kinds, state_kinds, state_needs, overrides, behaviours }
+
+        let lit_prop = reg.property("lit", &["true", "false"]);
+        let powered_prop = reg.property("powered", &["true", "false"]);
+        let horiz_facing_prop = reg.property("facing", &["north", "south", "west", "east"]);
+        let all_facing_prop = reg.property("facing", &["north", "east", "south", "west", "up", "down"]);
+        let face_prop = reg.property("face", &["floor", "wall", "ceiling"]);
+        let power_prop = reg.property("power", &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"]);
+        let comp_mode_prop = reg.property("mode", &["compare", "subtract"]);
+        let leaf_distance_prop = reg.property("distance", &["1", "2", "3", "4", "5", "6", "7"]);
+        let waterlogged_prop = reg.property("waterlogged", &["true", "false"]);
+        let logs_tag = reg.tags.get("minecraft:logs").expect("minecraft:logs tag");
+        // Indexed by (dir as usize - 2): North(0), South(1), West(2), East(3).
+        let wire_side_props = [
+            reg.property("north", &["up", "side", "none"]),
+            reg.property("south", &["up", "side", "none"]),
+            reg.property("west", &["up", "side", "none"]),
+            reg.property("east", &["up", "side", "none"]),
+        ];
+        let redstone_wire_block = reg.block_key("minecraft:redstone_wire");
+        let repeater_block = reg.block_key("minecraft:repeater");
+        let observer_block = reg.block_key("minecraft:observer");
+        let wire_default_state = reg.default_state(redstone_wire_block);
+        let wire_cross_state = wire_side_props.iter().fold(wire_default_state, |s, &p| reg.with(s, p, 1));
+        let is_trapdoor_block: Vec<bool> = reg
+            .blocks
+            .iter()
+            .map(|b| matches!(b.class.as_str(), "TrapDoorBlock" | "WeatheringCopperTrapDoorBlock"))
+            .collect();
+
+        let mut state_signal = vec![0u32; reg.states.len()];
+        let mut state_direct_signal = vec![0u32; reg.states.len()];
+        let mut wire_power = vec![0u8; reg.states.len()];
+        let mut wire_sides = vec![0u8; reg.states.len()];
+        let mut wire_connects = vec![0u8; reg.states.len()];
+        let mut comparator_subtract = vec![false; reg.states.len()];
+        let mut leaf_distance = vec![7u8; reg.states.len()];
+        let mut state_waterlogged = vec![false; reg.states.len()];
+
+        for s_idx in 0..reg.states.len() {
+            let s = s_idx as State;
+            let bid = reg.block(s);
+            let class = reg.blocks[bid as usize].class.as_str();
+            let needs = state_needs[s_idx];
+
+            if logs_tag[bid as usize] {
+                leaf_distance[s_idx] = 0;
+            } else if reg.has(s, leaf_distance_prop) {
+                leaf_distance[s_idx] = reg.get_int(s, leaf_distance_prop) as u8;
+            }
+            if reg.has(s, waterlogged_prop) {
+                state_waterlogged[s_idx] = reg.get_bool(s, waterlogged_prop);
+            }
+
+            // Precompute wire tables.
+            if bid == redstone_wire_block {
+                wire_power[s_idx] = reg.get(s, power_prop) as u8;
+                let mut sides = 0u8;
+                for (i, &p) in wire_side_props.iter().enumerate() {
+                    sides |= ((reg.get(s, p) as u8) & 3) << (i * 2);
+                }
+                wire_sides[s_idx] = sides;
+                wire_connects[s_idx] = 0x1F;
+            } else if bid == repeater_block {
+                let f = reg.get_dir(s, horiz_facing_prop);
+                let fo = f.opposite();
+                wire_connects[s_idx] = (1u8 << (f as u8 - 2)) | (1u8 << (fo as u8 - 2));
+            } else if bid == observer_block {
+                let f = reg.get_dir(s, all_facing_prop);
+                if f.is_horizontal() {
+                    wire_connects[s_idx] = 1u8 << (f as u8 - 2);
+                }
+            } else if reg.flags(s) & crate::registry::SIGNAL_SOURCE != 0 {
+                wire_connects[s_idx] = 0x0F;
+            }
+
+            if class == "ComparatorBlock" {
+                comparator_subtract[s_idx] = reg.value_name(s, comp_mode_prop) == "subtract";
+            }
+
+            // Precompute static signal / direct signal tables.
+            let (sig, dsig) = match class {
+                "RedstoneTorchBlock" => {
+                    let lit = reg.get_bool(s, lit_prop);
+                    (
+                        pack_dir_signal(|d| if lit && d != Dir::Up { 15 } else { 0 }),
+                        pack_dir_signal(|d| if lit && d == Dir::Down { 15 } else { 0 }),
+                    )
+                }
+                "RedstoneWallTorchBlock" => {
+                    let lit = reg.get_bool(s, lit_prop);
+                    let f = reg.get_dir(s, horiz_facing_prop);
+                    (
+                        pack_dir_signal(|d| if lit && d != f { 15 } else { 0 }),
+                        pack_dir_signal(|d| if lit && d == Dir::Down { 15 } else { 0 }),
+                    )
+                }
+                "RepeaterBlock" => {
+                    let on = reg.get_bool(s, powered_prop);
+                    let f = reg.get_dir(s, horiz_facing_prop);
+                    let v = pack_dir_signal(|d| if on && d == f { 15 } else { 0 });
+                    (v, v)
+                }
+                "ObserverBlock" => {
+                    let on = reg.get_bool(s, powered_prop);
+                    let f = reg.get_dir(s, all_facing_prop);
+                    let v = pack_dir_signal(|d| if on && d == f { 15 } else { 0 });
+                    (v, v)
+                }
+                "LeverBlock" | "ButtonBlock" => {
+                    let on = reg.get_bool(s, powered_prop);
+                    let conn = match reg.value_name(s, face_prop) {
+                        "ceiling" => Dir::Down,
+                        "floor" => Dir::Up,
+                        _ => reg.get_dir(s, horiz_facing_prop),
+                    };
+                    (
+                        pack_dir_signal(|_| if on { 15 } else { 0 }),
+                        pack_dir_signal(|d| if on && d == conn { 15 } else { 0 }),
+                    )
+                }
+                "PoweredBlock" => (pack_dir_signal(|_| 15), 0),
+                "TargetBlock" => {
+                    let p = reg.get_int(s, power_prop);
+                    (pack_dir_signal(|_| p), 0)
+                }
+                "DetectorRailBlock" => {
+                    let on = reg.get_bool(s, powered_prop);
+                    (
+                        pack_dir_signal(|_| if on { 15 } else { 0 }),
+                        pack_dir_signal(|d| if on && d == Dir::Up { 15 } else { 0 }),
+                    )
+                }
+                "ComparatorBlock" => {
+                    if !reg.get_bool(s, powered_prop) {
+                        (0, 0)
+                    } else {
+                        (SIGNAL_DYNAMIC, SIGNAL_DYNAMIC)
+                    }
+                }
+                "RedStoneWireBlock" => {
+                    if wire_power[s_idx] == 0 {
+                        (0, 0)
+                    } else {
+                        (SIGNAL_DYNAMIC, SIGNAL_DYNAMIC)
+                    }
+                }
+                _ => (
+                    if needs & NEEDS_GET_SIGNAL != 0 { SIGNAL_DYNAMIC } else { 0 },
+                    if needs & NEEDS_GET_DIRECT_SIGNAL != 0 { SIGNAL_DYNAMIC } else { 0 },
+                ),
+            };
+            state_signal[s_idx] = sig;
+            state_direct_signal[s_idx] = dsig;
+        }
+
+        Blocks {
+            kinds,
+            state_kinds,
+            state_needs,
+            state_signal,
+            state_direct_signal,
+            wire_power,
+            wire_sides,
+            wire_connects,
+            wire_side_props,
+            wire_power_prop: power_prop,
+            wire_default_state,
+            wire_cross_state,
+            is_trapdoor_block,
+            comparator_subtract,
+            leaf_distance,
+            leaf_distance_prop,
+            state_waterlogged,
+            overrides,
+            behaviours,
+        }
     }
 }
 
@@ -480,21 +691,48 @@ fn neighbor_changed_of(l: &mut Level, state: State, pos: Pos, neighbor_block: Bl
     }
 }
 
+#[inline(always)]
 pub fn on_place(l: &mut Level, state: State, pos: Pos, old: State, moved: bool) {
+    if l.blocks.state_needs[state as usize] & NEEDS_ON_PLACE == 0 {
+        return;
+    }
+    on_place_of(l, state, pos, old, moved)
+}
+
+#[inline(never)]
+fn on_place_of(l: &mut Level, state: State, pos: Pos, old: State, moved: bool) {
     match behaviour(l, state).on_place {
         Some(f) => f(l, state, pos, old, moved),
         None => default!(l, state, "onPlace"),
     }
 }
 
+#[inline(always)]
 pub fn affect_neighbors_after_removal(l: &mut Level, state: State, pos: Pos, moved: bool) {
+    if l.blocks.state_needs[state as usize] & NEEDS_AFFECT_AFTER_REMOVAL == 0 {
+        return;
+    }
+    affect_neighbors_after_removal_of(l, state, pos, moved)
+}
+
+#[inline(never)]
+fn affect_neighbors_after_removal_of(l: &mut Level, state: State, pos: Pos, moved: bool) {
     match behaviour(l, state).affect_neighbors_after_removal {
         Some(f) => f(l, state, pos, moved),
         None => default!(l, state, "affectNeighborsAfterRemoval"),
     }
 }
 
+#[inline(always)]
 pub fn update_indirect_neighbour_shapes(l: &mut Level, state: State, pos: Pos, flags: i32, recursion: i32) {
+    if l.blocks.state_needs[state as usize] & NEEDS_INDIRECT_SHAPE == 0 {
+        return;
+    }
+    update_indirect_neighbour_shapes_of(l, state, pos, flags, recursion)
+}
+
+#[inline(never)]
+fn update_indirect_neighbour_shapes_of(l: &mut Level, state: State, pos: Pos, flags: i32, recursion: i32) {
     match behaviour(l, state).update_indirect_neighbour_shapes {
         Some(f) => f(l, state, pos, flags, recursion),
         None => default!(l, state, "updateIndirectNeighbourShapes"),
@@ -510,8 +748,9 @@ pub fn tick(l: &mut Level, state: State, pos: Pos) {
 
 #[inline(always)]
 pub fn get_signal(l: &mut Level, state: State, pos: Pos, dir: Dir) -> i32 {
-    if l.blocks.state_needs[state as usize] & NEEDS_GET_SIGNAL == 0 {
-        return 0;
+    let packed = l.blocks.state_signal[state as usize];
+    if packed & SIGNAL_DYNAMIC == 0 {
+        return ((packed >> (dir as u32 * 4)) & 15) as i32;
     }
     get_signal_of(l, state, pos, dir)
 }
@@ -529,8 +768,9 @@ fn get_signal_of(l: &mut Level, state: State, pos: Pos, dir: Dir) -> i32 {
 
 #[inline(always)]
 pub fn get_direct_signal(l: &mut Level, state: State, pos: Pos, dir: Dir) -> i32 {
-    if l.blocks.state_needs[state as usize] & NEEDS_GET_DIRECT_SIGNAL == 0 {
-        return 0;
+    let packed = l.blocks.state_direct_signal[state as usize];
+    if packed & SIGNAL_DYNAMIC == 0 {
+        return ((packed >> (dir as u32 * 4)) & 15) as i32;
     }
     get_direct_signal_of(l, state, pos, dir)
 }
@@ -862,13 +1102,15 @@ pub fn is_diode(l: &Level, state: State) -> bool {
 }
 
 // RedStoneWireBlock.POWER of a wire state.
+#[inline(always)]
 pub fn wire_power(l: &Level, state: State) -> i32 {
-    l.reg.get_int(state, l.reg.property_of(state, "power"))
+    l.blocks.wire_power[state as usize] as i32
 }
 
 // BaseRailBlock instances.
+#[inline(always)]
 pub fn is_rail(l: &Level, state: State) -> bool {
-    matches!(l.reg.blocks[l.block(state) as usize].class.as_str(), "RailBlock" | "PoweredRailBlock" | "DetectorRailBlock")
+    l.reg.is_rail(state)
 }
 
 // The player of a "use" input: the detached survival player

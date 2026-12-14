@@ -26,16 +26,11 @@ use std::rc::Rc;
 use gpui::{Div, Entity, Stateful, Window};
 use ropey::Rope;
 
-use super::decorations::DecorationCollections;
-use super::lsp::{ContextMenuContent, HoverDefinition, InlineCompletion};
+use super::InputBaseState;
 use crate::input::{
     GutterDecoration, HighlightStyleResolver, InputEdit, InputHighlighter, OverviewRulerDecoration,
     RangeDecoration, SyntaxContext, TextDecoration,
 };
-use crate::input::{HoverPopoverState, Lsp};
-use gpui::Task;
-
-use super::InputBaseState;
 
 /// A single-line text field: the mode of [`crate::input::InputState`].
 pub struct InputMode;
@@ -43,28 +38,17 @@ pub struct InputMode;
 /// Ordinary multi-line text: the mode of [`crate::input::TextareaState`].
 pub struct TextareaMode;
 
-/// Source code, with language features: the mode of [`crate::input::EditorState`].
-pub struct EditorMode;
-
 mod sealed {
     pub trait Sealed {}
 }
 
 impl sealed::Sealed for InputMode {}
 impl sealed::Sealed for TextareaMode {}
-impl sealed::Sealed for EditorMode {}
 
-/// The modes whose layout spans more than one line: [`TextareaMode`] and
-/// [`EditorMode`].
-///
-/// Soft wrap, wrapping indent and the search session are meaningless in a
-/// single-line field, but shared by the two multi-line modes. Bounding an
-/// `impl` block on this trait puts those methods on both without writing them
-/// twice, and keeps them off [`InputMode`].
+/// The modes whose layout spans more than one line.
 pub trait MultiLineMode: InputModeKind {}
 
 impl MultiLineMode for TextareaMode {}
-impl MultiLineMode for EditorMode {}
 
 /// What the renderer may read out of a mode's extra state.
 ///
@@ -132,11 +116,6 @@ pub trait InputExtras: Default + 'static {
 
     /// The symbol range the hover popover is anchored to.
     fn hover_symbol_range(&self) -> Option<std::ops::Range<usize>> {
-        None
-    }
-
-    /// The inline completion to paint as ghost text.
-    fn inline_completion_item(&self) -> Option<&lsp_types::InlineCompletionItem> {
         None
     }
 
@@ -395,41 +374,6 @@ impl InputExtras for TextareaExtras {
             Vec::new()
         } else {
             vec![&self.decorations[..]]
-        }
-    }
-}
-// `EditorMode`'s implementation lives with the editor code, next to the
-// language features it dispatches to.
-
-/// What a code editor adds on top of multi-line text: language features.
-pub struct EditorExtras {
-    pub(crate) lsp: Lsp,
-    pub(crate) decorations: DecorationCollections,
-    pub(crate) range_decorations: DecorationCollections<RangeDecoration>,
-    pub(crate) gutter_decorations: DecorationCollections<GutterDecoration>,
-    pub(crate) gutter_decorations_width: gpui::Pixels,
-    pub(crate) overview_ruler_decorations: DecorationCollections<OverviewRulerDecoration>,
-    pub(crate) inline_completion: InlineCompletion,
-    pub(crate) context_menu_content: ContextMenuContent,
-    pub(crate) hover_popover: Option<HoverPopoverState>,
-    pub(crate) hover_definition: HoverDefinition,
-    pub(crate) context_menu_task: Task<anyhow::Result<()>>,
-}
-
-impl Default for EditorExtras {
-    fn default() -> Self {
-        Self {
-            lsp: Lsp::default(),
-            decorations: DecorationCollections::default(),
-            range_decorations: DecorationCollections::default(),
-            gutter_decorations: DecorationCollections::default(),
-            gutter_decorations_width: gpui::px(3.),
-            overview_ruler_decorations: DecorationCollections::default(),
-            inline_completion: InlineCompletion::default(),
-            context_menu_content: ContextMenuContent::default(),
-            hover_popover: None,
-            hover_definition: HoverDefinition::default(),
-            context_menu_task: Task::ready(Ok(())),
         }
     }
 }

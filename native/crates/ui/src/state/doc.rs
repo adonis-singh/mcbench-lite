@@ -330,11 +330,24 @@ fn walk(node: &Node, style: Run, out: &mut Inline) {
             }
         }
         Node::Link(link) => {
+            let trimmed = link.url.trim();
+            let allowed = trimmed
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                || trimmed
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+            if !allowed {
+                for child in &link.children {
+                    walk(child, style.clone(), out);
+                }
+                return;
+            }
             let index = out.links.len();
             let start = out.text.len();
             out.links.push(Link {
                 range: start..start,
-                url: link.url.clone(),
+                url: trimmed.to_string(),
             });
             for child in &link.children {
                 walk(

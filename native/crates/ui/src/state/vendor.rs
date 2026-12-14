@@ -89,7 +89,9 @@ pub fn logo_name(provider: &str) -> Logo {
         "qwencloud" => "qwen",
         "anthropic" | "claude-code" => "claude",
         "codex-cli" => "codex",
-        "google" => "gemini",
+        // No Antigravity logo ships with the app's logo set (`web/icons/`):
+        // Google's Gemini one stands for it.
+        "google" | "antigravity" => "gemini",
         other => other,
     })
 }
@@ -142,6 +144,7 @@ pub fn vendor_icon(provider: &str, model: &str) -> Logo {
     match provider {
         "groq" => Logo::Groq,
         "cursor" => Logo::Cursor,
+        "antigravity" => Logo::Gemini,
         _ => Logo::Openrouter,
     }
 }
@@ -170,6 +173,7 @@ mod tests {
             "codex-cli",
             "openai",
             "groq",
+            "antigravity",
         ]
         .map(logo_name)
         .to_vec();
@@ -181,7 +185,8 @@ mod tests {
                 Logo::Claude,
                 Logo::Codex,
                 Logo::Openai,
-                Logo::Groq
+                Logo::Groq,
+                Logo::Gemini
             ]
         );
         assert_eq!(
@@ -190,6 +195,14 @@ mod tests {
         );
         assert_eq!(vendor_icon("openrouter", "x-ai/grok-4"), Logo::Xai);
         assert_eq!(vendor_icon("groq", "some-model"), Logo::Groq);
+        // Antigravity serves more than one maker's models: by the model's id,
+        // else Gemini's.
+        assert_eq!(
+            vendor_icon("antigravity", "claude-sonnet-5"),
+            Logo::Anthropic
+        );
+        assert_eq!(vendor_icon("antigravity", "gemini-3-pro"), Logo::Gemini);
+        assert_eq!(vendor_icon("antigravity", "agy-default"), Logo::Gemini);
         assert_eq!(vendor_icon("openrouter", "unknown/model"), Logo::Openrouter);
     }
 
@@ -217,6 +230,7 @@ mod tests {
             "cursor",
             "openrouter",
             "codex",
+            "antigravity",
         ] {
             assert!(
                 files.contains(&logo_name(provider).name().to_string()),

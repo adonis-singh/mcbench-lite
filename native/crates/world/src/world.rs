@@ -975,24 +975,96 @@ impl World {
                 Some(chunk) => chunk.clone(),
                 None => {
                     let pairs = parse_chunk_payload(&read_chunk(&hash)?)?;
-                    let mut chunk = Chunk::new();
-                    if pairs.len() > DENSE_THRESHOLD {
-                        chunk.ensure_dense();
-                    }
-                    for (index, value) in pairs {
-                        if index as usize >= CHUNK_VOLUME {
-                            return Err(format!(
-                                "Chunk file {hash} names cell {index}, past a chunk's {CHUNK_VOLUME}"
-                            ));
-                        }
-                        chunk.set(index as usize, value);
-                    }
-                    chunk.set_persisted(Some(hash.as_str().into()));
-                    let chunk = Arc::new(chunk);
+                    let persisted: Arc<str> = hash.as_str().into();
+                    let chunk = Arc::new(Chunk::from_pairs(&pairs, &hash, persisted)?);
                     cache.insert(hash, chunk.clone());
                     chunk
                 }
             };
+            chunks.insert(key, chunk);
+        }
+        Ok(World::assemble(
+            chunks,
+            palette,
+            parsed.block_count,
+            parsed.revision,
+            parsed.settle_ticks,
+        ))
+    }
+
+    /// [`World::from_manifest_cached`] reading and parsing uncached chunk files
+    /// in parallel while preserving exact chunk insertion order.
+    pub fn from_manifest_parallel<F>(
+        manifest: &WorldManifest,
+        read_chunk: F,
+        cache: &mut ChunkCache,
+    ) -> Result<World, String>
+    where
+        F: Fn(&str) -> Result<Vec<u8>, String> + Sync,
+    {
+        let parsed = ParsedManifest::parse(&manifest.0)?;
+        let palette = Arc::new(Palette::new());
+        for (id, properties) in &parsed.palette {
+            palette.intern(id, properties)?;
+        }
+        let mut missing: Vec<String> = Vec::new();
+        {
+            let mut seen = std::collections::HashSet::new();
+            for (_, hash) in &parsed.chunks {
+                if !cache.contains_key(hash) && seen.insert(hash.as_str()) {
+                    missing.push(hash.clone());
+                }
+            }
+        }
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8);
+        if missing.len() >= 8 && threads > 1 {
+            type ChunkBatch = Result<Vec<(String, Arc<Chunk>)>, String>;
+            let batch = missing.len().div_ceil(threads);
+            let loaded: Vec<ChunkBatch> = std::thread::scope(|s| {
+                let handles: Vec<_> = missing
+                    .chunks(batch)
+                    .map(|slice| {
+                        let read_chunk = &read_chunk;
+                        s.spawn(move || {
+                            let mut out = Vec::with_capacity(slice.len());
+                            for hash in slice {
+                                let bytes = read_chunk(hash)?;
+                                let pairs = parse_chunk_payload(&bytes)?;
+                                let persisted: Arc<str> = hash.as_str().into();
+                                let chunk = Arc::new(Chunk::from_pairs(&pairs, hash, persisted)?);
+                                out.push((hash.clone(), chunk));
+                            }
+                            Ok(out)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("chunk loader thread"))
+                    .collect()
+            });
+            for part in loaded {
+                for (hash, chunk) in part? {
+                    cache.insert(hash, chunk);
+                }
+            }
+        } else {
+            for hash in missing {
+                let bytes = read_chunk(&hash)?;
+                let pairs = parse_chunk_payload(&bytes)?;
+                let persisted: Arc<str> = hash.as_str().into();
+                let chunk = Arc::new(Chunk::from_pairs(&pairs, &hash, persisted)?);
+                cache.insert(hash, chunk);
+            }
+        }
+        let mut chunks = ChunkMap::with_capacity(parsed.chunks.len());
+        for (key, hash) in parsed.chunks {
+            let chunk = cache
+                .get(&hash)
+                .expect("every manifest chunk was loaded into cache")
+                .clone();
             chunks.insert(key, chunk);
         }
         Ok(World::assemble(
@@ -1014,85 +1086,89 @@ struct ParsedManifest {
     chunks: Vec<(u32, String)>,
 }
 
+fn parse_chunk_key(key: &str) -> Result<u32, String> {
+    let mut parts = key.split(',');
+    let parse = |part: Option<&str>| -> Result<i32, String> {
+        part.and_then(|s| s.parse::<i32>().ok())
+            .ok_or_else(|| format!("A world manifest's chunk key {key} is not x,y,z"))
+    };
+    let cx = parse(parts.next())?;
+    let cy = parse(parts.next())?;
+    let cz = parse(parts.next())?;
+    if parts.next().is_some() {
+        return Err(format!("A world manifest's chunk key {key} is not x,y,z"));
+    }
+    Ok(key_of(cx, cy, cz))
+}
+
 impl ParsedManifest {
     fn parse(text: &str) -> Result<ParsedManifest, String> {
-        use serde_json::Value;
-        let value: Value =
-            serde_json::from_str(text).map_err(|e| format!("A world manifest is not JSON: {e}"))?;
-        let integer = |field: &str| -> Result<Option<i64>, String> {
-            match value.get(field) {
-                None | Some(Value::Null) => Ok(None),
-                Some(Value::Number(n)) => n
-                    .as_i64()
-                    .map(Some)
-                    .ok_or_else(|| format!("A world manifest's {field} is {n}, not an integer")),
-                Some(other) => Err(format!(
-                    "A world manifest's {field} is {other}, not a number"
-                )),
-            }
-        };
-        let revision = integer("revision")?.ok_or("A world manifest has no revision")?;
-        let block_count = integer("blockCount")?.ok_or("A world manifest has no blockCount")?;
-        let settle_ticks = integer("settleTicks")?;
-        let mut palette = Vec::new();
-        for entry in value
-            .get("palette")
-            .and_then(Value::as_array)
-            .ok_or("A world manifest has no palette")?
+        fn deserialize_states<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
         {
-            let id = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("A palette entry {entry} has no id"))?;
-            let mut properties = Vec::new();
-            match entry.get("states") {
-                None | Some(Value::Null) => {}
-                Some(Value::Object(states)) => {
-                    for (key, value) in states {
-                        let text = value.as_str().ok_or_else(|| {
-                            format!("Palette entry {id} has state {key} = {value}, not a string")
-                        })?;
-                        properties.push((key.clone(), text.to_string()));
+            struct StatesVisitor;
+            impl<'de> serde::de::Visitor<'de> for StatesVisitor {
+                type Value = Vec<(String, String)>;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a map of block state properties or null")
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(Vec::new())
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(Vec::new())
+                }
+                fn visit_some<D: serde::Deserializer<'de>>(
+                    self,
+                    deserializer: D,
+                ) -> Result<Self::Value, D::Error> {
+                    deserializer.deserialize_map(self)
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                    while let Some((k, v)) = map.next_entry::<String, String>()? {
+                        out.push((k, v));
                     }
-                }
-                Some(other) => {
-                    return Err(format!(
-                        "Palette entry {id} has states {other}, not an object"
-                    ));
+                    Ok(out)
                 }
             }
-            palette.push((id.to_string(), properties));
+            deserializer.deserialize_option(StatesVisitor)
         }
-        let mut chunks = Vec::new();
-        for pair in value
-            .get("chunks")
-            .and_then(Value::as_array)
-            .ok_or("A world manifest has no chunks")?
-        {
-            let (Some(key), Some(hash)) = (
-                pair.get(0).and_then(Value::as_str),
-                pair.get(1).and_then(Value::as_str),
-            ) else {
-                return Err(format!(
-                    "A world manifest's chunk {pair} is not [key, hash]"
-                ));
-            };
-            let coords: Vec<i32> = key
-                .split(',')
-                .map(|n| {
-                    n.parse::<i32>()
-                        .map_err(|_| format!("A world manifest's chunk key {key} is not x,y,z"))
-                })
-                .collect::<Result<_, _>>()?;
-            let [cx, cy, cz] = coords[..] else {
-                return Err(format!("A world manifest's chunk key {key} is not x,y,z"));
-            };
-            chunks.push((key_of(cx, cy, cz), hash.to_string()));
+        #[derive(serde::Deserialize)]
+        struct RawPaletteEntry {
+            id: String,
+            #[serde(default, deserialize_with = "deserialize_states")]
+            states: Vec<(String, String)>,
+        }
+        #[derive(serde::Deserialize)]
+        struct RawManifest {
+            revision: i64,
+            #[serde(rename = "blockCount")]
+            block_count: i64,
+            #[serde(rename = "settleTicks", default)]
+            settle_ticks: Option<i64>,
+            palette: Vec<RawPaletteEntry>,
+            chunks: Vec<(String, String)>,
+        }
+        let raw: RawManifest = serde_json::from_str(text)
+            .map_err(|e| format!("A world manifest is not valid JSON: {e}"))?;
+        let palette = raw
+            .palette
+            .into_iter()
+            .map(|entry| (entry.id, entry.states))
+            .collect();
+        let mut chunks = Vec::with_capacity(raw.chunks.len());
+        for (key, hash) in raw.chunks {
+            chunks.push((parse_chunk_key(&key)?, hash));
         }
         Ok(ParsedManifest {
-            revision,
-            block_count: block_count as usize,
-            settle_ticks,
+            revision: raw.revision,
+            block_count: raw.block_count as usize,
+            settle_ticks: raw.settle_ticks,
             palette,
             chunks,
         })

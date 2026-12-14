@@ -34,8 +34,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::chat::{ChatOptions, ChatPane};
 use super::controls::pointer_tip;
@@ -112,6 +112,8 @@ pub struct Shell {
     // settings agent: the Settings layer (it owns the `settings` layer of
     // `view::keys` while its panel is open).
     settings: Entity<super::settings::SettingsLayer>,
+    /// The platform the providers' rules read ([`Shell::set_os`]).
+    os: crate::state::settings::Os,
     renders: usize,
     preferences: crate::Preferences,
     /// Bumped by each window move or resize; a save waits for it to settle.
@@ -120,6 +122,8 @@ pub struct Shell {
     pulses: super::sidebar::dot::Pulses,
     /// Where the sidebar held focus at the last render (chat-fix, W1).
     sidebar_focus: Option<super::sidebar::archived::SidebarFocus>,
+    /// Last focused handle + sidebar render count that produced `sidebar_focus`.
+    sidebar_focus_key: Option<(Option<FocusHandle>, usize)>,
     // bench agent: Bench's places and the prompt library.
     bench_pane: Entity<super::bench::BenchPane>,
     library: Entity<super::bench::library::Library>,
@@ -175,7 +179,7 @@ impl Shell {
                     open_settings: Rc::new(move |window, cx| {
                         let _ = settings.update(cx, |s, cx| {
                             s.open_settings_on(
-                                Some(crate::state::settings::Pane::Connect),
+                                Some(crate::state::settings::Pane::Providers(None)),
                                 None,
                                 window,
                                 cx,
@@ -235,7 +239,7 @@ impl Shell {
                     // settings agent: `connectAI` opens Connect an AI.
                     let _ = shell.update(cx, |s, cx| {
                         s.open_settings_on(
-                            Some(crate::state::settings::Pane::Connect),
+                            Some(crate::state::settings::Pane::Providers(None)),
                             None,
                             window,
                             cx,
@@ -353,15 +357,21 @@ impl Shell {
                 cx,
             )
         });
-        // pane agent: the 3D pane, its night kept in the preferences.
+        // pane agent: the 3D pane, its night and control-hint preference kept
+        // in the preferences.
         let world = {
-            let (core, log, night) = (
+            let (core, log, night, viewer_controls) = (
                 options.core.clone(),
                 options.log.clone(),
                 options.preferences.night,
+                options.preferences.viewer_controls,
             );
             let announcer = announcer.clone();
-            cx.new(|cx| super::world::Pane::new(core, log, announcer, night, window, cx))
+            cx.new(|cx| {
+                let mut pane = super::world::Pane::new(core, log, announcer, night, window, cx);
+                pane.set_viewer_controls(viewer_controls, cx);
+                pane
+            })
         };
         super::world::install_hook(window.window_handle(), cx.entity().downgrade(), cx);
         {
@@ -419,7 +429,9 @@ impl Shell {
         // settings agent: the Settings layer and what it asks of the shell.
         let settings = {
             let shell = cx.entity().downgrade();
-            let (notice, closed, theme, binds, go_to) = (
+            let (notice, closed, theme, binds, go_to, viewer_controls, show_viewer_controls) = (
+                shell.clone(),
+                shell.clone(),
                 shell.clone(),
                 shell.clone(),
                 shell.clone(),
@@ -446,6 +458,14 @@ impl Shell {
                     let _ = go_to.update(cx, |s, cx| s.go_to_published(subject, window, cx));
                 }),
                 light: Rc::new(|_| super::theme::mode() == super::theme::Mode::Light),
+                viewer_controls: Rc::new(move |show, cx| {
+                    let _ = viewer_controls.update(cx, |s, cx| s.set_viewer_controls(show, cx));
+                }),
+                show_viewer_controls: Rc::new(move |cx| {
+                    show_viewer_controls
+                        .upgrade()
+                        .is_none_or(|s| s.read(cx).preferences.viewer_controls)
+                }),
             };
             let (core, log, opener) = (
                 options.core.clone(),
@@ -513,11 +533,13 @@ impl Shell {
             opening_start: false,
             moved_early: false,
             settings,
+            os: crate::state::settings::Os::current(),
             renders: 0,
             preferences,
             moves: 0,
             pulses,
             sidebar_focus: None,
+            sidebar_focus_key: None,
             _subscriptions: vec![moved, lost, activation, visibility],
         }
     }
@@ -875,6 +897,23 @@ impl Shell {
         self.settings.clone()
     }
 
+    /// The platform the providers' rules read (`state::settings::shown_on`:
+    /// which providers the window shows); this build's by default.
+    pub fn os(&self) -> crate::state::settings::Os {
+        self.os
+    }
+
+    /// Reads the providers' rules for `os` instead of this build's platform
+    /// (the tests of each side of a rule run on one machine).
+    pub fn set_os(&mut self, os: crate::state::settings::Os, cx: &mut Context<Self>) {
+        self.os = os;
+        self.settings.update(cx, |s, cx| {
+            s.os = os;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     /// Settings closed (`app.md` 2.5): with an AI connected and no model
     /// chosen in Build, the chat model picker opens by itself.
     fn settings_closed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -889,6 +928,18 @@ impl Shell {
         if self.preferences.light != light {
             self.flip_theme(cx);
         }
+    }
+
+    /// Viewer control hints from Settings: applied to the 3D pane and saved at once.
+    fn set_viewer_controls(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.preferences.viewer_controls == show {
+            return;
+        }
+        self.preferences.viewer_controls = show;
+        self.world
+            .update(cx, |pane, cx| pane.set_viewer_controls(show, cx));
+        self.save();
+        cx.notify();
     }
 
     /// The shortcuts from Settings: in force and saved at once
@@ -1228,6 +1279,15 @@ impl Shell {
             }
             // par-chat: the new chat's row.
             Update::ChatCreated(result) => self.chat_created(result, window, cx),
+            // slash agent: the composer's `/` menu keeps the list asked
+            // about.
+            Update::CliExtras {
+                provider,
+                workspace,
+                extras,
+            } => self
+                .chat
+                .update(cx, |c, cx| c.cli_extras(provider, workspace, extras, cx)),
             // share agent: the Share panel's updates.
             update @ (Update::ShareRead { .. }
             | Update::PublishStep { .. }
@@ -1464,16 +1524,23 @@ impl Render for Shell {
         }
         self.renders += 1;
         // par-shell: the dev binary's `--crash draw`.
+        #[cfg(feature = "dev")]
         if crate::dev::PANIC_WHILE_DRAWING.load(std::sync::atomic::Ordering::SeqCst) {
             panic!("a panic on purpose while drawing (--crash draw)");
         }
         // Focus is never left on nothing after an update (W1): a handle
         // that was dropped has no element and no neighbour.
+        let focused_now = window.focused(cx);
         debug_assert!(
-            self.renders < 3 || window.focused(cx).is_some(),
+            self.renders < 3 || focused_now.is_some(),
             "the window's focus was left on nothing"
         );
-        self.sidebar_focus = self.sidebar.read(cx).sidebar_focus(window);
+        let sidebar_renders = self.sidebar.read(cx).render_count();
+        let focus_key = (focused_now, sidebar_renders);
+        if self.sidebar_focus_key.as_ref() != Some(&focus_key) {
+            self.sidebar_focus = self.sidebar.read(cx).sidebar_focus(window);
+            self.sidebar_focus_key = Some(focus_key);
+        }
         self.options.metrics.borrow_mut().rendering();
         let metrics = self.options.metrics.clone();
         let wheel = self.options.metrics.clone();
@@ -1784,7 +1851,11 @@ impl Shell {
                     .h_full()
                     .tab_group()
                     .tab_index(3)
-                    .child(self.world.clone())
+                    .child(
+                        self.world
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
                     .into_any_element(),
             );
         }
@@ -1841,7 +1912,11 @@ impl Shell {
                     .h(px(rows.world))
                     .tab_group()
                     .tab_index(3)
-                    .child(self.world.clone())
+                    .child(
+                        self.world
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
                     .into_any_element(),
             );
             out.push(

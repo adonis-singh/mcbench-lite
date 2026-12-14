@@ -151,13 +151,13 @@ fn fresh_settings(name: &str) -> (PathBuf, SettingsFile) {
 
 #[test]
 fn model_favorites_are_normalized_before_persistence() {
-    let value = json::parse(r#"["codex::gpt-5.6-sol","codex::gpt-5.6-sol","openrouter::openai/gpt-5.6-luna","unknown::model","openai::","codex::  gpt-5.5  ",null]"#).unwrap();
+    let value = json::parse(r#"["codex-cli::gpt-5.6-sol","codex-cli::gpt-5.6-sol","openrouter::openai/gpt-5.6-luna","unknown::model","openai::","codex-cli::  gpt-5.5  ",null]"#).unwrap();
     assert_eq!(
         mcbench_store::normalize_model_favorites(Some(&value)),
         Json::from(vec![
-            "codex::gpt-5.6-sol",
+            "codex-cli::gpt-5.6-sol",
             "openrouter::openai/gpt-5.6-luna",
-            "codex::gpt-5.5"
+            "codex-cli::gpt-5.5"
         ])
     );
 }
@@ -191,7 +191,7 @@ fn an_update_that_cannot_be_written_leaves_the_settings_in_memory_as_the_file_ha
     assert_eq!(settings.get(), before);
     assert_eq!(
         settings
-            .update_model_favorites(&Json::from(vec!["codex::gpt-5.5"]))
+            .update_model_favorites(&Json::from(vec!["codex-cli::gpt-5.5"]))
             .unwrap_err()
             .message,
         refused
@@ -203,9 +203,9 @@ fn an_update_that_cannot_be_written_leaves_the_settings_in_memory_as_the_file_ha
     std::fs::remove_file(&temp).unwrap();
     assert_eq!(
         settings
-            .update_model_favorites(&Json::from(vec!["codex::gpt-5.5"]))
+            .update_model_favorites(&Json::from(vec!["codex-cli::gpt-5.5"]))
             .unwrap(),
-        ["codex::gpt-5.5"]
+        ["codex-cli::gpt-5.5"]
     );
     assert_eq!(
         json::parse(&std::fs::read_to_string(settings.file()).unwrap()).unwrap(),

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::fixtures;
 use super::pane::{Behaviour, FakePane};

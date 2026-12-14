@@ -1,7 +1,7 @@
 //! The panes that are not the chat: the world pane, and the placeholder a
 //! place shows until its milestone builds it.
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::lists::Lists;
 use crate::state::place::{self, Place};
@@ -56,9 +56,7 @@ pub fn missing(shell: &super::Shell, cx: &mut Context<super::Shell>) -> AnyEleme
     };
     let sub = match archived {
         None => "Looking in the archive\u{2026}",
-        Some(true) => {
-            "Restore it to open it here. What is archived is deleted 7 days after it was archived."
-        }
+        Some(true) => "It is deleted 7 days after it was archived.",
         Some(false) => "It was deleted, or the address was mistyped.",
     };
     let this = cx.entity().downgrade();

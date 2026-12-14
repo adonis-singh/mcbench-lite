@@ -39,8 +39,18 @@ MCBENCH_LITE_SITE=${MCBENCH_LITE_SITE:-https://adonis-singh.github.io/mcbench-li
 # fetch <url> <sha256> <file>: downloads <url> to <file> unless <file> is
 # already there, and fails unless its sha256 is <sha256>.
 fetch() {
-  if [ ! -f "$3" ]; then curl -fsSL -o "$3.part" "$1"; mv "$3.part" "$3"; fi
-  echo "$2  $3" | sha256sum -c --quiet - || { echo "$3 from $1 is not the pinned file (sha256 $2)" >&2; exit 1; }
+  if [ ! -f "$3" ]; then
+    local part="$3.part.$$"
+    curl -fsSL -o "$part" "$1"
+    if ! echo "$2  $part" | sha256sum -c --quiet -; then
+      rm -f "$part"
+      echo "$3 from $1 is not the pinned file (sha256 $2)" >&2
+      exit 1
+    fi
+    mv "$part" "$3"
+  else
+    echo "$2  $3" | sha256sum -c --quiet - || { echo "$3 from $1 is not the pinned file (sha256 $2)" >&2; exit 1; }
+  fi
 }
 
 # The Debian and RPM names of an architecture.

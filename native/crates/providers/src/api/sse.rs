@@ -8,7 +8,7 @@
 use serde_json::Value;
 
 use super::http::Answer;
-use super::{js, v8json};
+use super::js;
 use crate::ProviderError;
 
 /// UTF-8 as a WHATWG `TextDecoder` with `{stream: true}` decodes it: a
@@ -123,7 +123,9 @@ fn event(record: &str) -> Result<Option<Value>, ProviderError> {
     if data.is_empty() || data == "[DONE]" {
         return Ok(None);
     }
-    v8json::parse(&data).map(Some).map_err(ProviderError::new)
+    mcbench_json::parse(&data)
+        .map(Some)
+        .map_err(ProviderError::new)
 }
 
 /// Reads `answer`'s events into `on_event` until the body ends; an error

@@ -8,8 +8,8 @@
 
 use std::sync::Arc;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::super::icons::{self, Icon};
 use super::super::{Activate, colour, ring};
@@ -330,6 +330,7 @@ impl ChatPane {
             message_id,
             files,
             selections,
+            at_ms: None,
         }
     }
 
@@ -400,6 +401,7 @@ impl ChatPane {
             message_id,
             files,
             selections,
+            ..
         } = self.user_item(key)
         else {
             unreachable!("a user item")

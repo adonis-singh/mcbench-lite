@@ -4,8 +4,8 @@
 //! change); none, not an empty one, between a turn's start and its
 //! announcement, so the same text again is a change and is announced.
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 /// The live regions.
 #[derive(Default)]

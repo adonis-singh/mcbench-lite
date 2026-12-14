@@ -12,7 +12,7 @@
 //! popover's or tooltip's entry and exit, the palette's opening, the mode
 //! switcher's word) are kept.
 
-use gpui_kit::*;
+use gpui::*;
 
 /// The kind of adapter the window draws with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

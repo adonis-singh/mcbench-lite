@@ -87,38 +87,48 @@ pub fn other_mode(
     rows: &[ListedChat],
     benches: &[ListedBench],
 ) -> (usize, Option<Dot>) {
-    let states: Vec<Option<Dot>> = match mode.other() {
-        Mode::Bench => benches
-            .iter()
-            .map(|b| {
-                let m = members(b, rows);
-                if m.iter().any(|r| r.running_since.is_some()) {
-                    Some(Dot::Running)
-                } else if m.iter().any(|r| r.summary.unread) {
-                    Some(Dot::Unread)
-                } else {
-                    None
+    let mut waiting = 0usize;
+    let mut any_running = false;
+    match mode.other() {
+        Mode::Bench => {
+            // Single O(C + B) pass instead of O(B * C) nested scans.
+            let mut by_bench: HashMap<&str, (bool, bool)> = HashMap::with_capacity(benches.len());
+            for r in rows {
+                if let Some(bid) = r.summary.bench_id.as_deref() {
+                    let entry = by_bench.entry(bid).or_insert((false, false));
+                    if r.running_since.is_some() {
+                        entry.0 = true;
+                    }
+                    if r.summary.unread {
+                        entry.1 = true;
+                    }
                 }
-            })
-            .collect(),
-        Mode::Build => rows
-            .iter()
-            .filter(|r| r.summary.bench_id.is_none())
-            .map(|r| {
-                if r.running_since.is_some() {
-                    Some(Dot::Running)
-                } else if r.summary.unread {
-                    Some(Dot::Unread)
-                } else {
-                    None
+            }
+            for b in benches {
+                if let Some(&(running, unread)) = by_bench.get(b.id.as_str()) {
+                    if running {
+                        any_running = true;
+                    } else if unread {
+                        waiting += 1;
+                    }
                 }
-            })
-            .collect(),
-    };
-    let waiting = states.iter().filter(|s| **s == Some(Dot::Unread)).count();
+            }
+        }
+        Mode::Build => {
+            for r in rows {
+                if r.summary.bench_id.is_none() {
+                    if r.running_since.is_some() {
+                        any_running = true;
+                    } else if r.summary.unread {
+                        waiting += 1;
+                    }
+                }
+            }
+        }
+    }
     let dot = if waiting > 0 {
         Some(Dot::Unread)
-    } else if states.contains(&Some(Dot::Running)) {
+    } else if any_running {
         Some(Dot::Running)
     } else {
         None
@@ -161,13 +171,18 @@ impl DotHistory {
     /// Records `key`'s dot as `dot`; whether it arrived, and the arrival's
     /// number.
     pub fn arrival(&mut self, key: &str, dot: Dot) -> Option<u32> {
-        let seen = self.0.get(key).copied();
-        let from_running = matches!(seen, Some((Dot::Running, ..)));
-        let arrived =
-            dot == Dot::Unread && (from_running || matches!(seen, Some((Dot::Unread, true, _))));
-        let number = seen.map_or(0, |(.., n)| n) + u32::from(dot == Dot::Unread && from_running);
-        self.0.insert(key.to_string(), (dot, arrived, number));
-        arrived.then_some(number)
+        if let Some(slot) = self.0.get_mut(key) {
+            let (prev, prev_arrived, prev_n) = *slot;
+            let from_running = prev == Dot::Running;
+            let arrived =
+                dot == Dot::Unread && (from_running || (prev == Dot::Unread && prev_arrived));
+            let number = prev_n + u32::from(dot == Dot::Unread && from_running);
+            *slot = (dot, arrived, number);
+            arrived.then_some(number)
+        } else {
+            self.0.insert(key.to_string(), (dot, false, 0));
+            None
+        }
     }
 
     /// Records `key`'s dot as `dot`; whether it arrived.

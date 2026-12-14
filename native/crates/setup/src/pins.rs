@@ -459,21 +459,23 @@ pub async fn with_lock<T>(
     lock: &Path,
     work: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
+    struct LockGuard<'a>(&'a Path);
+    impl Drop for LockGuard<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
     if let Some(parent) = lock.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock)
-        {
-            Ok(mut file) => {
-                use std::io::Write;
-                file.write_all(std::process::id().to_string().as_bytes())
-                    .map_err(|e| format!("{}: {e}", lock.display()))?;
-                break;
-            }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = lock.with_extension(format!("lock.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&temp, std::process::id().to_string().as_bytes())
+        .map_err(|e| format!("{}: {e}", temp.display()))?;
+    let linked = loop {
+        match std::fs::hard_link(&temp, lock) {
+            Ok(()) => break Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let holder = std::fs::read_to_string(lock).unwrap_or_default();
                 if !crate::instance::alive(&holder) {
@@ -482,10 +484,11 @@ pub async fn with_lock<T>(
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            Err(e) => return Err(format!("{}: {e}", lock.display())),
+            Err(e) => break Err(format!("{}: {e}", lock.display())),
         }
-    }
-    let result = work.await;
-    let _ = std::fs::remove_file(lock);
-    result
+    };
+    let _ = std::fs::remove_file(&temp);
+    linked?;
+    let _guard = LockGuard(lock);
+    work.await
 }

@@ -49,14 +49,6 @@ pub const PROVIDERS: [ProviderInfo; 10] = [
         runtime: None,
     },
     ProviderInfo {
-        id: "codex",
-        label: "ChatGPT",
-        env_key: None,
-        auth: Some("cli-login"),
-        harness: false,
-        runtime: None,
-    },
-    ProviderInfo {
         id: "anthropic",
         label: "Anthropic",
         env_key: Some("ANTHROPIC_API_KEY"),
@@ -111,6 +103,16 @@ pub const PROVIDERS: [ProviderInfo; 10] = [
         auth: Some("cli-login"),
         harness: true,
         runtime: Some(("codex", "MCBENCH_CODEX_BINARY", "CODEX_HOME", "~/.codex")),
+    },
+    ProviderInfo {
+        id: "antigravity",
+        label: "Antigravity CLI",
+        env_key: None,
+        auth: Some("cli-login"),
+        harness: true,
+        // Only the app's pinned install runs, in the model's box: nothing
+        // on the host names another program or folder.
+        runtime: None,
     },
 ];
 
@@ -282,7 +284,10 @@ fn share_repo_setting(value: Option<&Json>) -> Result<Json, Error> {
     let repo = js_trim(&json::to_js_string(value)).to_string();
     let pattern = crate::regex!(r"^[\w.-]+/[\w.-]+$");
     // JavaScript's `\w` is ASCII.
-    if !repo.is_ascii() || !pattern.is_match(&repo) {
+    let bad_segment = repo
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..");
+    if !repo.is_ascii() || !pattern.is_match(&repo) || bad_segment {
         return Err(Error::plain(
             "The repository for shared builds must be owner/name",
         ));
@@ -322,14 +327,22 @@ impl SettingsFile {
         }
         let title = match saved.get("titleModel").filter(|title| title.truthy()) {
             Some(Json::Object(title)) => {
-                let mut title = title.clone();
-                let effort = title
-                    .get("effort")
-                    .filter(|effort| effort.truthy())
-                    .cloned()
-                    .unwrap_or(json::str("low"));
-                title.insert("effort".into(), effort);
-                Json::Object(title)
+                if title
+                    .get("provider")
+                    .and_then(Json::as_str)
+                    .is_some_and(|id| provider(id).is_none())
+                {
+                    Json::Null
+                } else {
+                    let mut title = title.clone();
+                    let effort = title
+                        .get("effort")
+                        .filter(|effort| effort.truthy())
+                        .cloned()
+                        .unwrap_or(json::str("low"));
+                    title.insert("effort".into(), effort);
+                    Json::Object(title)
+                }
             }
             Some(other) => other.clone(),
             None => Json::Null,
@@ -383,9 +396,16 @@ impl SettingsFile {
             }
             Err(error) => return Err(error.into()),
         };
-        std::io::Write::write_all(&mut handle, json::stringify_indented(&next).as_bytes())?;
-        drop(handle);
-        std::fs::rename(&temporary, &self.file)?;
+        let write_result = (|| -> std::io::Result<()> {
+            std::io::Write::write_all(&mut handle, json::stringify_indented(&next).as_bytes())?;
+            handle.sync_all()?;
+            drop(handle);
+            std::fs::rename(&temporary, &self.file)
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
+        }
         *current = Settings(next);
         Ok(())
     }

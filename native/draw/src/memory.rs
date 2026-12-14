@@ -15,6 +15,56 @@ pub fn peak() -> u64 {
     now_and_peak().1
 }
 
+// Total physical RAM on this machine, in bytes, when available.
+pub fn total_ram() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+        let kib: u64 = line["MemTotal:".len()..]
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()?;
+        Some(kib.saturating_mul(1024))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut mem: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+        // SAFETY: sysctl writes a single u64 into `mem`.
+        let r = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&mut mem as *mut u64).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (r == 0 && mem > 0).then_some(mem)
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `status.dwLength` matches `MEMORYSTATUSEX`.
+        unsafe { GlobalMemoryStatusEx(&mut status) }
+            .ok()
+            .map(|()| status.ullTotalPhys)
+            .filter(|&bytes| bytes > 0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn now_and_peak() -> (u64, u64) {
     let status =

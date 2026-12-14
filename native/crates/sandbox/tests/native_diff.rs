@@ -28,7 +28,7 @@ use support::*;
 const MIB: u64 = 1024 * 1024;
 
 /// The differences that come from the machine and nothing else, by case:
-/// the reference's machine (adipc: x86_64, its login user, 32 CPUs)
+/// the reference's machine (linux-host: x86_64, its login user, 32 CPUs)
 /// against the macOS VM (aarch64, the agent's user, 2 CPUs) or the Windows
 /// WSL2 distro (x86_64, the agent's user, the CPUs WSL gives its VM). The
 /// open-file limit and core dumps are the box's own
@@ -41,7 +41,7 @@ const MACHINE: &[(&str, &str)] = &[
     ),
     (
         "nproc",
-        "the CPUs the machine gives the box: the host's 32 on adipc, the VM's 2, the WSL2 VM's (all of Windows', 4 in the Windows test VM)",
+        "the CPUs the machine gives the box: the host's 32 on linux-host, the VM's 2, the WSL2 VM's (all of Windows', 4 in the Windows test VM)",
     ),
     (
         "ls-root",

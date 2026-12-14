@@ -131,6 +131,18 @@ pub fn vm_root() -> PathBuf {
     base
 }
 
+/// The folders the VM shares for the Antigravity CLI's box, under `root`
+/// (these tests run no CLI box).
+#[cfg(target_os = "macos")]
+pub fn cli_folders(root: &std::path::Path) -> mcbench_sandbox::macos::CliFolders {
+    let cli = root.join("cli");
+    mcbench_sandbox::macos::CliFolders {
+        harness: cli.join("harness"),
+        profile: cli.join("antigravity"),
+        tools: cli.join("tools"),
+    }
+}
+
 /// The sandbox under test, its boxes' files under the shared root, its
 /// chats' `/work` under `scratch`. On macOS: the VM.
 pub async fn sandbox(budget: Arc<TestBudget>) -> Any {
@@ -143,6 +155,7 @@ pub async fn sandbox(budget: Arc<TestBudget>) -> Any {
             helper: Vec::new(),
             budget,
             guest: guest_base(),
+            cli: cli_folders(&vm_root()),
         });
         vm.prepare().await.unwrap();
         return Any::Vm(vm);

@@ -296,6 +296,7 @@ pub struct Camera {
     rotating: bool,
     animation: Option<Animation>,
     saved: Option<Saved>,
+    last_map_distance: Option<f64>,
     eye: Option<Eye>,
     look: Option<(f32, f32)>,
     // ControlsManager.averageDeltaTime and the time of the last update.
@@ -366,6 +367,7 @@ impl Camera {
             rotating: false,
             animation: None,
             saved: None,
+            last_map_distance: None,
             eye: None,
             look: None,
             average_delta: 16.0,
@@ -603,6 +605,7 @@ impl Camera {
         };
         self.mode = CameraMode::Perspective;
         self.saved = None;
+        self.last_map_distance = None;
         self.eye = None;
         self.clear_deltas();
     }
@@ -618,7 +621,13 @@ impl Camera {
     }
 
     fn set_mode(&mut self, mode: CameraMode, now: f64, terrain: Terrain) {
+        if self.mode == mode {
+            return;
+        }
         let from_free = matches!(self.mode, CameraMode::Spectator | CameraMode::Player);
+        if matches!(self.mode, CameraMode::Perspective | CameraMode::Flat) {
+            self.last_map_distance = Some(self.m.distance);
+        }
         // web/bluemap-bridge.js:614-637: leaving player mode for the map gives
         // back the view it left, exactly, then moves to the other map view if
         // that one is asked.
@@ -638,11 +647,10 @@ impl Camera {
                 return;
             }
         }
+        let free_distance = self.last_map_distance.unwrap_or(35.0);
         match mode {
             CameraMode::Perspective => {
-                // setPerspectiveView(500, free ? 100 : 0) (web/bluemap-bridge.js:617-637;
-                // BlueMap:src/components/ControlBar/ControlsSwitch.vue)
-                let min = if from_free { 100.0 } else { 0.0 };
+                let min = if from_free { free_distance } else { 0.0 };
                 let from = self.m;
                 // BlueMap:src/js/BlueMapApp.js:469-476
                 let target_distance = 5f64.max(min).max(from.distance);
@@ -667,7 +675,7 @@ impl Camera {
                 });
             }
             CameraMode::Flat => {
-                let min = if from_free { 100.0 } else { 0.0 };
+                let min = if from_free { free_distance } else { 0.0 };
                 let from = self.m;
                 // BlueMap:src/js/BlueMapApp.js:507-508
                 let target_distance = 5f64.max(min).max(from.distance);
@@ -698,9 +706,6 @@ impl Camera {
             CameraMode::Player => {
                 // web/bluemap-bridge.js:600-613: the map's view saved, no move;
                 // the camera keeps it until the player stands.
-                if self.mode == CameraMode::Player {
-                    return;
-                }
                 if matches!(self.mode, CameraMode::Perspective | CameraMode::Flat) {
                     self.saved = Some(Saved {
                         manager: self.m,
@@ -730,11 +735,18 @@ impl Camera {
         let horizontal = 2.0 * ((vertical / 2.0).tan() * self.aspect()).atan();
         // A fifth to spare keeps labels over builds at the edges in view.
         let distance = (radius / (vertical.min(horizontal) / 2.0).sin() * 1.2).max(12.0);
-        let angle = self.m.angle.clamp(0.45, 1.3);
+        let flat = self.mode == CameraMode::Flat;
         let free = self.mode == CameraMode::Spectator;
         let from = self.m;
         let mut to = self.m;
-        if free {
+        if flat {
+            let need_top = (size[2] * 0.6).max(size[0] * 0.6 / self.aspect());
+            to.position[0] = center[0];
+            to.position[2] = center[2];
+            to.angle = 0.0;
+            to.distance = (need_top / (vertical / 2.0).tan()).max(12.0);
+        } else if free {
+            let angle = self.m.angle.clamp(0.45, 1.3);
             let heading = [self.m.rotation.sin(), 0.0, -self.m.rotation.cos()];
             let look = tilt(heading, FRAC_PI_2 - angle);
             to.position = [0, 1, 2].map(|i| center[i] - look[i] * distance);
@@ -742,6 +754,7 @@ impl Camera {
         } else {
             // Map controls lower the target toward y 0 by distance / 500, which
             // brings the camera that much nearer the build; stand back to match.
+            let angle = self.m.angle.clamp(0.45, 1.3);
             to.position[0] = center[0];
             to.position[2] = center[2];
             to.angle = angle;
@@ -768,6 +781,7 @@ impl Camera {
         if !self.moving(now) {
             self.last = Some(now - 16.666);
         }
+        self.settled = false;
         match self.eye {
             // web/bluemap-bridge.js:825
             None => {
@@ -858,7 +872,11 @@ impl Camera {
         while self.m.rotation <= -PI {
             self.m.rotation += PI * 2.0;
         }
-        self.settled = self.m == before && self.fov() == fov;
+        self.settled = if self.mode == CameraMode::Player {
+            self.eye.is_none_or(|e| self.partial(&e, now) >= 1.0)
+        } else {
+            self.m == before && self.fov() == fov
+        };
     }
 
     fn step_animation(&mut self, now: f64) {

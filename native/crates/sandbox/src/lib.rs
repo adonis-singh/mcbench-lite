@@ -35,7 +35,7 @@
 //! | storage | [`Budget`]: a chat's refusal, a measurement, the disk's free bytes | this crate calls `mcbench-store`'s `Storage` through an adapter | the async runtime (the store's calls through `spawn_blocking`) |
 //! | the root filesystem | a tar.zst release asset pinned by sha256, made by `rootfs/build.sh` from `sandbox/Dockerfile` | `mcbench-setup` fetches it; [`Sandbox::prepare`] unpacks and checks it ([`linux::rootfs`]) | a setup task |
 //! | the guests (macOS, Windows) | [`agent`]'s frames (`GUEST.md`) over any byte stream; chat folders shared by virtiofs (macOS) or drvfs (Windows) | [`macos::VirtualMachine`] and [`windows::WslDistro`] are a [`lifecycle::Sandboxes`] over an [`agent::GuestClient`] | the guest program `mcbench-sandbox-agent` (static musl) |
-//! | Codex's network on Linux | [`proxy::codex_command`]: [`proxy::CodexRun`] in (the fields of `mcbench-providers`' `codex_cli::SandboxedCodex`, and the rootfs, its environment and the static agent that relays), [`proxy::CodexCommand`] out (the command, the session's environment, the proxy's stop) | `codex_cli::sandbox_codex_command` calls it through an adapter the session connects | the proxy on a thread of its own with a current-thread runtime |
+//! | Codex's network on Linux | [`proxy::codex_command`]: [`proxy::CodexRun`] in (the fields of `mcbench-providers`' `codex_cli::SandboxedCodex`, and the rootfs, its environment and the static agent that relays), [`proxy::BoxCommand`] out (the command, the session's environment, the proxy's stop) | `codex_cli::sandbox_codex_command` calls it through an adapter the session connects | the proxy on a thread of its own with a current-thread runtime |
 //!
 //! ## Behaviour defined by
 //!
@@ -111,8 +111,8 @@
 //! A box's open-file limit and core dumps are the box's own on every host,
 //! set by the keeper beside the cgroup limits (`linux::keeper::RLIMITS`):
 //! `ulimit -n` is 65536 (soft and hard) and a crash prints no "(core
-//! dumped)", where they followed the machine before (65536 on adipc's
-//! systemd, 1024 in the macOS VM, 10240 in WSL; adipc's systemd-coredump
+//! dumped)", where they followed the machine before (65536 on linux-host's
+//! systemd, 1024 in the macOS VM, 10240 in WSL; linux-host's systemd-coredump
 //! made bash add "(core dumped)").
 //!
 //! [`Sandbox`]'s calls are `async fn` on the core's tokio runtime
@@ -139,7 +139,7 @@
 //! `pids` and `cpu` controllers, in which the agent makes each keeper's
 //! folder. A guest has no user systemd session, and a second mechanism
 //! (rlimits) cannot give a box's memory and CPU limits; the Linux host's
-//! path is unchanged (its tests and the 106 cases were rerun on adipc). A
+//! path is unchanged (its tests and the 106 cases were rerun on linux-host). A
 //! process can only be moved into a cgroup by a writer that may write the
 //! common ancestor's `cgroup.procs`, which the app (in a login session's
 //! scope) may not, so the shells are started by the keeper, which lives in
@@ -210,6 +210,7 @@ pub mod proxy;
 #[doc(hidden)]
 pub mod testing;
 pub mod transcript;
+pub mod vm_cli;
 pub mod windows;
 pub mod work;
 pub mod wsl_codex;
@@ -386,6 +387,11 @@ pub struct Config {
     /// macOS or Windows build cannot be made without one.
     #[cfg(not(target_os = "linux"))]
     pub guest: GuestBase,
+    /// The folders the VM shares besides the sandbox folder and the root
+    /// filesystem's, for the Antigravity CLI's box (`vm_cli`). The field
+    /// exists only on macOS.
+    #[cfg(target_os = "macos")]
+    pub cli: macos::CliFolders,
 }
 
 /// The sandbox of the platform the app was built for: bubblewrap on the

@@ -362,42 +362,55 @@ mod imp {
         std::os::unix::fs::chown(&socket, Some(uid), Some(gid))
             .unwrap_or_else(|e| fail(format!("{}: {e}", socket.display())));
         let root = cgroup_root();
-        // Where wsl.exe started this process: it goes back there, a leaf,
-        // before its own cgroup is removed (WSL's cgroup root holds no
-        // process: writing a pid there is EBUSY).
-        let started_in = std::fs::read_to_string("/proc/self/cgroup")
-            .unwrap_or_else(|e| fail(format!("/proc/self/cgroup: {e}")))
-            .lines()
-            .find_map(|l| {
-                l.strip_prefix("0::")
-                    .map(|p| root.join(p.trim_start_matches('/')))
-            })
-            .unwrap_or_else(|| fail("this process is in no cgroup v2 folder"));
         write(&root.join("cgroup.subtree_control"), "+memory +pids +cpu");
         let ours = root.join(format!("mcbench-codex-{run}"));
         std::fs::create_dir_all(&ours).unwrap_or_else(|e| fail(format!("{}: {e}", ours.display())));
         for (file, value) in crate::proxy::CODEX_LIMITS {
             write(&ours.join(file), value);
         }
-        write(&ours.join("cgroup.procs"), &std::process::id().to_string());
+        let procs = std::fs::OpenOptions::new()
+            .write(true)
+            .open(ours.join("cgroup.procs"))
+            .unwrap_or_else(|e| fail(format!("{}: {e}", ours.join("cgroup.procs").display())));
+        let procs_fd = std::os::unix::io::AsRawFd::as_raw_fd(&procs);
         // As the distro's bash boxes start: under an empty binfmt_misc of
         // the box's own, so an MZ file in the box never reaches WSL's /init
-        // (`linux::keeper::own_binfmt`).
+        // (`linux::keeper::own_binfmt`). Only the child joins `ours`, and it
+        // clears root's supplementary groups before dropping to `uid:gid`.
         let binfmt = sock.parent().unwrap_or(sock).join("binfmt");
         std::fs::create_dir_all(&binfmt)
             .unwrap_or_else(|e| fail(format!("{}: {e}", binfmt.display())));
         std::os::unix::fs::chown(&binfmt, Some(uid), Some(gid))
             .unwrap_or_else(|e| fail(format!("{}: {e}", binfmt.display())));
-        let status = mcbench_spawn::command(super::AGENT)
-            .arg("binfmt")
+        let mut cmd = mcbench_spawn::command(super::AGENT);
+        cmd.arg("binfmt")
             .arg(&binfmt)
             .args(&boxed)
             .env_clear()
-            .env("PATH", "/usr/bin")
-            .uid(uid)
-            .gid(gid)
+            .env("PATH", "/usr/bin");
+        // SAFETY: async-signal-safe syscalls in the forked child before exec:
+        // join the run's cgroup as root, clear supplementary groups, drop to gid/uid.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::write(procs_fd, b"0\n".as_ptr().cast(), 2) != 2 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setgroups(0, std::ptr::null()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setgid(gid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setuid(uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let status = cmd
             .status()
             .unwrap_or_else(|e| fail(format!("{}: {e}", boxed[0])));
+        drop(procs);
         if !status.success() {
             // What the run's cgroup counted (an OOM kill, the task limit),
             // for whoever reads why the box ended.
@@ -414,10 +427,6 @@ mod imp {
                 events("pids.events")
             );
         }
-        write(
-            &started_in.join("cgroup.procs"),
-            &std::process::id().to_string(),
-        );
         let _ = std::fs::remove_dir(&ours);
         let _ = std::fs::remove_dir_all(sock.parent().unwrap_or(sock));
         use std::os::unix::process::ExitStatusExt;

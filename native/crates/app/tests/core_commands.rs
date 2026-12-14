@@ -56,6 +56,7 @@ fn said(content: &str) -> AssistantMessage {
         telemetry: telemetry(),
         notices: None,
         plan: None,
+        activities: None,
         rate_limit: None,
         tool_calls: Vec::new(),
     }
@@ -189,10 +190,12 @@ impl App {
 
     fn attach(&self) {
         mcbench_ui::Core::attach(&self.core, self.window.clone());
-        until("the attach's favourites", || {
-            self.updates()
-                .iter()
-                .any(|u| matches!(u, Update::Favorites(_)))
+        until("the attach's favourites and conversations", || {
+            let updates = self.updates();
+            updates.iter().any(|u| matches!(u, Update::Favorites(_)))
+                && updates
+                    .iter()
+                    .any(|u| matches!(u, Update::Conversations(_)))
         });
     }
 
@@ -424,9 +427,8 @@ fn attach_publishes_the_lists_the_providers_and_the_favourites() {
     let app = App::new("attach");
     app.attach();
     let updates = app.updates();
-    // The attach's own three in order; the list's own task publishes the
-    // list the core's start asked for whenever it gets to it, before, among
-    // or after them.
+    // Providers then favourites publish immediately in order; the conversation
+    // list publishes independently once core startup finishes.
     let order = kinds(&updates);
     let at = |kind: &str| {
         let found: Vec<usize> = (0..order.len()).filter(|&i| order[i] == kind).collect();
@@ -435,7 +437,7 @@ fn attach_publishes_the_lists_the_providers_and_the_favourites() {
     };
     let (providers, favorites) = (at("providers"), at("favorites"));
     assert!(
-        order[..providers].iter().any(|k| k == "conversations") && providers < favorites,
+        order.iter().any(|k| k == "conversations") && providers < favorites,
         "{order:?}"
     );
     let providers = updates
@@ -452,7 +454,7 @@ fn attach_publishes_the_lists_the_providers_and_the_favourites() {
         .filter(|id| *id != "cursor")
         .collect();
     assert_eq!(ids, expected);
-    let codex = providers.iter().find(|p| p.id == "codex").unwrap();
+    let codex = providers.iter().find(|p| p.id == "codex-cli").unwrap();
     assert_eq!(codex.auth, mcbench_ui::Auth::CliLogin);
     assert!(providers.iter().all(|p| p.enabled));
     assert!(

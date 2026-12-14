@@ -5,7 +5,8 @@ use objc2::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{
-    CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate, CAMetalLayer,
+    CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate,
+    CAMetalLayer,
 };
 
 struct MetalDisplayLinkDelegateIvars {
@@ -75,8 +76,11 @@ impl MetalFrameSource {
         let delegate = MetalDisplayLinkDelegate::new(main_thread, callback);
         let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
         link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        // The default range follows the display and system power policy:
-        // https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/preferredframeraterange
+        link.setPreferredFrameRateRange(CAFrameRateRange {
+            minimum: 60.0,
+            maximum: 120.0,
+            preferred: 120.0,
+        });
         // SAFETY: the retained marker confines the source to the main thread,
         // and the main run loop outlives the source.
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };

@@ -6,15 +6,15 @@
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
-use super::parts::{Row, field, pane_head, pane_title, section};
+use super::parts::{PaneParts, Row, field, pane_head, pane_title, section};
 use super::{COPIED_FOR, FLASH_FOR, SettingsLayer, now_ms};
 use crate::state::keymap::{BindAction, format_bind};
 use crate::state::published::{self, View};
 use crate::state::settings::{self as panel, Draft};
-use crate::view::controls::{Button, ConfirmButton, Kind, fonts};
+use crate::view::controls::{Button, ConfirmButton, Kind, Toggle, fonts};
 use crate::view::icons::{self, Icon};
 use crate::view::keys;
 use crate::view::theme::{self, TextKind, colour, shadow};
@@ -65,19 +65,24 @@ impl SettingsLayer {
         draft: &Draft,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut sections: Vec<AnyElement> = vec![pane_head(vec![pane_title("General", cx)])];
-        sections.push(self.conversations(draft, window, cx));
-        sections.push(self.appearance(window, cx));
-        sections.push(self.sharing(window, cx));
-        sections.push(self.shortcuts(window, cx));
-        sections.push(self.danger_zone(window, cx));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(26.))
-            .children(sections)
-            .into_any_element()
+    ) -> PaneParts {
+        let head = pane_head(vec![pane_title("General", cx)]);
+        let sections: Vec<AnyElement> = vec![
+            self.conversations(draft, window, cx),
+            self.appearance(window, cx),
+            self.sharing(window, cx),
+            self.shortcuts(window, cx),
+            self.danger_zone(window, cx),
+        ];
+        PaneParts {
+            head,
+            body: div()
+                .flex()
+                .flex_col()
+                .gap(px(26.))
+                .children(sections)
+                .into_any_element(),
+        }
     }
 
     /// `Conversations`: the title model, its effort, `Use the chat's own
@@ -245,7 +250,31 @@ impl SettingsLayer {
             .tip("Applies right away")
             .control(group);
         let row = self.general_row(row, window, cx);
-        section("appearance", "Appearance", None, vec![row], cx)
+        let show_controls = (self.hooks.show_viewer_controls)(cx);
+        let controls_hook = self.hooks.viewer_controls.clone();
+        let controls_log = self.log.clone();
+        let controls_toggle = Toggle::new(
+            "viewer-controls",
+            "Viewer controls",
+            show_controls,
+            move |on, _, cx| {
+                if let Some(log) = &controls_log {
+                    log.record("viewer controls", serde_json::json!({ "show": on }));
+                }
+                controls_hook(on, cx);
+            },
+        );
+        let controls_row = Row::new("row-viewer-controls", "Viewer controls")
+            .help("Show keybind hints while moving in the 3D viewer")
+            .control(controls_toggle);
+        let controls_row = self.general_row(controls_row, window, cx);
+        section(
+            "appearance",
+            "Appearance",
+            None,
+            vec![row, controls_row],
+            cx,
+        )
     }
 
     /// `Sharing`: the repository field and the published builds.
@@ -256,7 +285,7 @@ impl SettingsLayer {
             .expect("open settings have the repository field");
         let row = Row::new("row-share-repo", "GitHub repository for shared builds")
             .first(true)
-            .help("A public repository with GitHub Pages on. Needs git and gh signed in on this machine.")
+            .help("A public repository with GitHub Pages on. Needs git and gh signed in here.")
             .control(field(
                 &repo,
                 "GitHub repository for shared builds",
@@ -794,7 +823,7 @@ impl SettingsLayer {
         };
         let row = Row::new("row-clear-votes", "Clear leaderboard")
             .first(true)
-            .help("Deletes every vote, blind or not, so the leaderboard starts over. Benches and their builds stay.")
+            .help("Deletes every vote, blind or not. Benches and their builds stay.")
             .control(control);
         let row = self.general_row(row, window, cx);
         section("danger-zone", "Danger zone", None, vec![row], cx)

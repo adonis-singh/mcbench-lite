@@ -40,8 +40,8 @@ use std::sync::Arc;
 use crate::state::seen::{Listed, Look, Seen};
 use std::time::Duration;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::OpenChat;
 use super::controls::{Button, fonts};
@@ -89,6 +89,12 @@ pub fn bind_keys(cx: &mut App) {
 /// The mode word's arrival (`mode-swap 700ms ease-out`).
 pub const MODE_SWAP: Duration = Duration::from_millis(700);
 
+/// Cached filter offer and labels keyed by `(mode, lists_version, offer_gen)`.
+pub(crate) type CachedOffer = std::rc::Rc<(
+    crate::state::filters::Offer,
+    Vec<(crate::state::filters::Value, crate::state::filters::Label)>,
+)>;
+
 /// The sidebar.
 pub struct Sidebar {
     pub(crate) shell: WeakEntity<Shell>,
@@ -107,6 +113,8 @@ pub struct Sidebar {
     pub(crate) prompts: prompts::Prompts,
     pub(crate) palette: Entity<palette::Palette>,
     pub(crate) providers: Vec<Provider>,
+    pub(crate) offer_gen: u64,
+    pub(crate) offer_cache: Option<((Mode, u64, u64), CachedOffer)>,
     // par-chat: the providers' read failed (`config.phase === 'failed'`),
     // and its `Try again`'s focus.
     pub(crate) models_failed: bool,
@@ -163,6 +171,8 @@ impl Sidebar {
             prompts: prompts::Prompts::default(),
             palette,
             providers: Vec::new(),
+            offer_gen: 0,
+            offer_cache: None,
             models_failed: false,
             models_retry: None,
             dots: DotHistory::default(),
@@ -297,6 +307,7 @@ impl Sidebar {
     /// palette's Settings rows name them.
     pub fn set_providers(&mut self, providers: Vec<Provider>, cx: &mut Context<Self>) {
         self.providers = providers;
+        self.offer_gen = self.offer_gen.wrapping_add(1);
         cx.notify();
     }
 
@@ -628,11 +639,12 @@ impl Render for Sidebar {
         if look.narrow && !look.drawer {
             return self.bar(brand, cx);
         }
-        let (offer, labels) = self.offer(cx);
-        let shown = self.shown_filters(&offer);
+        let cached_offer = self.offer_cached(cx);
+        let (offer, labels) = (&cached_offer.0, &cached_offer.1);
+        let shown = self.shown_filters(offer);
         let narrowed = self.find.found.is_some() || shown.filtering();
-        let find = self.find_row(&offer, &labels, &shown, window, cx);
-        let chips = self.chips(&labels, &shown, cx);
+        let find = self.find_row(offer, labels, &shown, window, cx);
+        let chips = self.chips(labels, &shown, cx);
         let mut sections: Vec<AnyElement> = Vec::new();
         match self.mode {
             Mode::Build => {

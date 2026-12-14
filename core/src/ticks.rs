@@ -5,7 +5,8 @@
 
 use crate::dir::Pos;
 use crate::fast::{FastMap, FastSet};
-use std::collections::{BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Tick<T: Copy + Eq + std::hash::Hash> {
@@ -26,8 +27,14 @@ struct Container<T: Copy + Eq + std::hash::Hash> {
 }
 
 // ScheduledTick.DRAIN_ORDER.
-fn drain_order<T: Copy + Eq + std::hash::Hash>(a: &Tick<T>, b: &Tick<T>) -> std::cmp::Ordering {
-    (a.trigger, a.priority, a.sub).cmp(&(b.trigger, b.priority, b.sub))
+#[inline(always)]
+fn drain_less<T: Copy + Eq + std::hash::Hash>(a: &Tick<T>, b: &Tick<T>) -> bool {
+    a.trigger < b.trigger || (a.trigger == b.trigger && (a.priority < b.priority || (a.priority == b.priority && a.sub < b.sub)))
+}
+
+#[inline(always)]
+fn drain_le<T: Copy + Eq + std::hash::Hash>(a: &Tick<T>, b: &Tick<T>) -> bool {
+    !drain_less(b, a)
 }
 
 impl<T: Copy + Eq + std::hash::Hash> Container<T> {
@@ -47,37 +54,44 @@ impl<T: Copy + Eq + std::hash::Hash> Container<T> {
     }
 
     // PriorityQueue.siftUp.
+    #[inline]
     fn sift_up(&mut self, mut k: usize, x: Tick<T>) {
+        let q = self.queue.as_mut_ptr();
         while k > 0 {
             let parent = (k - 1) >> 1;
-            let e = self.queue[parent];
-            if drain_order(&x, &e).is_ge() {
+            let e = unsafe { *q.add(parent) };
+            if drain_le(&e, &x) {
                 break;
             }
-            self.queue[k] = e;
+            unsafe { *q.add(k) = e };
             k = parent;
         }
-        self.queue[k] = x;
+        unsafe { *q.add(k) = x };
     }
 
     // PriorityQueue.siftDown, over the first `n` elements.
+    #[inline]
     fn sift_down(&mut self, mut k: usize, x: Tick<T>, n: usize) {
         let half = n >> 1;
+        let q = self.queue.as_mut_ptr();
         while k < half {
-            let mut child = 2 * k + 1;
-            let mut c = self.queue[child];
+            let mut child = (k << 1) + 1;
+            let mut c = unsafe { *q.add(child) };
             let right = child + 1;
-            if right < n && drain_order(&c, &self.queue[right]).is_gt() {
-                child = right;
-                c = self.queue[child];
+            if right < n {
+                let r = unsafe { *q.add(right) };
+                if drain_less(&r, &c) {
+                    child = right;
+                    c = r;
+                }
             }
-            if drain_order(&x, &c).is_le() {
+            if drain_le(&x, &c) {
                 break;
             }
-            self.queue[k] = c;
+            unsafe { *q.add(k) = c };
             k = child;
         }
-        self.queue[k] = x;
+        unsafe { *q.add(k) = x };
     }
 
     // PriorityQueue.poll.
@@ -110,12 +124,6 @@ impl<T: Copy + Eq + std::hash::Hash> Container<T> {
             }
         }
         None
-    }
-
-    fn poll(&mut self) -> Option<Tick<T>> {
-        let tick = self.poll_heap()?;
-        self.positions.remove(&(tick.pos, tick.kind));
-        Some(tick)
     }
 
     // LevelChunkTicks.removeIf: the queue's iterator removes what matches,
@@ -165,11 +173,21 @@ pub struct LevelTicks<T: Copy + Eq + std::hash::Hash> {
     // run yet (willTickThisTick).
     to_run: VecDeque<Tick<T>>,
     to_run_set: FastSet<(Pos, T)>,
+    // Reusable scratch for collect().
+    to_tick: BinaryHeap<Reverse<(i32, i64, i64)>>,
+    remove_scratch: Vec<i64>,
 }
 
 impl<T: Copy + Eq + std::hash::Hash> LevelTicks<T> {
     pub fn new() -> LevelTicks<T> {
-        LevelTicks { containers: FastMap::default(), next_for_container: FastMap::default(), to_run: VecDeque::new(), to_run_set: FastSet::default() }
+        LevelTicks {
+            containers: FastMap::default(),
+            next_for_container: FastMap::default(),
+            to_run: VecDeque::new(),
+            to_run_set: FastSet::default(),
+            to_tick: BinaryHeap::new(),
+            remove_scratch: Vec::new(),
+        }
     }
 
     // A new chunk's empty queue (LevelChunk.registerTickContainerInLevel).
@@ -258,63 +276,76 @@ impl<T: Copy + Eq + std::hash::Hash> LevelTicks<T> {
     // LevelTicks.collectTicks: the ticks to run at `game_time`, at most
     // `max` of them, from chunks `ticking` accepts.
     pub fn collect(&mut self, game_time: i64, max: usize, ticking: impl Fn(i64) -> bool) {
+        if self.next_for_container.is_empty() {
+            return;
+        }
         // sortContainersToTick.
-        let mut to_tick: BTreeSet<(i32, i64, i64)> = BTreeSet::new();
-        let mut remove = Vec::new();
+        self.to_tick.clear();
+        self.remove_scratch.clear();
         for (&chunk, next) in self.next_for_container.iter_mut() {
             if *next > game_time {
                 continue;
             }
             let Some(container) = self.containers.get(&chunk) else {
-                remove.push(chunk);
+                self.remove_scratch.push(chunk);
                 continue;
             };
             match container.peek() {
-                None => remove.push(chunk),
+                None => self.remove_scratch.push(chunk),
                 Some(first) if first.trigger > game_time => *next = first.trigger,
                 Some(first) => {
                     if ticking(chunk) {
-                        remove.push(chunk);
-                        to_tick.insert((first.priority, first.sub, chunk));
+                        self.remove_scratch.push(chunk);
+                        self.to_tick.push(Reverse((first.priority, first.sub, chunk)));
                     }
                 }
             }
         }
-        for chunk in remove {
+        for &chunk in &self.remove_scratch {
             self.next_for_container.remove(&chunk);
+        }
+        if self.to_tick.is_empty() {
+            return;
         }
         // drainContainers.
         while self.to_run.len() < max {
-            let Some(&entry) = to_tick.iter().next() else { break };
-            to_tick.remove(&entry);
-            let chunk = entry.2;
+            let Some(Reverse((_, _, chunk))) = self.to_tick.pop() else { break };
             let container = self.containers.get_mut(&chunk).unwrap();
-            let tick = container.poll().unwrap();
+            let start_idx = self.to_run.len();
+            let tick = container.poll_heap().unwrap();
             self.to_run.push_back(tick);
             // drainFromCurrentContainer: while this chunk's next tick is due
             // and comes before the next chunk's.
-            let other = to_tick.iter().next().map(|&(priority, sub, _)| (priority, sub));
+            let other = self.to_tick.peek().map(|&Reverse((priority, sub, _))| (priority, sub));
             while self.to_run.len() < max {
                 let Some(next) = container.peek() else { break };
                 if next.trigger > game_time || other.map_or(false, |o| (next.priority, next.sub) > o) {
                     break;
                 }
-                container.poll();
+                container.poll_heap();
                 self.to_run.push_back(next);
             }
-            if let Some(next) = container.peek() {
+            if container.queue.is_empty() {
+                container.positions.clear();
+            } else {
+                for i in start_idx..self.to_run.len() {
+                    let t = self.to_run[i];
+                    container.positions.remove(&(t.pos, t.kind));
+                }
+                let next = container.peek().unwrap();
                 if next.trigger <= game_time && self.to_run.len() < max {
-                    to_tick.insert((next.priority, next.sub, chunk));
+                    self.to_tick.push(Reverse((next.priority, next.sub, chunk)));
                 } else {
                     self.next_for_container.insert(chunk, next.trigger);
                 }
             }
         }
         // rescheduleLeftoverContainers.
-        for &(_, _, chunk) in &to_tick {
+        while let Some(Reverse((_, _, chunk))) = self.to_tick.pop() {
             let first = self.containers[&chunk].peek().unwrap();
             self.next_for_container.insert(chunk, first.trigger);
         }
+        self.to_run_set.reserve(self.to_run.len());
         for tick in &self.to_run {
             self.to_run_set.insert((tick.pos, tick.kind));
         }

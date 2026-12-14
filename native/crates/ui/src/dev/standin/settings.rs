@@ -30,6 +30,10 @@ pub enum Play {
     /// `chatgpt-sign-in`: ChatGPT and Codex CLI not signed in; the sign-in
     /// shows a one-time code and is done three steps later.
     ChatgptSignIn,
+    /// `antigravity-sign-in`: Antigravity CLI not signed in; its sign-in
+    /// starts, waits with Google's address, then wants the pasted code
+    /// (`ui-seam-agy.md`: the Claude Code way).
+    AntigravitySignIn,
     /// `sign-in-fails`: every sign-in ends failed (not finished within 10
     /// minutes).
     SignInFails,
@@ -89,6 +93,12 @@ pub enum Play {
     /// `setup-wsl-optional-refused`: `setup-wsl-refused` with every other
     /// step done.
     SetupWslOptionalRefused,
+    // rows agent: values too long for their rows.
+    /// `long-values`: Claude Code's and Codex CLI's binaries and config
+    /// folders set to long paths, the settings file at a long path, the
+    /// repository for shared builds a long name, and a model with a long
+    /// id in Claude Code's catalogue.
+    LongValues,
 }
 
 /// Where the stand-in's WSL is; the shell's step carries its `Needs`.
@@ -124,6 +134,7 @@ impl Play {
         match name {
             "claude-sign-in" => Play::ClaudeSignIn,
             "chatgpt-sign-in" => Play::ChatgptSignIn,
+            "antigravity-sign-in" => Play::AntigravitySignIn,
             "sign-in-fails" => Play::SignInFails,
             "sign-in-cancelled" => Play::SignInCancelled,
             "install-fails" => Play::InstallFails,
@@ -148,8 +159,9 @@ impl Play {
             "setup-wsl-optional" => Play::SetupWslOptional,
             "setup-wsl-optional-restart" => Play::SetupWslOptionalRestart,
             "setup-wsl-optional-refused" => Play::SetupWslOptionalRefused,
+            "long-values" => Play::LongValues,
             other => panic!(
-                "--settings takes claude-sign-in, chatgpt-sign-in, sign-in-fails, sign-in-cancelled, install-fails, install-refused, save-refused, read-fails, shares-empty, shares-no-repo, shares-failed, remove-fails, votes-0, votes-1, votes-unreadable, clear-fails, setup-play, setup-fails, setup-optional-fails, no-ai, setup-wsl, setup-wsl-restart, setup-wsl-refused, setup-wsl-optional, setup-wsl-optional-restart or setup-wsl-optional-refused, not {other}"
+                "--settings takes claude-sign-in, chatgpt-sign-in, antigravity-sign-in, sign-in-fails, sign-in-cancelled, install-fails, install-refused, save-refused, read-fails, shares-empty, shares-no-repo, shares-failed, remove-fails, votes-0, votes-1, votes-unreadable, clear-fails, setup-play, setup-fails, setup-optional-fails, no-ai, setup-wsl, setup-wsl-restart, setup-wsl-refused, setup-wsl-optional, setup-wsl-optional-restart, setup-wsl-optional-refused or long-values, not {other}"
             ),
         }
     }
@@ -183,10 +195,35 @@ pub const SETUP_FAILURE: &str =
 pub const SIGN_IN_URL: &str = "https://claude.ai/oauth/authorize?code=true&client_id=stand-in";
 /// Codex's sign-in address.
 pub const CODEX_URL: &str = "https://auth.openai.com/codex/device";
+/// Antigravity's sign-in address (Google's).
+pub const ANTIGRAVITY_URL: &str =
+    "https://accounts.google.com/o/oauth2/v2/auth?client_id=stand-in&response_type=code";
 /// Codex's one-time code.
 pub const USER_CODE: &str = "WXYZ-2026";
 /// What Claude Code's sign-in prints while it waits for the code.
 pub const PASTE_PROMPT: &str = "Paste code here if prompted >";
+
+// rows agent: the long values of `long-values`, under a neutral root.
+/// Claude Code's and Codex CLI's long binary paths and config folders.
+pub const LONG_RUNTIMES: [(&str, &str, &str); 2] = [
+    (
+        "claude-code",
+        "/opt/mcbench/toolchains/anthropic/claude-code/versions/2.1.311/bin/claude",
+        "/opt/mcbench/profiles/builder/harness-homes/claude-code/config/claude",
+    ),
+    (
+        "codex-cli",
+        "/opt/mcbench/toolchains/openai/codex-cli/versions/0.169.0/bin/codex",
+        "/opt/mcbench/profiles/builder/harness-homes/codex-cli/config/codex-home",
+    ),
+];
+/// The settings file's long path.
+pub const LONG_SETTINGS_FILE: &str =
+    "/opt/mcbench/profiles/builder/application-support/mcbench-lite/settings.json";
+/// The repository for shared builds, a long name.
+pub const LONG_REPO: &str = "mcbench-builders-research-group/minecraft-builds-shared-gallery";
+/// The long model id in Claude Code's catalogue.
+pub const LONG_MODEL_ID: &str = "claude-opus-5-5-20261101-long-context-preview-1m-us-east-5";
 
 /// The stand-in's Settings.
 pub(super) struct State {
@@ -307,10 +344,10 @@ fn summary(entry: &ProviderSettings) -> String {
     if entry.auth == Auth::CliLogin && entry.signed_in && !entry.connected {
         return "CLI not installed".into();
     }
-    if let Some(account) = &entry.account {
+    if entry.account.is_some() || (entry.auth == Auth::CliLogin && entry.signed_in) {
         return match &entry.plan {
             Some(plan) => format!("Signed in \u{b7} {plan}"),
-            None => format!("Signed in as {account}"),
+            None => "Signed in".into(),
         };
     }
     match (entry.key_source, &entry.env_key) {
@@ -328,10 +365,16 @@ fn program(id: &str) -> Option<Program> {
             title: "Claude Code 2.1.311".into(),
             bytes: 236_418_112,
         }),
-        "codex" | "codex-cli" => Some(Program {
+        "codex-cli" => Some(Program {
             name: "codex".into(),
             title: "Codex CLI 0.169.0".into(),
             bytes: 61_204_884,
+        }),
+        // `ui-seam-agy.md`: agy 1.5.17, pinned from Google's storage.
+        "antigravity" => Some(Program {
+            name: "agy".into(),
+            title: "Antigravity CLI 1.5.17".into(),
+            bytes: 102_886_235,
         }),
         _ => None,
     }
@@ -344,7 +387,6 @@ fn entry_of(p: &Provider) -> ProviderSettings {
     let (protocol, endpoint) = match p.id.as_str() {
         "openrouter" => ("Chat Completions", Some("https://openrouter.ai/api/v1")),
         "openai" => ("Responses", Some("https://api.openai.com/v1")),
-        "codex" => ("Responses", None),
         "anthropic" => ("Messages", Some("https://api.anthropic.com/v1")),
         "groq" => ("Chat Completions", Some("https://api.groq.com/openai/v1")),
         "google" => (
@@ -357,6 +399,8 @@ fn entry_of(p: &Provider) -> ProviderSettings {
         ),
         "claude-code" => ("Claude Code CLI over MCP", None),
         "codex-cli" => ("Codex CLI over MCP", None),
+        // The stand-in's words: the seam note names `agy acp`.
+        "antigravity" => ("Antigravity CLI over ACP", None),
         other => panic!("the stand-in has no provider {other}"),
     };
     let runtime = match p.id.as_str() {
@@ -376,8 +420,7 @@ fn entry_of(p: &Provider) -> ProviderSettings {
         }),
         _ => None,
     };
-    // Who is signed in: Claude Code on Max, ChatGPT on Plus (Codex CLI shares
-    // its login but the fixture lists it not connected: signed out).
+    // Who is signed in: Claude Code on Max, Codex CLI on Plus.
     let (signed_in, account, plan, version) = match p.id.as_str() {
         "claude-code" => (
             true,
@@ -385,13 +428,18 @@ fn entry_of(p: &Provider) -> ProviderSettings {
             Some("Max".to_string()),
             Some("2.1.311".to_string()),
         ),
-        "codex" => (
+        "codex-cli" => (
             true,
             Some("builder@example.com".to_string()),
             Some("Plus".to_string()),
             Some("0.169.0".to_string()),
         ),
-        "codex-cli" => (false, None, None, Some("0.169.0".to_string())),
+        "antigravity" => (
+            true,
+            Some("builder@example.com".to_string()),
+            None,
+            Some("1.5.17".to_string()),
+        ),
         _ => (false, None, None, None),
     };
     let key_source = match (p.auth, p.id.as_str(), p.connected) {
@@ -504,14 +552,19 @@ impl StandIn {
                 e.version = None;
                 e.sign_in.as_mut().expect("a sign-in").installed = false;
             }
+            Play::AntigravitySignIn => {
+                let e = s.entry("antigravity");
+                e.connected = false;
+                e.signed_in = false;
+                e.account = None;
+                e.plan = None;
+            }
             Play::ChatgptSignIn => {
-                for id in ["codex", "codex-cli"] {
-                    let e = s.entry(id);
-                    e.connected = false;
-                    e.signed_in = false;
-                    e.account = None;
-                    e.plan = None;
-                }
+                let e = s.entry("codex-cli");
+                e.connected = false;
+                e.signed_in = false;
+                e.account = None;
+                e.plan = None;
             }
             Play::SetupWsl
             | Play::SetupWslRefused
@@ -548,6 +601,19 @@ impl StandIn {
                 })
             }
             Play::SharesFailed => s.shares = Err(SHARING_NOT_JOINED.into()),
+            // rows agent: the long values (`long-values`).
+            Play::LongValues => {
+                for (id, binary, home) in LONG_RUNTIMES {
+                    let runtime = s.entry(id).runtime.as_mut().expect("a harness's runtime");
+                    runtime.binary_value = Some(binary.into());
+                    runtime.resolved_home = home.into();
+                }
+                s.settings_file = PathBuf::from(LONG_SETTINGS_FILE);
+                s.share_repo = Some(LONG_REPO.into());
+                if let Ok(published) = &mut s.shares {
+                    published.repo = Some(LONG_REPO.into());
+                }
+            }
             Play::SetupPlay | Play::SetupFails | Play::SetupOptionalFails => {
                 s.setup_tick = Some(0);
             }
@@ -557,6 +623,25 @@ impl StandIn {
         let setup = s.setup_tick.is_some();
         drop(s);
         self.data.lock().expect("lock").providers = providers;
+        // rows agent: the long model id (`long-values`).
+        if play == Play::LongValues {
+            self.data
+                .lock()
+                .expect("lock")
+                .models
+                .get_mut("claude-code")
+                .expect("Claude Code's catalogue")
+                .push(super::catalogued(
+                    LONG_MODEL_ID,
+                    "Claude Opus 5.5 long context preview",
+                    1_758_000_000.,
+                    Some(true),
+                    Some(true),
+                    &["low", "medium", "high"],
+                    Some("medium"),
+                    Some(1_000_000.),
+                ));
+        }
         let (wsl, optional) = {
             let s = self.settings.lock().expect("lock");
             (s.wsl, s.wsl_optional())
@@ -669,6 +754,10 @@ impl StandIn {
                         view.state = SignInState::Waiting;
                         view.url = Some(SIGN_IN_URL.into());
                     }
+                    (SignInState::Starting, "antigravity") => {
+                        view.state = SignInState::Waiting;
+                        view.url = Some(ANTIGRAVITY_URL.into());
+                    }
                     (SignInState::Starting, _) => {
                         view.state = SignInState::Waiting;
                         view.url = Some(CODEX_URL.into());
@@ -689,6 +778,8 @@ impl StandIn {
                             view.message = Some(PASTE_PROMPT.into());
                         }
                     }
+                    // agy asks for the code without a line of its own.
+                    (SignInState::Waiting, "antigravity") => view.wants_input = true,
                     (SignInState::Waiting, _) if waited >= 6 => {
                         view.state = SignInState::Done;
                         done_logins.push(id.clone());
@@ -990,7 +1081,7 @@ impl StandIn {
                     .map(|o| o.installed);
                 let refusal = match installed {
                     None => Some(format!(
-                        "No CLI named {name} can be installed: claude or codex"
+                        "No CLI named {name} can be installed: claude, codex or agy"
                     )),
                     Some(true) => Some(format!(
                         "{name} is installed already, and the app runs that one"
@@ -1137,16 +1228,9 @@ impl StandIn {
     }
 }
 
-/// Whether `id`'s twin login (ChatGPT for Codex CLI) runs the same sign-in.
-fn running_twin(s: &State, id: &str) -> bool {
-    let twin = if id == "codex-cli" {
-        "codex"
-    } else {
-        "codex-cli"
-    };
-    s.sign_ins
-        .get(twin)
-        .is_some_and(|v| matches!(v.state, SignInState::Starting | SignInState::Waiting))
+/// Each CLI login now serves a single provider.
+fn running_twin(_s: &State, _id: &str) -> bool {
+    false
 }
 
 /// The sign-in updates for `id` and the providers sharing its login.
@@ -1175,7 +1259,11 @@ fn signed_in(s: &mut State, id: &str) {
         let e = s.entry(&twin);
         e.signed_in = true;
         e.account = Some("builder@example.com".into());
-        e.plan = Some(if twin == "claude-code" { "Max" } else { "Plus" }.into());
+        e.plan = match twin.as_str() {
+            "claude-code" => Some("Max".into()),
+            "antigravity" => None,
+            _ => Some("Plus".into()),
+        };
         e.connected = e.sign_in.as_ref().is_some_and(|o| o.installed);
     }
 }

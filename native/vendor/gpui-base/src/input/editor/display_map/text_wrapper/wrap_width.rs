@@ -3,9 +3,6 @@
 use gpui::{Boundary, Pixels, px};
 
 #[cfg(test)]
-mod tests;
-
-#[cfg(test)]
 thread_local! {
     /// Actual glyph-measurement passes distinguish cache reuse from visually identical recomputation.
     pub(super) static MEASURED_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

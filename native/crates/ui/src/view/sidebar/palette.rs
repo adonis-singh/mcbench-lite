@@ -13,9 +13,9 @@
 
 use std::time::Duration;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use crate::view::input::{Input, InputEvent, InputState};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::super::controls::fonts;
 use super::super::icons::{self, Icon};
@@ -264,9 +264,16 @@ impl Palette {
                 tags: p.tags.clone(),
             })
             .collect();
+        let os = s
+            .shell
+            .upgrade()
+            .expect("the sidebar's shell")
+            .read(cx)
+            .os();
         let providers: Vec<palette::ProviderRow> = s
             .providers
             .iter()
+            .filter(|p| crate::state::settings::shown_on(&p.id, os))
             .map(|p| palette::ProviderRow {
                 id: p.id.clone(),
                 label: p.label.clone(),
@@ -380,7 +387,7 @@ impl Palette {
                     cx,
                 ),
                 Run::Provider(id) => s.open_settings_on(
-                    Some(crate::state::settings::Pane::Provider(id)),
+                    Some(crate::state::settings::Pane::Providers(Some(id))),
                     None,
                     window,
                     cx,

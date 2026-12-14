@@ -45,6 +45,31 @@ impl State {
     }
 }
 
+impl Pack {
+    // True when two blockstate indices have identical models, culling,
+    // rendering, tinting, and lighting (e.g. leaves differing only in
+    // `distance=1..7`).
+    #[inline]
+    pub fn same_render_state(&self, a: u32, b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        let sa = &self.states[a as usize];
+        let sb = &self.states[b as usize];
+        sa.flags == sb.flags
+            && sa.level == sb.level
+            && sa.emission == sb.emission
+            && sa.light_block == sb.light_block
+            && sa.blends == sb.blends
+            && sa.faces == sb.faces
+            && sa.block == sb.block
+            && sa.tint == sb.tint
+            && sa.selection == sb.selection
+            && self.cull_of[a as usize] == self.cull_of[b as usize]
+            && self.render_of[a as usize] == self.render_of[b as usize]
+    }
+}
+
 // What Minecraft culls a state's faces by (from the block table): the six
 // face shapes Block.shouldRenderFace tests (cull shapes, down, up, north,
 // south, west, east), its skipRendering row and column classes, and the
@@ -219,11 +244,12 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.at + n > self.bytes.len() {
+        let end = self.at.checked_add(n).ok_or("The baked pack ends early")?;
+        if end > self.bytes.len() {
             return Err("The baked pack ends early".into());
         }
-        let slice = &self.bytes[self.at..self.at + n];
-        self.at += n;
+        let slice = &self.bytes[self.at..end];
+        self.at = end;
         Ok(slice)
     }
     fn u8(&mut self) -> Result<u8, String> {
@@ -260,6 +286,9 @@ impl<'a> Reader<'a> {
     }
     fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T, String>) -> Result<Vec<T>, String> {
         let n = self.u32()? as usize;
+        if n > self.bytes.len() - self.at {
+            return Err("The baked pack ends early".into());
+        }
         let mut items = Vec::with_capacity(n);
         for _ in 0..n {
             items.push(item(self)?);
@@ -447,6 +476,42 @@ impl Pack {
         let liquid_side = r.f32s::<8>()?;
         if r.at != bytes.len() {
             return Err("The baked pack has trailing bytes".into());
+        }
+        let opt_ok = |idx: u32, len: usize| idx == NONE || (idx as usize) < len;
+        if (air as usize) >= states.len()
+            || !opt_ok(water_selection, selections.len())
+            || !opt_ok(water_tint, tints.len())
+            || states.iter().any(|s| !opt_ok(s.tint, tints.len()) || !opt_ok(s.selection, selections.len()))
+            || elements.iter().any(|e| !opt_ok(e.matrix, matrices.len()))
+            || meshes.iter().any(|m| m.elements.iter().any(|&e| (e as usize) >= elements.len()))
+            || variants.iter().any(|v| match *v {
+                Variant::Empty | Variant::Liquid { .. } => false,
+                Variant::Model { mesh, transformed, matrix, directions: dir } => {
+                    (mesh as usize) >= meshes.len()
+                        || (transformed && ((matrix as usize) >= matrices.len() || (dir as usize) >= directions.len()))
+                        || (!transformed && (!opt_ok(matrix, matrices.len()) || !opt_ok(dir, directions.len())))
+                }
+                Variant::Entity { mesh, .. } => (mesh as usize) >= entity_meshes.len(),
+            })
+            || sets.iter().any(|s| s.variants.iter().any(|&(_, v)| (v as usize) >= variants.len()))
+            || selections.iter().any(|s| s.sets.iter().any(|&i| (i as usize) >= sets.len()))
+            || entity_quads.iter().any(|q| (q.shape as usize) >= entity_shapes.len() || !opt_ok(q.tint, tints.len()))
+            || entity_meshes.iter().any(|em| em.iter().any(|&q| (q as usize) >= entity_quads.len()))
+            || blocks.iter().any(|b| {
+                let mut total: usize = 1;
+                for p in &b.properties {
+                    if p.values.is_empty() || (p.default as usize) >= p.values.len() {
+                        return true;
+                    }
+                    let Some(next) = total.checked_mul(p.values.len()) else {
+                        return true;
+                    };
+                    total = next;
+                }
+                (b.first as usize).checked_add(total).is_none_or(|end| end > states.len())
+            })
+        {
+            return Err("The baked pack has an out-of-range index".into());
         }
         let mut by_id: Vec<u32> = (0..blocks.len() as u32).collect();
         by_id.sort_by(|&a, &b| blocks[a as usize].id.cmp(&blocks[b as usize].id));

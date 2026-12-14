@@ -25,7 +25,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
-use gpui_kit::{
+use gpui::{
     AssetSource, Image, ImageFormat, IntoElement, ParentElement as _, Pixels, RenderOnce,
     SharedString, Styled as _, div, img, px, svg,
 };
@@ -129,11 +129,22 @@ pub enum Icon {
     Fork,
     /// `sparkles`.
     Sparkles,
+    /// `download`.
+    Download,
+    /// `brain`.
+    Brain,
+    /// `globe`.
+    Globe,
+    /// `list-todo`.
+    ListTodo,
+    /// `circle-alert`.
+    CircleAlert,
 }
 
 impl Icon {
-    /// Every icon, in the order `web/app.js` defines them.
-    pub const ALL: [Icon; 47] = [
+    /// Every icon, in the order `web/app.js` defines them, followed by
+    /// native-only work-log and export icons.
+    pub const ALL: [Icon; 52] = [
         Icon::Send,
         Icon::Eye,
         Icon::EyeOff,
@@ -181,6 +192,11 @@ impl Icon {
         Icon::Filter,
         Icon::Fork,
         Icon::Sparkles,
+        Icon::Download,
+        Icon::Brain,
+        Icon::Globe,
+        Icon::ListTodo,
+        Icon::CircleAlert,
     ];
 
     /// The page's name.
@@ -233,6 +249,11 @@ impl Icon {
             Icon::Filter => "filter",
             Icon::Fork => "fork",
             Icon::Sparkles => "sparkles",
+            Icon::Download => "download",
+            Icon::Brain => "brain",
+            Icon::Globe => "globe",
+            Icon::ListTodo => "list-todo",
+            Icon::CircleAlert => "circle-alert",
         }
     }
 
@@ -342,6 +363,21 @@ impl Icon {
             Icon::Sparkles => {
                 r#"<path d="m12 3 1.2 3.3L16.5 7.5l-3.3 1.2L12 12l-1.2-3.3-3.3-1.2 3.3-1.2z" /><path d="m18 13 .8 2.2L21 16l-2.2.8L18 19l-.8-2.2L15 16l2.2-.8zM6 14l.6 1.4L8 16l-1.4.6L6 18l-.6-1.4L4 16l1.4-.6z" />"#
             }
+            Icon::Download => {
+                r#"<path d="M12 4v11" /><path d="m7.5 10.5 4.5 4.5 4.5-4.5" /><path d="M5 19h14" />"#
+            }
+            Icon::Brain => {
+                r#"<path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" /><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" /><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4" />"#
+            }
+            Icon::Globe => {
+                r#"<circle cx="12" cy="12" r="9" /><path d="M3 12h18" /><path d="M12 3a13.5 13.5 0 0 0 0 18" /><path d="M12 3a13.5 13.5 0 0 1 0 18" />"#
+            }
+            Icon::ListTodo => {
+                r#"<rect x="3" y="5" width="6" height="6" rx="1" /><path d="m3 17 2 2 4-4" /><path d="M13 6h8" /><path d="M13 12h8" /><path d="M13 18h8" />"#
+            }
+            Icon::CircleAlert => {
+                r#"<circle cx="12" cy="12" r="9" /><path d="M12 8v4" /><path d="M12 16h.01" />"#
+            }
         }
     }
 }
@@ -390,7 +426,7 @@ struct Mask {
 }
 
 impl RenderOnce for Mask {
-    fn render(self, window: &mut gpui_kit::Window, _: &mut gpui_kit::App) -> impl IntoElement {
+    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
         let colour = window.text_style().color;
         svg()
             .path(self.path)
@@ -479,7 +515,7 @@ fn gradient_image(logo: Logo) -> Arc<Image> {
 
 /// A logo at `size` pixels (the page's `<Logo name size>`): in its brand
 /// colour, or the current text colour. Decoration only, as an icon.
-pub fn logo(logo: Logo, size: f32) -> gpui_kit::AnyElement {
+pub fn logo(logo: Logo, size: f32) -> gpui::AnyElement {
     let size: Pixels = px(size);
     match brand(logo) {
         Brand::Text => Mask {
@@ -505,7 +541,7 @@ pub fn logo(logo: Logo, size: f32) -> gpui_kit::AnyElement {
 pub struct Assets;
 
 impl AssetSource for Assets {
-    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         if let Some(name) = path
             .strip_prefix("mcbench/icon/")
             .and_then(|p| p.strip_suffix(".svg"))
@@ -547,11 +583,11 @@ impl AssetSource for Assets {
         if path == MARK_WIRE_PATH {
             return Ok(Some(Cow::Borrowed(MARK_WIRE.as_bytes())));
         }
-        gpui_kit::assets::Assets.load(path)
+        Ok(None)
     }
 
-    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
-        gpui_kit::assets::Assets.list(path)
+    fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(Vec::new())
     }
 }
 

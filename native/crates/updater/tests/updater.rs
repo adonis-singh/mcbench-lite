@@ -1,5 +1,13 @@
 //! The update check, download and install against a local file server, with
 //! key pairs made at test time by the `minisign` crate (pure Rust).
+//!
+//! No test here starts a process. A lock taken with `flock` belongs to its
+//! open file description, and a child shares every one of this process's
+//! descriptions from its fork until its `exec` closes them, so a hold one
+//! test drops stays held while another test's child starts, and the next
+//! check sees it (a start answers `AsIs` instead of `Restart`). A test that
+//! starts a process goes in a test file of its own
+//! (`tests/moved_payload.rs`).
 
 mod common;
 
@@ -7,7 +15,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 
-use common::{STALL, client, serve};
+use common::{STALL, client, linux_install, serve};
 
 use mcbench_updater::{
     Feed, Installed, Start, Target, UpdateKey, UpdateState, check, check_once, download,
@@ -481,24 +489,6 @@ async fn a_check_stops_on_cancel() {
     .await
     .unwrap_err();
     assert_eq!(err, "The update was cancelled.");
-}
-
-/// A Linux `script` install under `root` (`lib/mcbench-lite/` with the
-/// program, the sandbox agent and `install-source`), its logs folder, and
-/// a release archive of version `version` with the new files.
-fn linux_install(root: &Path) -> (Installed, std::path::PathBuf) {
-    let payload = root.join("lib/mcbench-lite");
-    std::fs::create_dir_all(&payload).unwrap();
-    for name in ["mcbench-lite", "mcbench-sandbox-agent"] {
-        std::fs::write(payload.join(name), "old").unwrap();
-    }
-    std::fs::write(payload.join("install-source"), "script\n").unwrap();
-    std::fs::write(payload.join("version"), "1.0.0\n").unwrap();
-    let logs = root.join("logs");
-    std::fs::create_dir(&logs).unwrap();
-    let installed =
-        Installed::locate(&payload.join("mcbench-lite"), Target::LinuxX86_64, None).unwrap();
-    (installed, logs)
 }
 
 fn linux_archive() -> Vec<u8> {
@@ -1073,53 +1063,6 @@ fn every_start_compares_the_payloads_version() {
         hold_install_at(&installed, "1.0.0").err(),
         Some(mcbench_updater::NotThisProgram::Unreadable(unreadable))
     );
-}
-
-/// F2: a program loaded from the payload a swap moved aside (here a renamed
-/// folder) is not an install of its own: a headless start prints the
-/// sentence and exits with status 2. Linux, whose `current_exe()` follows
-/// the rename (and whose install layout this test builds).
-#[cfg(target_os = "linux")]
-#[test]
-fn a_program_in_a_moved_payload_is_not_its_install() {
-    let dir = tempfile::tempdir().unwrap();
-    let (installed, _logs) = linux_install(dir.path());
-    let old = dir.path().join("lib/mcbench-lite.old");
-    std::fs::create_dir(&old).unwrap();
-    for name in ["mcbench-lite", "install-source", "version"] {
-        std::fs::copy(installed.path.join(name), old.join(name)).unwrap();
-    }
-    assert_eq!(
-        mcbench_updater::moved_from(&old.join("mcbench-lite")),
-        Some(installed.program.clone())
-    );
-    // The child that would print the sentence and exit with status 2.
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "headless_hold_from_a_moved_payload",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("UPDATER_TEST_EXE", old.join("mcbench-lite"))
-        .output()
-        .unwrap();
-    assert_eq!(status.status.code(), Some(2), "{status:?}");
-    assert!(
-        String::from_utf8_lossy(&status.stderr).contains(mcbench_updater::CHANGED_WHILE_STARTING),
-        "{status:?}"
-    );
-}
-
-/// Run by `a_program_in_a_moved_payload_is_not_its_install` in a child
-/// process: the headless hold of the program it names exits.
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "run as a child of a_program_in_a_moved_payload_is_not_its_install"]
-fn headless_hold_from_a_moved_payload() {
-    let exe = std::env::var_os("UPDATER_TEST_EXE").expect("run by its parent test");
-    mcbench_updater::hold_install_for(Path::new(&exe), None, "1.0.0");
-    unreachable!("the hold exits for a moved payload");
 }
 
 /// N4: a program outside an install (no install-source beside it) runs

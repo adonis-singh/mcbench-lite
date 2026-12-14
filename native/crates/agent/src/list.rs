@@ -78,30 +78,44 @@ impl ConversationList {
 
 /// `conversationList()`: blocking (the store).
 pub fn conversation_list(store: &Store, turns: &Turns) -> Result<Vec<ListedChat>, Refusal> {
-    store
-        .list_conversations()?
+    let summaries = store.list_conversations()?;
+    let has_bench_member = summaries.iter().any(|s| s.bench_id.is_some());
+    let progress_map = if has_bench_member {
+        store.bench_progress_all()?
+    } else {
+        std::collections::HashMap::new()
+    };
+    Ok(summaries
         .into_iter()
         .map(|summary| {
             let id = summary.id.0.clone();
-            Ok(ListedChat {
-                progress: match summary.bench_id {
-                    Some(_) => Some(turns.member_progress(&id)?),
-                    None => None,
-                },
+            let progress = if summary.bench_id.is_some() {
+                let p = progress_map
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or(mcbench_store::BenchProgress {
+                        round: 0,
+                        halted: None,
+                    });
+                Some((p.round, if turns.held(&id) { None } else { p.halted }))
+            } else {
+                None
+            };
+            ListedChat {
+                progress,
                 running_since: turns.turn(&id).map(|turn| turn.started_at()),
                 summary,
-            })
+            }
         })
-        .collect()
+        .collect())
 }
 
 /// `listPayload()`: blocking (the store).
 pub fn list(store: &Store, turns: &Turns) -> Result<ConversationList, Refusal> {
-    let archive = store.list_archive()?;
     Ok(ConversationList {
         conversations: conversation_list(store, turns)?,
         benches: store.list_benches()?,
         prompt_titles: store.prompt_titles()?,
-        archived: (archive.conversations.len(), archive.benches.len()),
+        archived: store.archive_counts()?,
     })
 }

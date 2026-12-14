@@ -43,7 +43,7 @@ const EXPLAINED: &[(&str, &str)] = &[
     ),
     (
         "signal-segv",
-        "the box's own limits: core dumps are off in every box (`linux::keeper::RLIMITS`), so a crash prints no \"(core dumped)\"; today's container took the machine's, and adipc pipes cores to systemd-coredump, so bash added it there",
+        "the box's own limits: core dumps are off in every box (`linux::keeper::RLIMITS`), so a crash prints no \"(core dumped)\"; today's container took the machine's, and linux-host pipes cores to systemd-coredump, so bash added it there",
     ),
     (
         "unshare",

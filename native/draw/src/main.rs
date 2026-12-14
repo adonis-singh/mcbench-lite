@@ -35,7 +35,7 @@ fn main() {
     // 64 MiB its dynamic one reaches. With an arena a thread, malloc_trim
     // leaves the free memory at the top of every other thread's arena, and
     // how much of the meshing's freed memory lands there depends on which
-    // threads ran when: after a million block world on adipc at load 40 to
+    // threads ran when: after a million block world on linux-host at load 40 to
     // 50, resident 361 to 583 MB, about 45 MB of it in use by malloc; with
     // this, 260 to 297 MB, and the peak while meshing it 899 to 1,025 MB
     // against 826 to 1,226. Meshing that world took a median of 193 ms
@@ -126,7 +126,9 @@ fn shot(args: &[String]) -> Result<(), String> {
         Err(_) => Vec::new(),
     };
     let kept = Kept {
-        blueprint: std::fs::read(build.join("blueprint.bin")).map_err(|e| e.to_string())?,
+        blueprint: std::sync::Arc::new(
+            std::fs::read(build.join("blueprint.bin")).map_err(|e| e.to_string())?,
+        ),
         y_offset: job["yOffset"].as_i64().ok_or("job.json has no yOffset")? as i32,
         entities,
         used: 0,

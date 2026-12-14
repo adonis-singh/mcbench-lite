@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::{AnyWindowHandle, App};
+use gpui::{AnyWindowHandle, App};
 
 /// Starts writing `window`'s tree to `path`.
 pub fn start(window: AnyWindowHandle, path: PathBuf, cx: &mut App) {

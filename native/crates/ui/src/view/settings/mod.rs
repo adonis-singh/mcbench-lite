@@ -37,14 +37,14 @@ mod nav;
 mod parts;
 mod provider;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use crate::view::input::{InputEvent, InputState};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::controls::{Button, Kind, fonts};
 use super::icons::{self, Icon};
@@ -108,6 +108,10 @@ pub struct Hooks {
     pub go_to: OnGoTo,
     /// Whether the theme is light now.
     pub light: Rc<dyn Fn(&App) -> bool>,
+    /// Viewer keybind control hints: applied and saved at once.
+    pub viewer_controls: OnTheme,
+    /// Whether viewer keybind control hints are currently shown.
+    pub show_viewer_controls: Rc<dyn Fn(&App) -> bool>,
 }
 
 /// A model dragged by its grip.
@@ -133,8 +137,20 @@ pub struct SettingsLayer {
     votes_armed: bool,
     clearing: bool,
     logins: HashMap<String, Login>,
-    /// A sign-in asked for from Connect an AI: its provider and method.
+    /// Providers explicitly added during this Settings session so they remain
+    /// in the master list while the user pastes a key or finishes sign-in.
+    added_providers: Vec<String>,
+    /// The Add provider modal: `Some(selected_id)` when open.
+    add_modal: Option<String>,
+    /// Personal info fields currently revealed (emails, home-directory usernames);
+    /// cleared every time Settings opens so personal info starts blurred.
+    revealed_personal: std::collections::HashSet<String>,
+    /// A sign-in asked for from Add provider: its provider and method.
     start_with: Option<(String, Option<String>)>,
+    /// The platform the providers' rules read (`panel::shown_on`): this
+    /// build's, unless the shell is told another
+    /// ([`super::shell::Shell::set_os`]).
+    pub(crate) os: panel::Os,
     recording: Option<BindAction>,
     /// The recording a press ended (its own button's click then does not
     /// start it again).
@@ -165,6 +181,7 @@ pub struct SettingsLayer {
     title_picker: Option<Entity<ModelPicker>>,
     effort: Entity<super::controls::popover::PopoverState>,
     scroll: ScrollHandle,
+    detail_scroll: ScrollHandle,
     copied: Option<(String, Instant)>,
     /// When the `Checked` text is next redrawn.
     clock: Option<(i64, Task<()>)>,
@@ -210,7 +227,11 @@ impl SettingsLayer {
             votes_armed: false,
             clearing: false,
             logins: HashMap::new(),
+            added_providers: Vec::new(),
+            add_modal: None,
+            revealed_personal: std::collections::HashSet::new(),
             start_with: None,
+            os: panel::Os::current(),
             recording: None,
             ended_by_press: None,
             opened_from: None,
@@ -233,6 +254,7 @@ impl SettingsLayer {
                 super::controls::popover::PopoverState::new(crate::state::popover::EFFORT_EXIT, cx)
             }),
             scroll: ScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
             copied: None,
             clock: None,
             flash_bounds: Rc::new(std::cell::Cell::new(None)),
@@ -266,6 +288,19 @@ impl SettingsLayer {
     /// Whether the panel draws (open or saving).
     pub fn is_open(&self) -> bool {
         panel::panel_draft(&self.panel).is_some()
+    }
+
+    /// Whether the personal-info field `key` is currently revealed.
+    pub(super) fn is_personal_revealed(&self, key: &str) -> bool {
+        self.revealed_personal.contains(key)
+    }
+
+    /// Toggles blur/reveal for a personal-info field (email, home username).
+    pub(super) fn toggle_personal(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.revealed_personal.remove(&key) {
+            self.revealed_personal.insert(key);
+        }
+        cx.notify();
     }
 
     /// The published builds.
@@ -312,6 +347,7 @@ impl SettingsLayer {
             }
             Panel::Closed => {
                 let view = view.unwrap_or_else(first);
+                self.revealed_personal.clear();
                 self.opened_from = window.focused(cx);
                 self.pending_open = Some(Instant::now());
                 self.panel = panel::panel_to(&self.panel, Panel::Opening { view })
@@ -327,9 +363,10 @@ impl SettingsLayer {
     /// Turns to `view` without counting as an edit (`showSettingsPane`);
     /// focus goes to its tab.
     pub fn show_pane(&mut self, view: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        let resolved = self.resolve_pane(view);
         let next = match &self.panel {
             Panel::Open { draft, error, .. } => Panel::Open {
-                view: view.clone(),
+                view: resolved.clone(),
                 draft: draft.clone(),
                 error: error.clone(),
             },
@@ -340,17 +377,117 @@ impl SettingsLayer {
             ),
         };
         self.panel = panel::panel_to(&self.panel, next).unwrap_or_else(|e| panic!("{e}"));
-        self.nav_current = Some(view.id().to_string());
-        self.log("settings pane", serde_json::json!({ "pane": view.id() }));
-        // Keyboard focus goes to the shown pane's tab, whatever opened it
-        // (a pointer, a key, a reader's press), as when Settings open.
-        let focus = self.nav_focus(view.id(), cx);
+        self.nav_current = Some(resolved.id().to_string());
+        self.log(
+            "settings pane",
+            serde_json::json!({
+                "pane": resolved.selected_provider().unwrap_or_else(|| resolved.id())
+            }),
+        );
+        let focus = self.nav_focus(resolved.id(), cx);
         window.focus(&focus, cx);
-        if let Pane::Provider(id) = &view {
+        if let Pane::Providers(Some(id)) = &resolved {
             self.pane_opened(id.clone(), window, cx);
         }
         self.scroll.set_offset(point(px(0.), px(0.)));
+        self.detail_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
+    }
+
+    /// Resolves `Pane::Providers(opt)`: if `Some(id)` is given, ensures it is
+    /// staged in `added_providers` if not already configured; if `None`,
+    /// selects the first configured provider (if any).
+    fn resolve_pane(&mut self, pane: Pane) -> Pane {
+        let Pane::Providers(selected) = pane else {
+            return pane;
+        };
+        let Some(draft) = self.draft().cloned() else {
+            return Pane::Providers(selected);
+        };
+        let active_logins = self.active_login_ids();
+        if let Some(id) = selected
+            && draft.providers.iter().any(|p| p.entry.id == id)
+            && panel::shown_on(&id, self.os)
+        {
+            if !panel::is_configured(draft.provider(&id), &active_logins, &self.added_providers) {
+                self.added_providers.push(id.clone());
+            }
+            return Pane::Providers(Some(id));
+        }
+        let first =
+            panel::configured_providers(&draft, self.os, &active_logins, &self.added_providers)
+                .first()
+                .map(|p| p.id.clone());
+        Pane::Providers(first)
+    }
+
+    /// Provider ids that currently have an active sign-in or CLI install state.
+    pub(super) fn active_login_ids(&self) -> HashSet<String> {
+        self.logins
+            .iter()
+            .filter(|(_, login)| {
+                login.sign_in.is_some() || login.install.is_some() || login.after.is_some()
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Opens the Add provider modal, pre-selecting the first unconfigured
+    /// provider (or the first shown provider when all are configured).
+    pub(super) fn open_add_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft().cloned() else {
+            return;
+        };
+        let entries = draft.shown(self.os);
+        let groups = panel::addable_groups(&entries);
+        let active_logins = self.active_login_ids();
+        let ordered: Vec<&crate::ProviderSettings> =
+            groups.into_iter().flat_map(|(_, ps)| ps).collect();
+        let pick = ordered
+            .iter()
+            .copied()
+            .find(|p| {
+                !panel::is_configured(draft.provider(&p.id), &active_logins, &self.added_providers)
+            })
+            .or_else(|| ordered.first().copied())
+            .map(|p| p.id.clone());
+        if let Some(id) = pick {
+            self.add_modal = Some(id);
+            cx.notify();
+        }
+    }
+
+    /// Closes the Add provider modal without closing Settings.
+    pub(super) fn close_add_modal(&mut self, cx: &mut Context<Self>) {
+        if self.add_modal.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Confirms adding/selecting `id` from the Add provider modal (or empty
+    /// state): adds it to the master list, selects it, and starts CLI sign-in
+    /// immediately for unconnected CLI providers.
+    pub(super) fn confirm_add_provider(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_modal = None;
+        if let Some(draft) = self.draft() {
+            let entry = &draft.provider(&id).entry;
+            if panel::connect_starts(entry) {
+                let method = entry
+                    .sign_in
+                    .as_ref()
+                    .and_then(|o| o.methods.first().cloned());
+                self.start_with = Some((id.clone(), method));
+            }
+        }
+        if !self.added_providers.iter().any(|existing| existing == &id) {
+            self.added_providers.push(id.clone());
+        }
+        self.show_pane(Pane::Providers(Some(id)), window, cx);
     }
 
     /// A provider's pane is on screen: its models are asked for, its
@@ -427,6 +564,8 @@ impl SettingsLayer {
         // A key that closed Settings is no key to a frame of theirs.
         self.pending_key = None;
         self.nav_current = None;
+        self.added_providers.clear();
+        self.add_modal = None;
         if was_drawn {
             let frames = std::mem::take(&mut self.frames);
             self.log(
@@ -526,7 +665,7 @@ impl SettingsLayer {
                         // `Checked …` (a later read): the shown provider's
                         // catalogue is read again, the list kept on show.
                         if view.checked_at != draft.checked_at
-                            && let Pane::Provider(id) = pane
+                            && let Pane::Providers(Some(id)) = pane
                             && draft.provider(id).entry.connected
                         {
                             let id = id.clone();
@@ -716,14 +855,24 @@ impl SettingsLayer {
             },
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        self.opened(pane, window, cx);
+        let resolved = self.resolve_pane(pane);
+        if let Panel::Open { view, .. } = &mut self.panel {
+            *view = resolved.clone();
+        }
+        self.opened(resolved, window, cx);
         cx.notify();
     }
 
     fn opened(&mut self, view: Pane, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         keys::open_layer(cx, Layer::Settings, move |window, cx| {
-            let _ = this.update(cx, |s, cx| s.close(window, cx));
+            let _ = this.update(cx, |s, cx| {
+                if s.add_modal.is_some() {
+                    s.close_add_modal(cx);
+                } else {
+                    s.close(window, cx);
+                }
+            });
         });
         self.make_inputs(window, cx);
         self.published = published::reading(&self.published).unwrap_or_else(|e| panic!("{e}"));
@@ -735,7 +884,7 @@ impl SettingsLayer {
                 .update(cx, |c, _| c.ask_facts(&title.provider, &title.model));
         }
         self.nav_current = Some(view.id().to_string());
-        if let Pane::Provider(id) = &view {
+        if let Pane::Providers(Some(id)) = &view {
             self.pane_opened(id.clone(), window, cx);
         }
         let focus = self.nav_focus(view.id(), cx);
@@ -828,7 +977,10 @@ impl SettingsLayer {
         });
         let this = cx.entity().downgrade();
         let set_up: super::Press = Rc::new(move |window, cx| {
-            let _ = this.update(cx, |s, cx| s.show_pane(Pane::Connect, window, cx));
+            let _ = this.update(cx, |s, cx| {
+                s.show_pane(Pane::Providers(None), window, cx);
+                s.open_add_modal(cx);
+            });
         });
         picker.update(cx, |p, cx| {
             p.set_look(
@@ -873,7 +1025,7 @@ impl SettingsLayer {
 
     /// Submits the pasted sign-in code (Enter or Submit).
     fn submit_code(&mut self, cx: &mut Context<Self>) {
-        let (Some(code), Some(Pane::Provider(id))) =
+        let (Some(code), Some(Pane::Providers(Some(id)))) =
             (self.code.clone(), self.panel.view().cloned())
         else {
             return;
@@ -1025,16 +1177,21 @@ impl Render for SettingsLayer {
         parts::set_narrow(self.narrow);
         let narrow = self.narrow;
         let nav = self.render_nav(&draft, &view, window, cx);
+        let is_providers = matches!(&view, Pane::Providers(_));
         let pane = match &view {
             Pane::General => self.render_general(&draft, window, cx),
-            Pane::Connect => self.render_connect(&draft, window, cx),
-            Pane::Provider(id) => self.render_provider(&draft, id, window, cx),
+            Pane::Providers(selected) => {
+                self.render_providers_pane(&draft, selected.as_deref(), window, cx)
+            }
         };
         let pane_title = match &view {
             Pane::General => "General".to_string(),
-            Pane::Connect => "Connect an AI".to_string(),
-            Pane::Provider(id) => draft.provider(id).entry.label.clone(),
+            Pane::Providers(_) => "Providers".to_string(),
         };
+        let add_modal = self
+            .add_modal
+            .clone()
+            .map(|selected| self.render_add_modal(&draft, &selected, window, cx));
         let this = cx.entity().downgrade();
         let close = Button::icon("settings-close", Icon::X, "Close settings")
             .with_icon(Icon::X, 17.)
@@ -1137,7 +1294,13 @@ impl Render for SettingsLayer {
             .absolute()
             .size_0()
         };
+        // The pane's head stays above its scrolling body, the close button
+        // in the room the head leaves at its right: nothing scrolls under
+        // the button.
+        let pad_x = if narrow { 16. } else { 32. };
         let main = div()
+            .id("settings-main")
+            .debug_selector(|| "settings-main".into())
             .relative()
             .flex_1()
             .min_w_0()
@@ -1145,33 +1308,68 @@ impl Render for SettingsLayer {
             .when(!narrow, |d| d.h_full())
             .flex()
             .flex_col()
-            .child(div().absolute().top(px(14.)).right(px(14.)).child(close))
+            .child(
+                div()
+                    .id("settings-close")
+                    .debug_selector(|| "settings-close".into())
+                    .absolute()
+                    .top(px(14.))
+                    .right(px(14.))
+                    .child(close),
+            )
             .child(
                 div()
                     .id("settings-pane")
+                    .debug_selector(|| "settings-pane".into())
                     .role(Role::TabPanel)
                     .aria_label(pane_title)
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .relative()
-                    .child(scroller)
+                    .flex()
+                    .flex_col()
                     .child(
                         div()
+                            .flex_none()
                             .pt(px(if narrow { 18. } else { 22. }))
-                            .px(px(if narrow { 16. } else { 32. }))
-                            .pb(px(if narrow { 24. } else { 28. }))
+                            .px(px(pad_x))
+                            .pb(px(if narrow { 12. } else { 16. }))
+                            .child(pane.head),
+                    )
+                    .child(if is_providers {
+                        div()
+                            .id("settings-pane-body")
+                            .debug_selector(|| "settings-pane-body".into())
+                            .flex_1()
+                            .min_h_0()
                             .flex()
                             .flex_col()
-                            .gap(px(26.))
-                            .child(pane),
-                    ),
+                            .child(pane.body)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("settings-pane-body")
+                            .debug_selector(|| "settings-pane-body".into())
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .relative()
+                            .child(scroller)
+                            .child(
+                                div()
+                                    .pt(px(if narrow { 14. } else { 10. }))
+                                    .px(px(pad_x))
+                                    .pb(px(if narrow { 24. } else { 28. }))
+                                    .child(pane.body),
+                            )
+                            .into_any_element()
+                    }),
             )
             .children(error_row)
             .child(actions);
         let dialog = div()
             .id("settings")
+            .relative()
             .role(Role::Dialog)
             .aria_label("Settings")
             .a11y_synthetic_children(move |builder| {
@@ -1242,6 +1440,7 @@ impl Render for SettingsLayer {
                 }
             }))
             .child(dialog)
+            .children(add_modal)
             .with_animation(
                 "settings-in",
                 Animation::new(std::time::Duration::from_millis(150)),
@@ -1275,10 +1474,10 @@ impl SettingsLayer {
         }
     }
 
-    /// The `Checked` clock: while a provider's pane is on screen, one redraw
+    /// The `Checked` clock: while the Providers pane is on screen, one redraw
     /// when its text next changes, and none otherwise.
     fn tick_clock(&mut self, view: &Pane, draft: &Draft, cx: &mut Context<Self>) {
-        if !matches!(view, Pane::Provider(_)) {
+        if !matches!(view, Pane::Providers(_)) {
             self.clock = None;
             return;
         }

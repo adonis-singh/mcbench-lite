@@ -12,7 +12,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::fixtures;
 use super::standin::StandIn;

@@ -202,6 +202,23 @@ impl Store {
         })
     }
 
+    /// Fast count of archived standalone conversations and archived benches.
+    pub fn archive_counts(&self) -> Result<(usize, usize), Error> {
+        self.with(|inner| {
+            let chats: i64 = inner
+                .db
+                .prepare_cached(
+                    "SELECT count(*) FROM conversations WHERE archived_at IS NOT NULL AND bench_id IS NULL",
+                )?
+                .query_row([], |row| row.get(0))?;
+            let benches: i64 = inner
+                .db
+                .prepare_cached("SELECT count(*) FROM benches WHERE archived_at IS NOT NULL")?
+                .query_row([], |row| row.get(0))?;
+            Ok((chats as usize, benches as usize))
+        })
+    }
+
     /// `nextArchiveExpiry(now)`: when the next archived chat or bench is due
     /// after `now`, or `None`.
     pub fn next_archive_expiry(&self, now: i64) -> Result<Option<i64>, Error> {
@@ -374,76 +391,65 @@ impl Store {
             .map(|term| format!("\"{term}\"*"))
             .collect::<Vec<_>>()
             .join(" ");
-        struct Row {
-            source: String,
-            snippet: Option<String>,
-            chat: Option<String>,
-            chat_bench: Option<String>,
-            chat_archived: Option<i64>,
-            chat_empty: Option<i64>,
-            bench: Option<String>,
-            bench_archived: Option<i64>,
-        }
-        let rows: Vec<Row> = self.with(|inner| {
-            let mut statement = inner.db.prepare_cached(&format!(
-                "
-    SELECT d.owner, d.source, snippet(search, 0, char(1), char(2), '…', 12) AS snippet,
-      c.id AS chatId, c.bench_id AS benchId, c.archived_at AS chatArchived, {} AS chatEmpty,
-      b.id AS bench, b.archived_at AS benchArchived
+        let rows: Vec<(String, Option<String>)> = self.with(|inner| {
+            let sql = match scope {
+                SearchScope::Build => format!(
+                    "
+    SELECT c.id AS targetId,
+      CASE WHEN d.source LIKE 'title:%' THEN NULL
+           ELSE snippet(search, 0, char(1), char(2), '…', 12) END AS snippet
     FROM search
     JOIN search_docs d ON d.id = search.rowid
-    LEFT JOIN conversations c ON c.id = d.owner
-    LEFT JOIN benches b ON b.id = COALESCE(c.bench_id, d.owner)
+    JOIN conversations c ON c.id = d.owner
     WHERE search MATCH ?
+      AND c.archived_at IS NULL
+      AND (c.bench_id IS NULL OR c.bench_id = '')
+      AND NOT ({})
     ORDER BY bm25(search)
     LIMIT 500
   ",
-                empty_chat("c")
-            ))?;
+                    empty_chat("c")
+                ),
+                SearchScope::Bench => "
+    SELECT b.id AS targetId,
+      CASE WHEN d.source LIKE 'title:%' THEN NULL
+           ELSE snippet(search, 0, char(1), char(2), '…', 12) END AS snippet
+    FROM search
+    JOIN search_docs d ON d.id = search.rowid
+    LEFT JOIN conversations c ON c.id = d.owner
+    JOIN benches b ON b.id = COALESCE(c.bench_id, d.owner)
+    WHERE search MATCH ?
+      AND b.archived_at IS NULL
+      AND (c.id IS NULL OR c.archived_at IS NULL)
+    ORDER BY bm25(search)
+    LIMIT 500
+  "
+                .to_string(),
+            };
+            let mut statement = inner.db.prepare_cached(&sql)?;
             let rows = statement
-                .query_map([matched], |row| {
-                    Ok(Row {
-                        source: row.get("source")?,
-                        snippet: row.get("snippet")?,
-                        chat: row.get("chatId")?,
-                        chat_bench: row.get("benchId")?,
-                        chat_archived: row.get("chatArchived")?,
-                        chat_empty: row.get("chatEmpty")?,
-                        bench: row.get("bench")?,
-                        bench_archived: row.get("benchArchived")?,
-                    })
-                })?
+                .query_map([matched], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok::<_, Error>(rows)
         })?;
-        let truthy = |value: &Option<String>| value.as_ref().is_some_and(|text| !text.is_empty());
         let mut results: Vec<SearchHit> = Vec::new();
-        for row in rows {
-            let id = match scope {
-                SearchScope::Build => (truthy(&row.chat)
-                    && !truthy(&row.chat_bench)
-                    && row.chat_archived.is_none()
-                    && row.chat_empty.unwrap_or(0) == 0)
-                    .then(|| row.chat.clone())
-                    .flatten(),
-                SearchScope::Bench => (truthy(&row.bench)
-                    && row.bench_archived.is_none()
-                    && (!truthy(&row.chat) || row.chat_archived.is_none()))
-                .then(|| row.bench.clone())
-                .flatten(),
-            };
-            let Some(id) = id else { continue };
-            let at = match results.iter().position(|hit| hit.id == id) {
-                Some(at) => at,
+        let mut positions: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (id, snippet) in rows {
+            let at = match positions.get(&id) {
+                Some(&at) => at,
                 None => {
+                    let at = results.len();
+                    positions.insert(id.clone(), at);
                     results.push(SearchHit { id, snippet: None });
-                    results.len() - 1
+                    at
                 }
             };
             let hit = &mut results[at];
-            if hit.snippet.as_deref().is_none_or(str::is_empty) && !row.source.starts_with("title:")
+            if hit.snippet.as_deref().is_none_or(str::is_empty)
+                && snippet.as_deref().is_some_and(|s| !s.is_empty())
             {
-                hit.snippet = row.snippet;
+                hit.snippet = snippet;
             }
         }
         Ok(results)

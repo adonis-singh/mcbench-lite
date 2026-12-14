@@ -6,8 +6,8 @@
 //! votes cleared publish it again, so it follows while open. Up and Down
 //! move between its rows; each row reads its cells.
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::BenchPane;
 use crate::state::{Step, step};
@@ -67,7 +67,7 @@ impl BenchPane {
                 )
                 .child(
                     theme::text(div(), TextKind::EmptySub, &fonts)
-                        .child("Vote on a blind bench's rounds and the models are ranked here."),
+                        .child("Vote on blind benches to rank the models."),
                 )
                 .into_any_element();
         }

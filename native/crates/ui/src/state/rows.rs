@@ -25,6 +25,21 @@ pub enum RowKind {
     Notice,
 }
 
+/// What kind of fold header a [`Piece::Fold`] draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldKind {
+    /// Settled turn summary ("Worked for 5m 54s" / "You stopped after ..."),
+    /// matching T3 Code's `TurnFoldTimelineRow` with subtle bottom hairline.
+    TurnSummary,
+    /// A reasoning trace toggle with leading Brain icon and thought preview.
+    Reasoning {
+        /// Currently streaming.
+        live: bool,
+    },
+    /// Earlier tool calls in a live turn's stack.
+    ToolGroup,
+}
+
 /// One piece of a row.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Piece {
@@ -41,6 +56,8 @@ pub enum Piece {
     Fold {
         /// The fold's key in the open set.
         key: String,
+        /// Visual kind of the fold header.
+        kind: FoldKind,
         /// What it says.
         label: String,
         /// Whether it is open.
@@ -131,6 +148,24 @@ pub struct Context<'a> {
 }
 
 impl Piece {
+    /// Fast equality check that short-circuits `Piece::Markdown` via
+    /// `Arc::ptr_eq` before falling back to structural equality.
+    pub fn fast_eq(&self, other: &Piece) -> bool {
+        match (self, other) {
+            (
+                Piece::Markdown {
+                    blocks: a,
+                    note: na,
+                },
+                Piece::Markdown {
+                    blocks: b,
+                    note: nb,
+                },
+            ) => na == nb && (Arc::ptr_eq(a, b) || a == b),
+            _ => self == other,
+        }
+    }
+
     /// The selectable text this piece adds.
     pub fn leaves(&self) -> Vec<Leaf> {
         let line = |text: &str| {
@@ -185,6 +220,22 @@ pub struct Row {
 }
 
 impl Row {
+    /// Fast equality check using [`Piece::fast_eq`] (`Arc::ptr_eq` on cached
+    /// markdown ASTs) so streaming rebuilds compare unchanged rows in O(1).
+    pub fn fast_eq(&self, other: &Row) -> bool {
+        self.key == other.key
+            && self.kind == other.kind
+            && self.live == other.live
+            && self.editing == other.editing
+            && self.dismissable == other.dismissable
+            && self.pieces.len() == other.pieces.len()
+            && self
+                .pieces
+                .iter()
+                .zip(&other.pieces)
+                .all(|(a, b)| a.fast_eq(b))
+    }
+
     /// Its selectable text in order.
     pub fn leaves(&self) -> Vec<Leaf> {
         self.pieces.iter().flat_map(Piece::leaves).collect()
@@ -244,6 +295,7 @@ fn row(
             message_id,
             files,
             selections,
+            ..
         }) => {
             pieces.push(Piece::Text(text.clone()));
             if !files.is_empty() {
@@ -293,28 +345,30 @@ fn row(
             log_item(key, 0, item, open, parsed, &mut pieces);
             (RowKind::Work, false)
         }
-        Entry::Activity(children) => {
-            let steps = children
-                .iter()
-                .filter(|c| matches!(c, Item::Tool(_)))
-                .count();
-            let label = if steps > 0 {
-                format!(
-                    "Worked \u{b7} {steps} step{}",
-                    if steps == 1 { "" } else { "s" }
-                )
-            } else {
-                "Worked".to_string()
+        Entry::Activity {
+            items: children,
+            elapsed_ms,
+            stopped,
+        } => {
+            let duration = elapsed_ms
+                .filter(|ms| *ms > 0)
+                .map(super::turn::format_duration);
+            let label = match (*stopped, duration) {
+                (true, Some(d)) => format!("You stopped after {d}"),
+                (true, None) => "You stopped this response".to_string(),
+                (false, Some(d)) => format!("Worked for {d}"),
+                (false, None) => "Worked".to_string(),
             };
             let is_open = open.contains(key);
             pieces.push(Piece::Fold {
                 key: key.to_string(),
+                kind: FoldKind::TurnSummary,
                 label,
                 open: is_open,
                 title: None,
             });
             if is_open {
-                // A burst of reasoning folds into one "Reasoning" row.
+                // A burst of reasoning folds into one reasoning row.
                 let mut merged: Vec<Item> = Vec::new();
                 for child in children {
                     match (merged.last_mut(), child) {
@@ -342,6 +396,7 @@ fn row(
                 let is_open = open.contains(&fold);
                 pieces.push(Piece::Fold {
                     key: fold,
+                    kind: FoldKind::ToolGroup,
                     label: format!(
                         "+{} previous tool call{}",
                         hidden.len(),
@@ -391,14 +446,16 @@ fn reasoning(
     pieces: &mut Vec<Piece>,
 ) {
     let is_open = open.contains(key);
+    let label = if is_open {
+        if live { "Thinking" } else { "Thought" }.to_string()
+    } else {
+        super::transcript::thought_preview(text)
+            .unwrap_or_else(|| if live { "Thinking" } else { "Thought" }.to_string())
+    };
     pieces.push(Piece::Fold {
         key: key.to_string(),
-        label: if live {
-            "Reasoning\u{2026}"
-        } else {
-            "Reasoning"
-        }
-        .to_string(),
+        kind: FoldKind::Reasoning { live },
+        label,
         open: is_open,
         title: Some("Show reasoning"),
     });
@@ -445,21 +502,22 @@ fn log_item(
                 open: is_open,
             });
             if is_open {
-                // `program ? <Code> : writing ? 'Streaming tool input…' : null`.
                 let writing = call.status == ToolStatus::Writing;
-                let program = call.program.clone().unwrap_or_default();
-                let awaiting = program.is_empty() && writing;
-                pieces.push(Piece::Code {
-                    call: call.call_id.clone(),
-                    text: if awaiting {
-                        "Streaming tool input\u{2026}".to_string()
-                    } else {
-                        program
-                    },
-                    writing,
-                    awaiting,
-                });
-                if let Some(output) = &call.output {
+                if call.program.is_some() || writing {
+                    let program = call.program.clone().unwrap_or_default();
+                    let awaiting = program.is_empty() && writing;
+                    pieces.push(Piece::Code {
+                        call: call.call_id.clone(),
+                        text: if awaiting {
+                            "Streaming tool input\u{2026}".to_string()
+                        } else {
+                            program
+                        },
+                        writing,
+                        awaiting,
+                    });
+                }
+                if let Some(output) = call.output.as_ref().filter(|o| !o.is_empty()) {
                     pieces.push(Piece::Output(output.clone()));
                 }
             }
@@ -511,7 +569,9 @@ pub fn plan_spoken(tasks: &[(String, String)]) -> String {
         .join("\n")
 }
 
-/// Whether a tool row opens: it has code to show, or code is streaming.
+/// Whether a tool row opens: it has input/code, output, or code is streaming.
 pub fn tool_expandable(call: &ToolCall) -> bool {
-    call.program.is_some() || call.status == ToolStatus::Writing
+    call.program.is_some()
+        || call.output.as_deref().is_some_and(|o| !o.is_empty())
+        || call.status == ToolStatus::Writing
 }

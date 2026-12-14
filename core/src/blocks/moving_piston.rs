@@ -395,9 +395,12 @@ fn put_back(l: &mut Level, e: Box<entity::Entity>) {
 
 // PistonMovingBlockEntity.moveCollidedEntities.
 fn move_collided_entities(l: &mut Level, pos: Pos, partial_tick: f32, piston: &Moving) {
+    let related = collision_related_state(l, piston);
+    if l.entities.all.is_empty() && l.player.is_none() && (l.reg.flags(related) & crate::registry::DYNAMIC_SHAPE == 0) {
+        return;
+    }
     let movement_direction = piston.movement_direction();
     let d = (partial_tick - piston.progress) as f64;
-    let related = collision_related_state(l, piston);
     let collision_shape = state_shape(l, related, pos);
     if collision_shape.is_empty() {
         return;
@@ -486,6 +489,9 @@ fn move_collided_entities(l: &mut Level, pos: Pos, partial_tick: f32, piston: &M
 
 // PistonMovingBlockEntity.moveStuckEntities: what stands on honey is carried.
 fn move_stuck_entities(l: &mut Level, pos: Pos, partial_tick: f32, piston: &Moving) {
+    if l.entities.all.is_empty() && l.player.is_none() {
+        return;
+    }
     // isStickyForEntities.
     if l.block(piston.moved_state) != piston::honey_block(l) {
         return;

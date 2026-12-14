@@ -13,10 +13,10 @@ use common::*;
 use gpui::accesskit::{Role, Toggled};
 use gpui::{TestAppContext, VisualTestContext};
 use mcbench_ui::dev::standin::{
-    CLEAR_FAILED, Play, REMOVE_FAILED, SAVE_REFUSED, SHARING_NOT_JOINED, SIGN_IN_URL, StandIn,
-    USER_CODE,
+    ANTIGRAVITY_URL, CLEAR_FAILED, Play, REMOVE_FAILED, SAVE_REFUSED, SHARING_NOT_JOINED,
+    SIGN_IN_URL, StandIn, USER_CODE,
 };
-use mcbench_ui::state::settings::Pane;
+use mcbench_ui::state::settings::{Os, Pane};
 use mcbench_ui::{Command, Core as _, Update};
 
 const KEY: &str = "sk-test-0000";
@@ -106,13 +106,13 @@ fn settings_open_on_general_by_tab_and_close_to_their_opener(cx: &mut TestAppCon
     named(&nodes1, Role::TabList, "Settings sections");
     assert!(tab_selected(vcx, "General"));
     assert_eq!(focused(vcx), (Role::Tab, Some("General".into())));
-    // Down moves focus and shows nothing; Enter shows.
-    vcx.simulate_keystrokes("down");
-    assert_eq!(focused(vcx).1.as_deref(), Some("OpenRouter, Key saved"));
+    // Up moves focus to Providers and shows nothing; Enter shows Providers.
+    vcx.simulate_keystrokes("up");
+    assert_eq!(focused(vcx).1.as_deref(), Some("Providers"));
     assert!(tab_selected(vcx, "General"));
     vcx.simulate_keystrokes("enter");
     settle(&shell, vcx);
-    assert!(tab_selected(vcx, "OpenRouter"));
+    assert!(tab_selected(vcx, "Providers"));
     // Tab stays inside the panel.
     for _ in 0..60 {
         vcx.simulate_keystrokes("tab");
@@ -138,7 +138,7 @@ fn settings_open_on_general_by_tab_and_close_to_their_opener(cx: &mut TestAppCon
 #[gpui::test]
 fn the_key_field_is_a_password_field_whose_value_is_nowhere_and_it_saves(cx: &mut TestAppContext) {
     let (shell, _core, vcx) = open_standin(cx, "settings-key", gate_fixture(), None);
-    open(&shell, vcx, Some(Pane::Provider("openai".into())));
+    open(&shell, vcx, Some(Pane::Providers(Some("openai".into()))));
     let tree1 = tree(vcx);
     let field = named(&nodes(&tree1), Role::PasswordInput, "API key");
     act(vcx, field, gpui::accesskit::Action::Focus);
@@ -162,7 +162,7 @@ fn the_key_field_is_a_password_field_whose_value_is_nowhere_and_it_saves(cx: &mu
         !has(&nodes(&tree2), Role::Dialog, "Settings"),
         "a save closes them"
     );
-    open(&shell, vcx, None);
+    open(&shell, vcx, Some(Pane::Providers(None)));
     let tree3 = tree(vcx);
     assert_eq!(
         starting(&nodes(&tree3), Role::Tab, "OpenAI, Key saved").len(),
@@ -178,7 +178,7 @@ fn the_key_field_is_a_password_field_whose_value_is_nowhere_and_it_saves(cx: &mu
 #[gpui::test]
 fn a_refused_save_opens_again_with_its_error_and_a_cancel_drops_the_draft(cx: &mut TestAppContext) {
     let (shell, _core, vcx) = with_plays(cx, "settings-refused", &[Play::SaveRefused]);
-    open(&shell, vcx, None);
+    open(&shell, vcx, Some(Pane::Providers(None)));
     press(vcx, Role::Switch, "Offer QwenCloud in the model picker");
     press(vcx, Role::Button, "Save changes");
     settle(&shell, vcx);
@@ -194,7 +194,7 @@ fn a_refused_save_opens_again_with_its_error_and_a_cancel_drops_the_draft(cx: &m
     assert!(!has(&nodes(&tree2), Role::Alert, SAVE_REFUSED));
     press(vcx, Role::Button, "Cancel");
     settle(&shell, vcx);
-    open(&shell, vcx, None);
+    open(&shell, vcx, Some(Pane::Providers(None)));
     let tree3 = tree(vcx);
     let qwen = named(
         &nodes(&tree3),
@@ -211,7 +211,11 @@ fn a_refused_save_opens_again_with_its_error_and_a_cancel_drops_the_draft(cx: &m
 #[gpui::test]
 fn a_claude_code_sign_in_installs_first_then_waits_for_the_pasted_code(cx: &mut TestAppContext) {
     let (shell, core, vcx) = with_plays(cx, "settings-claude", &[Play::ClaudeSignIn]);
-    open(&shell, vcx, Some(Pane::Provider("claude-code".into())));
+    open(
+        &shell,
+        vcx,
+        Some(Pane::Providers(Some("claude-code".into()))),
+    );
     assert!(has_text(
         vcx,
         "The app installs Claude Code 2.1.311 first, a 236 MB download."
@@ -264,7 +268,29 @@ fn a_claude_code_sign_in_installs_first_then_waits_for_the_pasted_code(cx: &mut 
     let tree3 = tree(vcx);
     let nodes3 = nodes(&tree3);
     named(&nodes3, Role::Button, "Sign out");
-    named(&nodes3, Role::Group, "builder@example.com");
+    named(&nodes3, Role::Group, "Signed in");
+    // Email starts blurred and scrambled; clicking reveals it, clicking again re-blurs.
+    assert!(!has_text(vcx, "builder@example.com"));
+    click(
+        vcx,
+        named(
+            &nodes3,
+            Role::Button,
+            "Hidden personal info, click to reveal",
+        ),
+    );
+    settle(&shell, vcx);
+    let tree4 = tree(vcx);
+    let nodes4 = nodes(&tree4);
+    let revealed = named(&nodes4, Role::Button, "builder@example.com, click to hide");
+    click(vcx, revealed);
+    settle(&shell, vcx);
+    let tree5 = tree(vcx);
+    named(
+        &nodes(&tree5),
+        Role::Button,
+        "Hidden personal info, click to reveal",
+    );
     assert_eq!(
         starting(
             &nodes3,
@@ -279,18 +305,23 @@ fn a_claude_code_sign_in_installs_first_then_waits_for_the_pasted_code(cx: &mut 
 #[gpui::test]
 fn a_chatgpt_sign_in_shows_its_one_time_code_and_can_be_cancelled(cx: &mut TestAppContext) {
     let (shell, core, vcx) = with_plays(cx, "settings-chatgpt", &[Play::ChatgptSignIn]);
-    open(&shell, vcx, Some(Pane::Connect));
+    open(&shell, vcx, Some(Pane::Providers(None)));
+    // Open the Add provider modal and connect Codex CLI.
     let tree0 = tree(vcx);
     click(
         vcx,
-        starting(&nodes(&tree0), Role::Button, "ChatGPT, Sign in")[0],
+        starting(&nodes(&tree0), Role::Button, "Add provider")[0],
     );
     settle(&shell, vcx);
-    assert!(tab_selected(vcx, "ChatGPT"), "Connect opened its pane");
+    let tree_modal = tree(vcx);
+    named(&nodes(&tree_modal), Role::Dialog, "Add provider");
+    click(vcx, named(&nodes(&tree_modal), Role::Tab, "Codex CLI"));
+    settle(&shell, vcx);
+    press(vcx, Role::Button, "Continue with ChatGPT");
+    settle(&shell, vcx);
     assert!(
-        focused(vcx).1.is_some_and(|n| n.starts_with("ChatGPT")),
-        "a reader's press puts focus on the opened pane's tab: {:?}",
-        focused(vcx)
+        tab_selected(vcx, "Codex CLI"),
+        "Add provider opened Codex CLI"
     );
     core.settings_tick();
     settle(&shell, vcx);
@@ -330,7 +361,11 @@ fn failures_say_why_where_they_happened(cx: &mut TestAppContext) {
             Play::VotesOne,
         ],
     );
-    open(&shell, vcx, Some(Pane::Provider("claude-code".into())));
+    open(
+        &shell,
+        vcx,
+        Some(Pane::Providers(Some("claude-code".into()))),
+    );
     press(vcx, Role::Button, "Claude subscription");
     for _ in 0..4 {
         core.settings_tick();
@@ -360,7 +395,11 @@ fn failures_say_why_where_they_happened(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_models_list_filters_hides_stars_and_reorders_by_keys(cx: &mut TestAppContext) {
     let (shell, _core, vcx) = open_standin(cx, "settings-models", gate_fixture(), None);
-    open(&shell, vcx, Some(Pane::Provider("openrouter".into())));
+    open(
+        &shell,
+        vcx,
+        Some(Pane::Providers(Some("openrouter".into()))),
+    );
     let tree1 = tree(vcx);
     let filter = named(&nodes(&tree1), Role::TextInput, "Filter models");
     act(vcx, filter, gpui::accesskit::Action::Focus);
@@ -544,15 +583,15 @@ fn every_settings_command_ends_in_the_update_that_carries_its_state() {
         "installed already, no install ever started: fresh settings, no install"
     );
     core.send(Command::CancelSignIn {
-        provider: "codex".into(),
+        provider: "codex-cli".into(),
     });
     assert_eq!(
         kinds(&take()),
-        ["error", "sign-in", "sign-in"],
-        "ChatGPT and Codex CLI share it"
+        ["error", "sign-in"],
+        "Codex CLI answers with its sign-in state"
     );
     core.send(Command::SignOut {
-        provider: "codex".into(),
+        provider: "codex-cli".into(),
     });
     assert_eq!(kinds(&take()), ["providers", "settings"]);
     core.send(Command::RetrySetup);
@@ -787,9 +826,9 @@ fn the_stand_in_matches_the_cores_endings_for_shared_logins_repeats_and_ends() {
     let take = || std::mem::take(&mut *inbox.0.lock().expect("lock"));
     core.settings_play(Play::ChatgptSignIn);
     take();
-    // (a) One login: every change is published for ChatGPT and Codex CLI.
+    // (a) One login: Codex CLI publishes its sign-in updates.
     core.send(Command::SignIn {
-        provider: "codex".into(),
+        provider: "codex-cli".into(),
         method: None,
     });
     let started = take();
@@ -800,21 +839,18 @@ fn the_stand_in_matches_the_cores_endings_for_shared_logins_repeats_and_ends() {
             _ => None,
         })
         .collect();
-    assert_eq!(providers, ["codex", "codex-cli"]);
-    // (b) Its end (here cancelled): both, then the providers, then the
+    assert_eq!(providers, ["codex-cli"]);
+    // (b) Its end (here cancelled): sign-in, then the providers, then the
     // settings; cancelling it again changes nothing and publishes the
     // unchanged state again, with no error.
     core.send(Command::CancelSignIn {
-        provider: "codex".into(),
+        provider: "codex-cli".into(),
     });
-    assert_eq!(
-        kinds(&take()),
-        ["sign-in", "sign-in", "providers", "settings"]
-    );
+    assert_eq!(kinds(&take()), ["sign-in", "providers", "settings"]);
     core.send(Command::CancelSignIn {
-        provider: "codex".into(),
+        provider: "codex-cli".into(),
     });
-    assert_eq!(kinds(&take()), ["sign-in", "sign-in"]);
+    assert_eq!(kinds(&take()), ["sign-in"]);
     // (b) A retry's steps can arrive twice.
     core.settings_play(Play::SetupFails);
     for _ in 0..7 {
@@ -832,7 +868,11 @@ fn a_refused_install_puts_the_row_back_to_its_button_from_the_settings(cx: &mut 
         "settings-install-refused",
         &[Play::ClaudeSignIn, Play::InstallRefused],
     );
-    open(&shell, vcx, Some(Pane::Provider("claude-code".into())));
+    open(
+        &shell,
+        vcx,
+        Some(Pane::Providers(Some("claude-code".into()))),
+    );
     press(vcx, Role::Button, "Claude subscription");
     settle(&shell, vcx);
     assert!(
@@ -925,7 +965,7 @@ fn ready_heading(vcx: &mut VisualTestContext) -> bool {
     let nodes = nodes(&tree);
     has(&nodes, Role::Heading, "What should we build?")
         && !has_text(vcx, "Getting ready")
-        && !has_text(vcx, "The first start downloads")
+        && !has_text(vcx, "This happens once.")
         && !nodes.iter().any(|n| n.role() == Role::ProgressIndicator)
         && !has_text(vcx, " of 2 done")
 }
@@ -960,7 +1000,7 @@ fn an_optional_step_needing_the_person_keeps_the_ready_empty_chat_with_its_row_a
     assert!(has(&nodes(&tree1), Role::Button, "Install WSL"));
     // `Or have several models build it in` (text) with its `Bench` link.
     assert!(has(&nodes(&tree1), Role::Button, "Bench"));
-    assert!(!has_text(vcx, "You can send your first build now"));
+    assert!(!has_text(vcx, "Send your first build now"));
     assert!(!needs_line(vcx, WSL_NEEDED), "the card says it already");
     // The installer runs: its row with the dots, no button; then it is
     // refused: the button again, and still no failure (the step is
@@ -1192,7 +1232,7 @@ fn settings_open_only_once_the_title_models_facts_are_read(cx: &mut TestAppConte
 #[gpui::test]
 fn a_check_older_than_the_settings_on_show_lands_nowhere(cx: &mut TestAppContext) {
     let (shell, core, vcx) = with_plays(cx, "settings-check-ref", &[]);
-    open(&shell, vcx, Some(Pane::Provider("openai".into())));
+    open(&shell, vcx, Some(Pane::Providers(Some("openai".into()))));
     core.send(Command::ReadSettings { refresh: true });
     let mut fresh = None;
     for update in take(&shell) {
@@ -1228,6 +1268,215 @@ fn a_check_older_than_the_settings_on_show_lands_nowhere(cx: &mut TestAppContext
         starting(&nodes(&tree), Role::Tab, "OpenAI")[0].label(),
         before
     );
+}
+
+fn set_os(shell: &ShellUnderTest, vcx: &mut VisualTestContext, os: Os) {
+    vcx.update(|_, cx| shell.entity.update(cx, |s, cx| s.set_os(os, cx)));
+    vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn add_provider_modal_groups_subscriptions_and_api_keys_and_shows_antigravity_on_linux(
+    cx: &mut TestAppContext,
+) {
+    let (shell, _core, vcx) = with_plays(cx, "settings-add-modal", &[]);
+    vcx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
+    set_os(&shell, vcx, Os::Linux);
+    open(&shell, vcx, Some(Pane::Providers(None)));
+    let tree0 = tree(vcx);
+    assert_eq!(
+        starting(&nodes(&tree0), Role::Tab, "Antigravity CLI").len(),
+        1
+    );
+    click(
+        vcx,
+        starting(&nodes(&tree0), Role::Button, "Add provider")[0],
+    );
+    settle(&shell, vcx);
+    let tree1 = tree(vcx);
+    let all = nodes(&tree1);
+    named(&all, Role::Dialog, "Add provider");
+    for label in [
+        "Codex CLI",
+        "Claude Code",
+        "Antigravity CLI",
+        "OpenRouter",
+        "OpenAI",
+        "Anthropic",
+        "Groq",
+        "Google",
+        "QwenCloud",
+    ] {
+        named(&all, Role::Tab, label);
+    }
+    // Selecting Antigravity CLI shows the Google sign-in CTA.
+    click(vcx, named(&all, Role::Tab, "Antigravity CLI"));
+    settle(&shell, vcx);
+    let tree2 = tree(vcx);
+    named(&nodes(&tree2), Role::Button, "Open Antigravity CLI");
+    assert!(!has_text(vcx, "Needs a Google account"));
+    // Escape closes only the Add provider modal, keeping Settings open.
+    vcx.simulate_keystrokes("escape");
+    settle(&shell, vcx);
+    let tree3 = tree(vcx);
+    let nodes3 = nodes(&tree3);
+    assert!(!has(&nodes3, Role::Dialog, "Add provider"));
+    named(&nodes3, Role::Dialog, "Settings");
+}
+
+#[gpui::test]
+fn on_macos_antigravity_shows_in_providers_and_add_modal(cx: &mut TestAppContext) {
+    let (shell, _core, vcx) = with_plays(cx, "settings-connect-agy-macos", &[]);
+    vcx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
+    set_os(&shell, vcx, Os::Macos);
+    open(&shell, vcx, Some(Pane::Providers(None)));
+    let tree0 = tree(vcx);
+    assert_eq!(
+        starting(&nodes(&tree0), Role::Tab, "Antigravity CLI").len(),
+        1
+    );
+    click(
+        vcx,
+        starting(&nodes(&tree0), Role::Button, "Add provider")[0],
+    );
+    settle(&shell, vcx);
+    let tree1 = tree(vcx);
+    click(vcx, named(&nodes(&tree1), Role::Tab, "Antigravity CLI"));
+    settle(&shell, vcx);
+    let tree2 = tree(vcx);
+    named(&nodes(&tree2), Role::Button, "Open Antigravity CLI");
+    assert!(!has_text(vcx, "Needs a Google account"));
+}
+
+#[gpui::test]
+fn where_antigravity_cannot_run_yet_the_window_shows_it_nowhere(cx: &mut TestAppContext) {
+    let (shell, _core, vcx) = with_plays(cx, "settings-connect-not-yet", &[]);
+    vcx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(820.)));
+    for &(_, os) in mcbench_ui::state::settings::NOT_YET
+        .iter()
+        .filter(|(p, _)| *p == "antigravity")
+    {
+        set_os(&shell, vcx, os);
+        open(&shell, vcx, Some(Pane::Providers(None)));
+        let tree0 = tree(vcx);
+        let all = nodes(&tree0);
+        assert!(
+            starting(&all, Role::Tab, "Antigravity CLI").is_empty(),
+            "{os:?}: no tab"
+        );
+        click(vcx, starting(&all, Role::Button, "Add provider")[0]);
+        settle(&shell, vcx);
+        let tree1 = tree(vcx);
+        let modal_nodes = nodes(&tree1);
+        assert!(
+            starting(&modal_nodes, Role::Tab, "Antigravity CLI").is_empty(),
+            "{os:?}: no modal tile"
+        );
+        assert!(!has_text(vcx, "Needs a Google account"), "{os:?}");
+        vcx.simulate_keystrokes("escape");
+        settle(&shell, vcx);
+        vcx.simulate_keystrokes("escape");
+        settle(&shell, vcx);
+    }
+}
+
+#[gpui::test]
+fn antigravity_signs_in_with_the_code_its_page_shows(cx: &mut TestAppContext) {
+    let (shell, core, vcx) = with_plays(cx, "settings-antigravity", &[Play::AntigravitySignIn]);
+    set_os(&shell, vcx, Os::Linux);
+    open(
+        &shell,
+        vcx,
+        Some(Pane::Providers(Some("antigravity".into()))),
+    );
+    // Signed out: where the sign-in happens, no model list, the runtime rows.
+    assert!(has_text(vcx, "The sign-in page opens in your browser."));
+    assert!(has_text(vcx, "Sign in to list Antigravity CLI's models."));
+    for row in ["Binary", "Config folder", "Tools", "Sessions", "Isolation"] {
+        let tree = tree(vcx);
+        named(&nodes(&tree), Role::Group, row);
+    }
+    let tree0 = tree(vcx);
+    click(vcx, named(&nodes(&tree0), Role::Button, "Sign in"));
+    settle(&shell, vcx);
+    core.settings_tick();
+    settle(&shell, vcx);
+    let tree1 = tree(vcx);
+    named(&nodes(&tree1), Role::Link, ANTIGRAVITY_URL);
+    assert!(has_text(
+        vcx,
+        "Sign in there, then paste the code it shows below."
+    ));
+    core.settings_tick();
+    settle(&shell, vcx);
+    let tree2 = tree(vcx);
+    let entry = named(
+        &nodes(&tree2),
+        Role::TextInput,
+        "Code from the sign-in page",
+    );
+    act(vcx, entry, gpui::accesskit::Action::Focus);
+    vcx.simulate_input("4/0Ab-code");
+    vcx.simulate_keystrokes("enter");
+    settle(&shell, vcx);
+    // Signed in: the account, its models.
+    let tree3 = tree(vcx);
+    let nodes3 = nodes(&tree3);
+    named(&nodes3, Role::Button, "Sign out");
+    named(&nodes3, Role::Group, "Signed in");
+    assert!(!has_text(vcx, "builder@example.com"));
+    assert_eq!(
+        starting(&nodes3, Role::Tab, "Antigravity CLI v1.5.17, Signed in").len(),
+        1
+    );
+    assert!(has_text(vcx, "Gemini 3 Pro"), "its models after sign-in");
+}
+
+#[gpui::test]
+fn antigravity_not_installed_says_the_install_comes_first_with_its_size(cx: &mut TestAppContext) {
+    let (shell, core, vcx) = with_plays(
+        cx,
+        "settings-antigravity-install",
+        &[Play::AntigravitySignIn],
+    );
+    set_os(&shell, vcx, Os::Linux);
+    open(
+        &shell,
+        vcx,
+        Some(Pane::Providers(Some("antigravity".into()))),
+    );
+    core.send(Command::ReadSettings { refresh: true });
+    let mut view = None;
+    for update in take(&shell) {
+        if let Update::Settings(Ok(read)) = update {
+            view = Some(read);
+        }
+    }
+    let mut view = view.expect("a check's answer");
+    let agy = view
+        .providers
+        .iter_mut()
+        .find(|p| p.id == "antigravity")
+        .expect("Antigravity");
+    agy.sign_in.as_mut().expect("a sign-in").installed = false;
+    agy.version = None;
+    apply(&shell, vcx, Update::Settings(Ok(view)));
+    settle(&shell, vcx);
+    assert!(has_text(
+        vcx,
+        "The sign-in page opens in your browser. The app installs Antigravity CLI 1.5.17 first, a 103 MB download."
+    ));
+}
+
+#[gpui::test]
+fn no_providers_shows_empty_state_with_add_provider_cta(cx: &mut TestAppContext) {
+    let (shell, _core, vcx) = with_plays(cx, "settings-empty-providers", &[Play::NoAi]);
+    open(&shell, vcx, None);
+    let tree0 = tree(vcx);
+    let all = nodes(&tree0);
+    assert!(tab_selected(vcx, "Providers"));
+    named(&all, Role::Heading, "Connect an AI provider");
+    assert!(!starting(&all, Role::Button, "Add provider").is_empty());
 }
 
 #[gpui::test]
@@ -1342,5 +1591,25 @@ fn a_published_rows_title_labels_and_date_show_on_hover(cx: &mut TestAppContext)
         seen.iter()
             .any(|t| t.contains('/') && (t.ends_with(" AM") || t.ends_with(" PM"))),
         "a date on hover: {seen:?}"
+    );
+}
+
+#[gpui::test]
+fn viewer_controls_switch_toggles_and_saves_preference(cx: &mut TestAppContext) {
+    let (shell, core, vcx) = open_standin(cx, "settings-viewer-controls", gate_fixture(), None);
+    open(&shell, vcx, Some(Pane::General));
+    let before = shell
+        .entity
+        .read_with(vcx, |s, _| s.preferences().viewer_controls);
+    assert!(before, "viewer controls default on");
+    press(vcx, Role::Switch, "Viewer controls");
+    settle(&shell, vcx);
+    let after = shell
+        .entity
+        .read_with(vcx, |s, _| s.preferences().viewer_controls);
+    assert!(!after, "toggling viewer controls turns it off");
+    assert!(
+        !core.preferences().viewer_controls,
+        "preference saved immediately"
     );
 }

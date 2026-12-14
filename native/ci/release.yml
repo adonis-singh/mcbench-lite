@@ -52,6 +52,11 @@ jobs:
           [ "$child" = "$version" ] || { echo "native/build-child/Cargo.toml has $child and the workspace has $version: run native/packaging/set-version.sh."; exit 1; }
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "${GITHUB_REF_NAME#trial-}" = "$GITHUB_REF_NAME" ]; then
             [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "The tag is $GITHUB_REF_NAME and the workspace's version is $version."; exit 1; }
+            grep -q "^## mcbench-lite $version\\b" native/packaging/RELEASE-NOTES.md || { echo "native/packaging/RELEASE-NOTES.md has no section for $version."; exit 1; }
+            lock_tag=$(awk -F'\t' '$1 == "url" { sub(/.*\//, "", $2); print $2 }' native/sandbox-assets.lock)
+            if [ -n "$lock_tag" ] && [ "$lock_tag" != "not-published-yet" ]; then
+              grep -q "releases/tag/$lock_tag" native/packaging/RELEASE-NOTES.md || { echo "native/packaging/RELEASE-NOTES.md does not link sandbox assets tag $lock_tag from native/sandbox-assets.lock."; exit 1; }
+            fi
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       # The Linux targets, as the build-linux and package-linux matrices, and
@@ -90,7 +95,8 @@ jobs:
         with:
           node-version: "24"
       - run: rustup toolchain install 1.99.1 --profile minimal
-      - name: zstd 1.5.7, the version the lock records
+      - &install-zstd
+        name: zstd 1.5.7 for reproducible archives
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL -o zstd.tar.gz https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
@@ -141,6 +147,7 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
           rustup target add --toolchain 1.99.1 x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           mkdir "$RUNNER_TEMP/linux" && tar -xf "$RUNNER_TEMP/linux-payload/linux-payload-x86_64.tar" -C "$RUNNER_TEMP/linux" ./mcbench-build-child
+      - *install-zstd
       - run: native/packaging/sandbox-assets.sh check . "$RUNNER_TEMP/assets" --child "$RUNNER_TEMP/linux/mcbench-build-child"
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/target
@@ -210,7 +217,7 @@ jobs:
       # runner's memory less 1 GiB. A target with no pinned profile (ARM)
       # builds with no profile and no instrumented build
       # (native/packaging/build/pgo.md, The three cases); that build's
-      # mcbench-lite rustc peaked at 4.5 GiB on x86_64 (adipc, 2026-11-20).
+      # mcbench-lite rustc peaked at 4.5 GiB on x86_64 (linux-host, 2026-11-20).
       - run: |
           mem=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024 / 1024 - 1 ))
           CARGO_BUILD_JOBS=$(nproc) MCBENCH_BUILD_MEMORY=${mem}g native/packaging/build/linux.sh . ${{ matrix.arch }} "$RUNNER_TEMP/payload"
@@ -266,6 +273,8 @@ jobs:
   # own runner (appimagetool runs natively).
   package-linux:
     needs: [version, build-linux]
+    if: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') }}
+    environment: release
     strategy:
       fail-fast: false
       matrix:
@@ -339,6 +348,8 @@ jobs:
 
   assemble:
     needs: [version, feed, build-macos, package-linux, package-windows]
+    if: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') }}
+    environment: release
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -498,7 +509,8 @@ jobs:
   # owner reads it and publishes it, or deletes it.
   draft:
     needs: [version, sandbox, assemble, test-linux, test-windows, test-macos]
-    if: ${{ !startsWith(github.ref_name, 'trial-') }}
+    if: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') }}
+    environment: release
     runs-on: ubuntu-24.04
     permissions:
       contents: write

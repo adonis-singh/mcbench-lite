@@ -1,11 +1,14 @@
-//! Installing the Claude Code or Codex CLI (`server/cli-install.js` and the
-//! pins of `server/tools.js`): the pinned release is downloaded into the
-//! tools folder, checked by sha256, and unpacked into `<name>-<version>`,
-//! which appears whole (a rename), so a folder that exists is a finished
-//! install. A CLI that is on PATH, or named by `MCBENCH_CLAUDE_BINARY` or
+//! Installing the Claude Code, Codex or Antigravity CLI (`server/cli-install.js`
+//! and the pins of `server/tools.js`; the Antigravity CLI is the native
+//! app's own): the pinned release is downloaded into the tools folder,
+//! checked by sha256 (and by the sha512 its publisher's manifest gives,
+//! where it gives one), and unpacked into `<name>-<version>`, which appears
+//! whole (a rename), so a folder that exists is a finished install. A CLI
+//! that is on PATH, or named by `MCBENCH_CLAUDE_BINARY` or
 //! `MCBENCH_CODEX_BINARY`, is the one the app runs, and is not installed;
-//! neither is one the tools folder has. `mcbench-setup` calls [`install`]
-//! and [`CliInstaller`].
+//! neither is one the tools folder has. The Antigravity CLI runs only from
+//! the tools folder's install ([`Pin::boxed`]). `mcbench-setup` calls
+//! [`install`] and [`CliInstaller`].
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +43,9 @@ pub struct Asset {
     pub url: String,
     /// Its sha256, hex.
     pub sha256: String,
+    /// Its sha512, hex, where its publisher's manifest gives one (the
+    /// Antigravity CLI's).
+    pub sha512: Option<String>,
     /// Its size in bytes.
     pub bytes: u64,
     /// The program's path inside the install's folder.
@@ -59,6 +65,10 @@ pub struct Pin {
     pub unpack: Unpack,
     /// Each platform's download, by `darwin-arm64`-style name.
     pub platforms: Vec<(String, Asset)>,
+    /// It runs in the model's box, from the tools folder's install only
+    /// (execute-only there): a program of that name on PATH is not the one
+    /// the app runs, and it is installed even when one is.
+    pub boxed: bool,
 }
 
 const CLAUDE_CODE: &str = "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.311";
@@ -68,6 +78,7 @@ fn asset(url: String, sha256: &str, bytes: u64, bin: &str) -> Asset {
     Asset {
         url,
         sha256: sha256.to_owned(),
+        sha512: None,
         bytes,
         bin: bin.to_owned(),
     }
@@ -78,7 +89,11 @@ fn asset(url: String, sha256: &str, bytes: u64, bin: &str) -> Asset {
 /// Code's win32-x64 build, which `tools.js` does not pin (its sha256 and size
 /// are the release's own `manifest.json`'s). Codex has no Windows pin: on
 /// Windows it runs in the app's WSL distro, so its install there is the
-/// Linux one ([`platform_of`]).
+/// Linux one ([`platform_of`]). Then the Antigravity CLI 1.5.17 for
+/// linux-x64 and linux-arm64 (the macOS VM's, [`platform_of`]), as Google's
+/// manifest for it names them: each address (checked against the form of
+/// Google's releases, [`super::antigravity::release_url`]), its size and
+/// its sha512, and the sha256 of the same file.
 pub fn pins() -> Vec<Pin> {
     vec![
         Pin {
@@ -133,6 +148,7 @@ pub fn pins() -> Vec<Pin> {
                     ),
                 ),
             ],
+            boxed: false,
         },
         Pin {
             name: "codex".to_owned(),
@@ -177,9 +193,49 @@ pub fn pins() -> Vec<Pin> {
                     ),
                 ),
             ],
+            boxed: false,
+        },
+        Pin {
+            name: "agy".to_owned(),
+            title: format!("Antigravity CLI {AGY_VERSION}"),
+            version: AGY_VERSION.to_owned(),
+            unpack: Unpack::Tar,
+            platforms: vec![
+                (
+                    "linux-arm64".to_owned(),
+                    Asset {
+                        url: super::antigravity::release_url(AGY_VERSION, AGY_BUILD, "linux-arm64")
+                            .expect("Google publishes the Antigravity CLI for linux-arm64"),
+                        sha256: "d6d2b88493e6e02854da478b215cd1dd98fd8cf985b6be37829dacadea4ffc07"
+                            .to_owned(),
+                        sha512: Some("e4f086d0730b325cfd438ea90396ee78eb23a3110ef7f792824c8817b8d0432462b7b5f91b3d933fc1932a6f4ba73de505e2e96f44448c9fb2427292ead716f7".to_owned()),
+                        bytes: 93662528,
+                        bin: "antigravity".to_owned(),
+                    },
+                ),
+                (
+                    "linux-x64".to_owned(),
+                    Asset {
+                        url: super::antigravity::release_url(AGY_VERSION, AGY_BUILD, "linux-x64")
+                            .expect("Google publishes the Antigravity CLI for linux-x64"),
+                        sha256: "6304b4f592ae97e59231cfb1b365ee29c155750c9a881f0cc8efe5f5281077cf"
+                            .to_owned(),
+                        sha512: Some("71a967aa16e0ab5d87196bcd6772130bdab55b2fd768cd24d21b1da401ff9f60280b976cad3dc14a2d646233b0eaf8caf87c490eed73044d54550cbb3d8d67d2".to_owned()),
+                        bytes: 102886235,
+                        bin: "antigravity".to_owned(),
+                    },
+                ),
+            ],
+            boxed: true,
         },
     ]
 }
+
+/// The pinned Antigravity CLI and its build number, as Google's manifest
+/// for it names them (its `version`, and the number in its `url`).
+pub const AGY_VERSION: &str = "1.5.17";
+/// The build of [`AGY_VERSION`] in Google's address for it.
+pub const AGY_BUILD: &str = "4823843970351104";
 
 /// This platform's name as the pins key it (`process.platform-process.arch`).
 pub fn platform() -> String {
@@ -197,12 +253,15 @@ pub fn platform() -> String {
 }
 
 /// The platform whose build of `name` runs on `platform`: Codex on Windows
-/// runs in the app's WSL distro, so its install is the Linux one of the
-/// same processor (`win32-x64` installs `linux-x64`); every other is
-/// `platform` itself.
+/// runs in the app's WSL distro, and the Antigravity CLI on macOS in the
+/// app's Linux VM, so each one's install there is the Linux one of the same
+/// processor (`win32-x64` and `darwin-x64` install `linux-x64`); every
+/// other is `platform` itself.
 pub fn platform_of(name: &str, platform: &str) -> String {
-    match (name, platform.strip_prefix("win32-")) {
-        ("codex", Some(arch)) => format!("linux-{arch}"),
+    match (name, platform.split_once('-')) {
+        ("codex", Some(("win32", arch))) | ("agy", Some(("darwin", arch))) => {
+            format!("linux-{arch}")
+        }
         _ => platform.to_owned(),
     }
 }
@@ -252,21 +311,23 @@ enum Failure {
     Final(String),
 }
 
-/// `download`: `url` into `target`, whose sha256 must be `sha256`; the
-/// file appears whole once its checksum matched. A failure on the network
-/// (no connection, a 5xx answer, a body that ends early) is tried again,
-/// three times in all, a second apart; anything else fails at once.
+/// `download`: `url` into `target`, whose sha256 must be `sha256` (and its
+/// sha512 `sha512`, when given); the file appears whole once its checksums
+/// matched. A failure on the network (no connection, a 5xx answer, a body
+/// that ends early) is tried again, three times in all, a second apart;
+/// anything else fails at once.
 pub async fn download(
     url: &str,
     target: &Path,
     sha256: &str,
+    sha512: Option<&str>,
     on_progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Result<(), String> {
     // The client every provider shares (`api::http::client`).
     let client = crate::api::http::client();
     let mut attempt = 1;
     loop {
-        match download_once(&client, url, target, sha256, on_progress).await {
+        match download_once(&client, url, target, sha256, sha512, on_progress).await {
             Ok(()) => return Ok(()),
             Err(Failure::Final(message)) => return Err(message),
             Err(Failure::Network(message)) => {
@@ -297,6 +358,7 @@ async fn download_once(
     url: &str,
     target: &Path,
     sha256: &str,
+    sha512: Option<&str>,
     on_progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Result<(), Failure> {
     let failed = |why: String| Failure::Network(format!("The download of {url} failed: {why}"));
@@ -328,12 +390,14 @@ async fn download_once(
         .await
         .map_err(|e| Failure::Final(format!("open {}: {e}", temporary.display())))?;
     let mut hash = Sha256::new();
+    let mut long = sha2::Sha512::new();
     let mut done = 0u64;
     let body: Result<(), Failure> = async {
         loop {
             let chunk = response.chunk().await.map_err(|e| failed(root_cause(&e)))?;
             let Some(chunk) = chunk else { break };
             hash.update(&chunk);
+            long.update(&chunk);
             file.write_all(&chunk)
                 .await
                 .map_err(|e| failed(e.to_string()))?;
@@ -361,11 +425,23 @@ async fn download_once(
             "{url} downloaded with sha256 {got}, but mcbench-lite expects {sha256}. It was not kept."
         )));
     }
+    let got: String = long.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(sha512) = sha512
+        && got != sha512
+    {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Failure::Final(format!(
+            "{url} downloaded with sha512 {got}, but mcbench-lite expects {sha512}. It was not kept."
+        )));
+    }
     std::fs::rename(&temporary, target)
         .map_err(|e| Failure::Final(format!("rename {}: {e}", target.display())))
 }
 
 fn alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(unix)]
     {
         // SAFETY: kill(2) with signal 0 sends nothing; it only checks that
@@ -373,7 +449,25 @@ fn alive(pid: u32) -> bool {
         let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
         result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: Win32 OpenProcess/GetExitCodeProcess with valid flags and checked handle.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            ok != 0 && code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         pid == std::process::id()
     }
@@ -381,25 +475,29 @@ fn alive(pid: u32) -> bool {
 
 /// `withLock`: runs `work` while this process holds the file `lock`, which
 /// another process waits for (every 200 ms); a lock whose holder is gone is
-/// taken over.
+/// taken over. Uses write-then-hardlink so the lock file is never observed
+/// empty.
 async fn with_lock<T>(
     lock: &Path,
     work: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
+    struct LockGuard<'a>(&'a Path);
+    impl Drop for LockGuard<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
     if let Some(parent) = lock.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock)
-        {
-            Ok(mut file) => {
-                std::io::Write::write_all(&mut file, std::process::id().to_string().as_bytes())
-                    .map_err(|e| format!("write {}: {e}", lock.display()))?;
-                break;
-            }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = lock.with_extension(format!("lock.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&temp, std::process::id().to_string().as_bytes())
+        .map_err(|e| format!("write {}: {e}", temp.display()))?;
+    let linked = loop {
+        match std::fs::hard_link(&temp, lock) {
+            Ok(()) => break Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let holder: u32 = std::fs::read_to_string(lock)
                     .ok()
@@ -411,12 +509,13 @@ async fn with_lock<T>(
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            Err(e) => return Err(format!("open {}: {e}", lock.display())),
+            Err(e) => break Err(format!("lock {}: {e}", lock.display())),
         }
-    }
-    let result = work.await;
-    let _ = std::fs::remove_file(lock);
-    result
+    };
+    let _ = std::fs::remove_file(&temp);
+    linked?;
+    let _guard = LockGuard(lock);
+    work.await
 }
 
 /// `install`: installs `pin` into `tools_dir` unless it is installed, in
@@ -462,7 +561,14 @@ pub async fn install(
                 Unpack::File => staging.join(&asset.bin),
                 Unpack::Tar => archive.clone(),
             };
-            download(&asset.url, &target, &asset.sha256, on_progress).await?;
+            download(
+                &asset.url,
+                &target,
+                &asset.sha256,
+                asset.sha512.as_deref(),
+                on_progress,
+            )
+            .await?;
             match pin.unpack {
                 Unpack::File => {
                     #[cfg(unix)]
@@ -478,10 +584,11 @@ pub async fn install(
                     tar::Archive::new(flate2::read::GzDecoder::new(file))
                         .unpack(&staging)
                         .map_err(|e| format!("tar -xzf {}: {e}", archive.display()))?;
-                    // On Linux Codex runs in its box beside the commands it
-                    // runs for the model: its programs execute-only, so
-                    // the kernel makes them undumpable and no command opens
-                    // their /proc/<pid>/fd (the app's pipes).
+                    // On Linux Codex and the Antigravity CLI run in their
+                    // box beside the commands they run for the model: their
+                    // programs execute-only, so the kernel makes them
+                    // undumpable and no command opens their /proc/<pid>/fd
+                    // (the app's pipes).
                     #[cfg(target_os = "linux")]
                     mcbench_sandbox::proxy::execute_only(&staging)?;
                 }
@@ -571,6 +678,9 @@ fn executable(file: &Path) -> bool {
 /// names one: the one on PATH, else the tools folder's.
 pub fn cli_program(pin: &Pin, tools_dir: &Path, platform: &str, lookup: &Lookup) -> PathBuf {
     let target = platform_of(&pin.name, platform);
+    if pin.boxed {
+        return pin.installed(tools_dir, &target).1;
+    }
     if target != platform {
         // Run in the WSL distro: only the tools folder's Linux install.
         return pin.installed(tools_dir, &target).1;
@@ -587,7 +697,7 @@ pub fn cli_program(pin: &Pin, tools_dir: &Path, platform: &str, lookup: &Lookup)
 /// command on PATH), else one on PATH, else the tools folder's.
 pub fn cli_installed(pin: &Pin, tools_dir: &Path, platform: &str, lookup: &Lookup) -> bool {
     let target = platform_of(&pin.name, platform);
-    if target != platform {
+    if pin.boxed || target != platform {
         return pin.installed(tools_dir, &target).1.exists();
     }
     match lookup.named(&pin.name) {
@@ -700,7 +810,7 @@ impl CliInstaller {
             .find(|p| p.name == name)
             .ok_or_else(|| InstallRefused {
                 status: 400,
-                message: format!("No CLI named {name} can be installed: claude or codex"),
+                message: format!("No CLI named {name} can be installed: claude, codex or agy"),
             })
     }
 

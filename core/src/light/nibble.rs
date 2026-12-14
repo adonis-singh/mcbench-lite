@@ -107,7 +107,11 @@ impl Nibble {
             if matches!(self.updating, Updating::None) {
                 self.state_updating = INIT;
             }
-            self.updating = Updating::Own(zeroed());
+            let own = match std::mem::replace(&mut self.updating, Updating::None) {
+                Updating::Own(bytes) => bytes,
+                Updating::Visible | Updating::None => self.visible.take().unwrap_or_else(zeroed),
+            };
+            self.updating = Updating::Own(own);
             self.updating_dirty = true;
         }
         let Updating::Own(into) = &mut self.updating else { unreachable!() };
@@ -128,7 +132,12 @@ impl Nibble {
         if self.state_updating != HIDDEN {
             self.state_updating = INIT;
         }
-        self.updating = Updating::Own(Box::new([0xFF; SIZE]));
+        let mut own = match std::mem::replace(&mut self.updating, Updating::None) {
+            Updating::Own(bytes) => bytes,
+            Updating::Visible | Updating::None => self.visible.take().unwrap_or_else(zeroed),
+        };
+        own.fill(0xFF);
+        self.updating = Updating::Own(own);
         self.updating_dirty = true;
     }
 
@@ -180,11 +189,12 @@ impl Nibble {
 
     fn swap_updating_and_mark_dirty(&mut self) {
         if !self.updating_dirty {
-            let copy = match self.updating_bytes() {
-                None => zeroed(),
-                Some(bytes) => Box::new(*bytes),
+            let own = match std::mem::replace(&mut self.updating, Updating::None) {
+                Updating::None => zeroed(),
+                Updating::Visible => self.visible.take().expect("a visible array"),
+                Updating::Own(bytes) => bytes,
             };
-            self.updating = Updating::Own(copy);
+            self.updating = Updating::Own(own);
             if self.state_updating != HIDDEN {
                 self.state_updating = INIT;
             }
@@ -201,10 +211,9 @@ impl Nibble {
             match std::mem::replace(&mut self.updating, Updating::Visible) {
                 Updating::None => panic!("java.lang.NullPointerException: no storage to make visible"),
                 Updating::Visible => {}
-                Updating::Own(bytes) => match &mut self.visible {
-                    None => self.visible = Some(bytes),
-                    Some(visible) => visible.copy_from_slice(&*bytes),
-                },
+                Updating::Own(bytes) => {
+                    self.visible = Some(bytes);
+                }
             }
         } else {
             self.visible = None;
@@ -225,8 +234,12 @@ impl Nibble {
             Updating::None => (std::ptr::null(), std::ptr::null_mut()),
             Updating::Visible => (self.visible.as_ref().expect("a visible array").as_ptr(), std::ptr::null_mut()),
             Updating::Own(bytes) => {
-                let write = if self.updating_dirty { bytes.as_mut_ptr() } else { std::ptr::null_mut() };
-                (bytes.as_ptr(), write)
+                if self.updating_dirty {
+                    let write = bytes.as_mut_ptr();
+                    (write.cast_const(), write)
+                } else {
+                    (bytes.as_ptr(), std::ptr::null_mut())
+                }
             }
         }
     }

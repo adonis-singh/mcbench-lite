@@ -78,13 +78,21 @@ fn log(file: &Path, target: &str, allowed: bool) {
         "{}\n",
         serde_json::json!({ "at": iso_now(), "target": target, "allowed": allowed })
     );
-    let mut out = std::fs::OpenOptions::new()
+    if let Ok(mut out) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(file)
-        .expect("the egress log");
-    out.write_all(line.as_bytes()).expect("the egress log");
+    {
+        let _ = out.write_all(line.as_bytes());
+    }
 }
+
+#[cfg(unix)]
+const MAX_PROXY_CONNS: usize = 64;
+#[cfg(unix)]
+const PROXY_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(unix)]
+const PROXY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `startEgressProxy(socketPath, allowedHosts, logFile)`: an HTTP CONNECT
 /// proxy on a Unix socket that opens tunnels only to the listed hosts on
@@ -102,6 +110,7 @@ pub async fn start_egress_proxy(
     })?;
     let allowed = Arc::new(allowed);
     let log_file = Arc::new(log_file);
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNS));
     let stop = tokio_util::sync::CancellationToken::new();
     let stopping = stop.clone();
     let accepting = tokio::spawn(async move {
@@ -110,9 +119,14 @@ pub async fn start_egress_proxy(
                 () = stopping.cancelled() => return,
                 accepted = listener.accept() => match accepted { Ok((client, _)) => client, Err(_) => continue },
             };
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                drop(client);
+                continue;
+            };
             let allowed = allowed.clone();
             let log_file = log_file.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = tunnel(client, &allowed, &log_file).await;
             });
         }
@@ -128,18 +142,25 @@ async fn tunnel(
 ) -> std::io::Result<()> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
-    let end = loop {
-        let n = client.read(&mut chunk).await?;
-        if n == 0 {
-            return Ok(());
+    let end = match tokio::time::timeout(PROXY_HEAD_TIMEOUT, async {
+        loop {
+            let n = client.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok::<Option<usize>, std::io::Error>(None);
+            }
+            buffer.extend_from_slice(&chunk[..n]);
+            if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some(at + 4));
+            }
+            if buffer.len() > 64 * 1024 {
+                return Ok(None);
+            }
         }
-        buffer.extend_from_slice(&chunk[..n]);
-        if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            break at + 4;
-        }
-        if buffer.len() > 64 * 1024 {
-            return Ok(());
-        }
+    })
+    .await
+    {
+        Ok(Ok(Some(end))) => end,
+        _ => return Ok(()),
     };
     let head = buffer.split_off(end);
     let text = String::from_utf8_lossy(&buffer).into_owned();
@@ -160,7 +181,20 @@ async fn tunnel(
         return client.shutdown().await;
     }
     let host = url.split(':').next().unwrap_or("");
-    let mut upstream = tokio::net::TcpStream::connect((host, 443)).await?;
+    let mut upstream = match tokio::time::timeout(
+        PROXY_CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect((host, 443)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        _ => {
+            let _ = client
+                    .write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            return client.shutdown().await;
+        }
+    };
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
@@ -204,13 +238,16 @@ pub struct CodexRun {
     pub proxy_log: PathBuf,
     /// The command inside, run in `/workspace`.
     pub command: Vec<String>,
+    /// The person's skills: each folder bound read-only at
+    /// `/codex-home/skills/<name>`.
+    pub skills: Vec<(PathBuf, String)>,
 }
 
-/// What [`codex_command`] answers: the command to spawn (`systemd-run`
-/// with the box's limits, then bubblewrap), the environment it needs from
-/// the app's (the user session's bus; the box's own is set inside), and the
-/// proxy's stop.
-pub struct CodexCommand {
+/// What [`codex_command`] and [`agy_command`] answer: the command to spawn
+/// (`systemd-run` with the box's limits, then bubblewrap), the environment
+/// it needs from the app's (the user session's bus; the box's own is set
+/// inside), and the proxy's stop.
+pub struct BoxCommand {
     /// The program (`systemd-run`).
     pub command: std::ffi::OsString,
     /// Its arguments.
@@ -227,9 +264,36 @@ pub struct CodexCommand {
 /// command line that runs Codex under bubblewrap with it as its only
 /// network.
 #[cfg(unix)]
-pub fn codex_command(run: &CodexRun) -> Result<CodexCommand, String> {
-    let socket = run.sock_dir.join("egress.sock");
-    let (allowed, log) = (run.allowed_hosts.clone(), run.proxy_log.clone());
+pub fn codex_command(run: &CodexRun) -> Result<BoxCommand, String> {
+    boxed(
+        &run.sock_dir,
+        run.allowed_hosts.clone(),
+        run.proxy_log.clone(),
+        codex_bwrap_args(run),
+    )
+}
+
+/// The same for the Antigravity CLI's box ([`agy_bwrap_args`]).
+#[cfg(unix)]
+pub fn agy_command(run: &AgyRun) -> Result<BoxCommand, String> {
+    boxed(
+        &run.sock_dir,
+        run.allowed_hosts.clone(),
+        run.proxy_log.clone(),
+        agy_bwrap_args(run),
+    )
+}
+
+/// The allow-list proxy on `<sock_dir>/egress.sock` for the box `args`
+/// start.
+#[cfg(unix)]
+fn boxed(
+    sock_dir: &Path,
+    allowed: Vec<String>,
+    log: PathBuf,
+    args: Vec<String>,
+) -> Result<BoxCommand, String> {
+    let socket = sock_dir.join("egress.sock");
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let thread = std::thread::Builder::new()
@@ -267,8 +331,7 @@ pub fn codex_command(run: &CodexRun) -> Result<CodexCommand, String> {
                 .map(|value| (key.to_string(), value))
         })
         .collect();
-    let args = codex_bwrap_args(run);
-    Ok(CodexCommand {
+    Ok(BoxCommand {
         command: args[0].clone().into(),
         args: args[1..].to_vec(),
         env,
@@ -291,7 +354,24 @@ pub const RELAY_PORT: u16 = 3128;
 /// unit in the person's session.
 #[cfg(unix)]
 pub fn codex_bwrap_args(spec: &CodexRun) -> Vec<String> {
-    let mut args: Vec<String> = [
+    let mut args = scope_args();
+    args.extend(codex_box_args(spec, libc_ids()));
+    args
+}
+
+/// The Antigravity CLI's box under the same scope and limits as Codex's
+/// ([`codex_bwrap_args`]), then [`agy_box_args`] as the host's user.
+#[cfg(unix)]
+pub fn agy_bwrap_args(spec: &AgyRun) -> Vec<String> {
+    let mut args = scope_args();
+    args.extend(agy_box_args(spec, libc_ids()));
+    args
+}
+
+/// `systemd-run` with the box's limits, up to its `--`.
+#[cfg(unix)]
+fn scope_args() -> Vec<String> {
+    [
         "systemd-run",
         "--user",
         "--scope",
@@ -308,9 +388,7 @@ pub fn codex_bwrap_args(spec: &CodexRun) -> Vec<String> {
         "--",
     ]
     .map(String::from)
-    .into();
-    args.extend(codex_box_args(spec, libc_ids()));
-    args
+    .into()
 }
 
 /// The limits of Codex's box where no systemd sets them (the app's WSL
@@ -324,14 +402,167 @@ pub const CODEX_LIMITS: [(&str, &str); 4] = [
     ("cpu.max", "400000 100000"),
 ];
 
-/// Codex's box, the same on Linux and in the app's WSL distro: bubblewrap
-/// with only loopback, every capability dropped, the user `ids`, and only
-/// the listed mounts; the relay is its first program and its pid 1
-/// (`--as-pid-1`: no init of bubblewrap's holds the app's pipes in the
-/// box), and is not dumpable (`relay`, Linux's). In the distro the host does not
-/// know the root filesystem's environment, and the agent puts it in where
-/// the host's spec has it ([`insert_image_env`]).
-pub fn codex_box_args(spec: &CodexRun, (uid, gid): (u32, u32)) -> Vec<String> {
+/// Codex's box, the same on Linux and in the app's WSL distro (`box_args`
+/// with Codex's mounts): its install read-only at `/opt/codex`, its
+/// CODEX_HOME and login, the workspace and the run's socket folder. In the
+/// distro the host does not know the root filesystem's environment, and the
+/// agent puts it in where the host's spec has it ([`insert_image_env`]).
+pub fn codex_box_args(spec: &CodexRun, ids: (u32, u32)) -> Vec<String> {
+    let skills: Vec<(&Path, String)> = spec
+        .skills
+        .iter()
+        .map(|(folder, name)| (folder.as_path(), format!("/codex-home/skills/{name}")))
+        .collect();
+    let mut binds: Vec<(&str, &Path, &str)> = vec![
+        ("--ro-bind", &spec.install, "/opt/codex"),
+        ("--bind", &spec.home, "/codex-home"),
+        ("--bind", &spec.auth_file, "/codex-home/auth.json"),
+    ];
+    for (folder, target) in &skills {
+        binds.push(("--ro-bind", folder, target));
+    }
+    binds.extend([
+        ("--bind", spec.workspace.as_path(), "/workspace"),
+        ("--bind", spec.sock_dir.as_path(), "/run/mcbench"),
+        ("--ro-bind", spec.relay.as_path(), "/run/mcbench-relay"),
+    ]);
+    box_args(
+        &spec.rootfs,
+        ids,
+        &binds,
+        &[("CODEX_HOME", "/codex-home"), ("HOME", "/codex-home")],
+        &spec.image_env,
+        &spec.command,
+    )
+}
+
+/// Where the Antigravity CLI's box has the person's profile folder: its
+/// `HOME`, with agy's own folder (`--gemini-dir`) at `.gemini` in it.
+pub const AGY_HOME: &str = "/agy-home";
+/// The files of the profile's `.gemini/config` that each box has of its
+/// own, bound read-only over the profile's: the MCP servers (mcbench's tool
+/// bridge only), the hooks and the hook's program.
+pub const AGY_CONFIG_FILES: [&str; 3] =
+    ["mcp_config.json", "hooks.json", "mcbench-pre-tool-use.py"];
+
+/// What the Antigravity CLI's box is made of: the input of [`agy_command`].
+#[derive(Clone, Debug)]
+pub struct AgyRun {
+    /// The root filesystem (the unpacked `rootfs/`).
+    pub rootfs: PathBuf,
+    /// The root filesystem's environment (`image.json`'s `env`).
+    pub image_env: Vec<String>,
+    /// The static `mcbench-sandbox-agent`, bound read-only at
+    /// `/run/mcbench-relay`: the network relay and the tool bridge.
+    pub relay: PathBuf,
+    /// The agy install's folder, bound read-only at `/opt/agy`.
+    pub install: PathBuf,
+    /// The person's profile folder, bound read-write at [`AGY_HOME`].
+    pub profile: PathBuf,
+    /// The run's [`AGY_CONFIG_FILES`], bound read-only over the profile's
+    /// `.gemini/config/<name>` (each there already, as a mount point).
+    pub config: PathBuf,
+    /// The empty workspace, bound read-write at `/workspace`, the working
+    /// folder.
+    pub workspace: PathBuf,
+    /// The run's temporary folder on disk, bound read-write at `/agy-tmp`,
+    /// the box's `TMPDIR`.
+    pub tmp: PathBuf,
+    /// The run's socket folder, bound at `/run/mcbench`: `mcp.sock` and the
+    /// proxy's `egress.sock`.
+    pub sock_dir: PathBuf,
+    /// The hosts the proxy admits on port 443.
+    pub allowed_hosts: Vec<String>,
+    /// The proxy's log.
+    pub proxy_log: PathBuf,
+    /// The command inside, run in `/workspace`.
+    pub command: Vec<String>,
+    /// For a turn that is no chat's (a Bench round): an empty folder bound
+    /// read-only over each of the profile's skill folders
+    /// ([`AGY_PERSON_SKILLS`]), so the round has none of the person's.
+    pub no_person_skills: Option<PathBuf>,
+}
+
+/// The profile's folders, under [`AGY_HOME`], where agy finds the person's
+/// skills and plugins (T3 Code's `AntigravitySkills.ts` roots).
+pub const AGY_PERSON_SKILLS: [&str; 3] = [
+    ".gemini/config/skills",
+    ".gemini/antigravity-cli/skills",
+    ".gemini/config/plugins",
+];
+
+/// The Antigravity CLI's box: Codex's (`box_args`) with agy's mounts and
+/// variables. The profile is its `HOME` (agy keeps its sign-in, sessions
+/// and settings under it, and its plugin secrets under `.config`), with the
+/// run's [`AGY_CONFIG_FILES`] bound read-only over the profile's; its
+/// `TMPDIR` is the run's folder on disk, not the box's `/tmp` in memory;
+/// `AGY_CLI_DISABLE_AUTO_UPDATE=true` (agy's troubleshooting page) keeps
+/// the pinned version. No D-Bus session bus is in the box, so agy keeps its
+/// sign-in in files: it "bypasses the keyring when no D-Bus session bus is
+/// present (headless hosts and containers)" (agy's changelog, 1.1.3).
+pub fn agy_box_args(spec: &AgyRun, ids: (u32, u32)) -> Vec<String> {
+    let files: Vec<(PathBuf, String)> = AGY_CONFIG_FILES
+        .iter()
+        .map(|name| {
+            (
+                // A Linux path, whatever host builds the box's arguments
+                // (the WSL route builds them on Windows).
+                PathBuf::from(format!("{}/{name}", spec.config.display())),
+                format!("{AGY_HOME}/.gemini/config/{name}"),
+            )
+        })
+        .collect();
+    let mut binds: Vec<(&str, &Path, &str)> = vec![
+        ("--ro-bind", &spec.install, "/opt/agy"),
+        ("--bind", &spec.profile, AGY_HOME),
+    ];
+    for (source, target) in &files {
+        binds.push(("--ro-bind", source, target));
+    }
+    let hidden: Vec<String> = AGY_PERSON_SKILLS
+        .iter()
+        .map(|folder| format!("{AGY_HOME}/{folder}"))
+        .collect();
+    if let Some(empty) = &spec.no_person_skills {
+        for target in &hidden {
+            binds.push(("--ro-bind", empty, target));
+        }
+    }
+    binds.extend([
+        ("--bind", spec.workspace.as_path(), "/workspace"),
+        ("--bind", spec.tmp.as_path(), "/agy-tmp"),
+        ("--bind", spec.sock_dir.as_path(), "/run/mcbench"),
+        ("--ro-bind", spec.relay.as_path(), "/run/mcbench-relay"),
+    ]);
+    box_args(
+        &spec.rootfs,
+        ids,
+        &binds,
+        &[
+            ("HOME", AGY_HOME),
+            ("TMPDIR", "/agy-tmp"),
+            ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
+        ],
+        &spec.image_env,
+        &spec.command,
+    )
+}
+
+/// A CLI's box: bubblewrap with only loopback, every capability dropped,
+/// the user `ids`, the root filesystem under a writable layer in memory and
+/// only the listed mounts (`binds`: flag, host path, path in the box); the
+/// relay is its first program and its pid 1 (`--as-pid-1`: no init of
+/// bubblewrap's holds the app's pipes in the box), and is not dumpable
+/// (`relay`, Linux's). Its variables are the root filesystem's, then
+/// `ours`, then the proxy's and the certificates'.
+fn box_args(
+    rootfs: &Path,
+    (uid, gid): (u32, u32),
+    binds: &[(&str, &Path, &str)],
+    ours: &[(&str, &str)],
+    image_env: &[String],
+    command: &[String],
+) -> Vec<String> {
     let path = |p: &Path| p.to_string_lossy().into_owned();
     let proxy = format!("http://127.0.0.1:{RELAY_PORT}");
     let mut args: Vec<String> = [
@@ -355,7 +586,7 @@ pub fn codex_box_args(spec: &CodexRun, (uid, gid): (u32, u32)) -> Vec<String> {
         "--cap-drop",
         "ALL",
         "--overlay-src",
-        &path(&spec.rootfs),
+        &path(rootfs),
         "--tmp-overlay",
         "/",
         "--proc",
@@ -368,42 +599,21 @@ pub fn codex_box_args(spec: &CodexRun, (uid, gid): (u32, u32)) -> Vec<String> {
         "/tmp",
         "--tmpfs",
         "/run",
-        "--ro-bind",
-        &path(&spec.install),
-        "/opt/codex",
-        "--bind",
-        &path(&spec.home),
-        "/codex-home",
-        "--bind",
-        &path(&spec.auth_file),
-        "/codex-home/auth.json",
-        "--bind",
-        &path(&spec.workspace),
-        "/workspace",
-        "--bind",
-        &path(&spec.sock_dir),
-        "/run/mcbench",
-        "--ro-bind",
-        &path(&spec.relay),
-        "/run/mcbench-relay",
-        "--chdir",
-        "/workspace",
-        "--clearenv",
     ]
     .map(String::from)
     .into();
-    let env = with_image_env(
-        &[
-            ("CODEX_HOME", "/codex-home"),
-            ("HOME", "/codex-home"),
-            ("HTTPS_PROXY", proxy.as_str()),
-            ("HTTP_PROXY", proxy.as_str()),
-            ("ALL_PROXY", proxy.as_str()),
-            ("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
-        ],
-        &spec.image_env,
-    );
-    for (key, value) in env {
+    for (flag, source, target) in binds {
+        args.extend([(*flag).to_string(), path(source), (*target).to_string()]);
+    }
+    args.extend(["--chdir", "/workspace", "--clearenv"].map(String::from));
+    let mut env: Vec<(&str, &str)> = ours.to_vec();
+    env.extend([
+        ("HTTPS_PROXY", proxy.as_str()),
+        ("HTTP_PROXY", proxy.as_str()),
+        ("ALL_PROXY", proxy.as_str()),
+        ("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
+    ]);
+    for (key, value) in with_image_env(&env, image_env) {
         args.extend(["--setenv".to_string(), key, value]);
     }
     args.extend(
@@ -416,7 +626,7 @@ pub fn codex_box_args(spec: &CodexRun, (uid, gid): (u32, u32)) -> Vec<String> {
         ]
         .map(String::from),
     );
-    args.extend(spec.command.iter().cloned());
+    args.extend(command.iter().cloned());
     args
 }
 
@@ -466,7 +676,8 @@ fn libc_ids() -> (u32, u32) {
 /// the filter of the calls every program of a box is refused
 /// (`crate::linux::refused`: a vsock socket, io_uring), which bubblewrap's
 /// `no_new_privs` allows, so the command and everything it starts carry it:
-/// in WSL's VM a vsock socket reaches the Windows host's WSL services.
+/// in the macOS VM and in WSL's a vsock socket would reach the guest agent's
+/// host and its streams.
 #[cfg(target_os = "linux")]
 pub fn relay(port: u16, socket: &Path, command: &[String]) -> ! {
     use std::io::{Read, Write};

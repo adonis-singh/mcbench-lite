@@ -28,7 +28,7 @@
 // world (`resize`) without relighting it.
 
 use crate::pack::Pack;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const MARGIN: i32 = 15;
@@ -38,6 +38,7 @@ const MARGIN: i32 = 15;
 // or more from every change and keep their light.
 const REACH: i32 = 16;
 // Direction order: down, up, north, south, west, east.
+#[cfg(test)]
 const STEPS: [[i32; 3]; 6] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
 const OPPOSITE: [usize; 6] = [1, 0, 3, 2, 5, 4];
 const SIDES: [[i32; 2]; 4] = [[-1, 0], [1, 0], [0, -1], [0, 1]];
@@ -97,6 +98,15 @@ impl Level {
     fn by_column(&self) -> bool {
         !matches!(self, Level::Cells(_))
     }
+
+    fn same_as(&self, other: &Level) -> bool {
+        match (self, other) {
+            (Level::Uniform(a), Level::Uniform(b)) => a == b,
+            (Level::Columns(a), Level::Columns(b)) => Arc::ptr_eq(a, b) || a == b,
+            (Level::Cells(a), Level::Cells(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 // What light reads of the state Minecraft lights a palette entry as (from
@@ -124,17 +134,31 @@ struct Section {
     glow: Level,
     // This section or one of the 26 around it holds blocks.
     near: bool,
+    // All 4096 cells and their 6-neighbors lie strictly inside the lit volume.
+    strict_interior: bool,
 }
 
 impl Section {
     fn open() -> Section {
-        Section { blocks: None, sky: Level::Uniform(15), glow: Level::Uniform(0), near: false }
+        Section { blocks: None, sky: Level::Uniform(15), glow: Level::Uniform(0), near: false, strict_interior: false }
     }
 
     // Air in open sky with no block light.
     fn plain(&self) -> bool {
         self.blocks.is_none() && self.sky.is(15) && self.glow.is(0)
     }
+}
+
+#[derive(Default)]
+struct GlowScratch {
+    saved_gen: Vec<u32>,
+    gen: u32,
+    slab_pool: Vec<Box<[i8; 4096]>>,
+    saved: Vec<(usize, i32, i32, i32, Level)>,
+    dec_buckets: [Vec<u64>; 16],
+    reseed_emitters: Vec<(u64, i8)>,
+    reseed_border: Vec<u64>,
+    inc_buckets: [Vec<u64>; 16],
 }
 
 pub struct World {
@@ -165,6 +189,7 @@ pub struct World {
     pub mask: Mask,
     // The columns the last patch relit.
     pub relit: usize,
+    glow_scratch: GlowScratch,
 }
 
 struct Input<'a> {
@@ -228,11 +253,50 @@ struct Frame {
 }
 
 impl Frame {
-    fn of(bounds: [i32; 6]) -> Frame {
-        let min = [bounds[0] - MARGIN, (-64).max(bounds[1] - MARGIN - 1), bounds[2] - MARGIN];
-        let max = [bounds[3] + MARGIN, 959.min(bounds[4] + MARGIN), bounds[5] + MARGIN];
+    const MAX_SECTIONS: usize = 4_194_304;
+    const MAX_COLUMNS: usize = 16_777_216;
+
+    fn try_of(bounds: [i32; 6]) -> Result<Frame, String> {
+        if bounds[0] > bounds[3] || bounds[1] > bounds[4] || bounds[2] > bounds[5] {
+            return Err("The bounds are inverted".into());
+        }
+        let min_x = bounds[0].checked_sub(MARGIN).ok_or("The bounds overflow")?;
+        let min_y = (-64).max(bounds[1].checked_sub(MARGIN + 1).ok_or("The bounds overflow")?);
+        let min_z = bounds[2].checked_sub(MARGIN).ok_or("The bounds overflow")?;
+        let max_x = bounds[3].checked_add(MARGIN).ok_or("The bounds overflow")?;
+        let max_y = 959.min(bounds[4].checked_add(MARGIN).ok_or("The bounds overflow")?);
+        let max_z = bounds[5].checked_add(MARGIN).ok_or("The bounds overflow")?;
+        let min = [min_x, min_y, min_z];
+        let max = [max_x, max_y, max_z];
         let section_min = min.map(|value| value >> 4);
-        Frame { min, size: [0, 1, 2].map(|axis| max[axis] - min[axis] + 1), section_min, section_size: [0, 1, 2].map(|axis| (max[axis] >> 4) - section_min[axis] + 1) }
+        let mut size = [0i32; 3];
+        let mut section_size = [0i32; 3];
+        for axis in 0..3 {
+            let s = max[axis]
+                .checked_sub(min[axis])
+                .and_then(|d| d.checked_add(1))
+                .ok_or("The bounds overflow")?;
+            let ss = (max[axis] >> 4)
+                .checked_sub(section_min[axis])
+                .and_then(|d| d.checked_add(1))
+                .ok_or("The bounds overflow")?;
+            if s <= 0 || ss <= 0 {
+                return Err("The bounds are empty".into());
+            }
+            size[axis] = s;
+            section_size[axis] = ss;
+        }
+        let sections = (section_size[0] as usize)
+            .checked_mul(section_size[1] as usize)
+            .and_then(|n| n.checked_mul(section_size[2] as usize))
+            .ok_or("The bounds overflow")?;
+        let columns = (size[0] as usize)
+            .checked_mul(size[2] as usize)
+            .ok_or("The bounds overflow")?;
+        if sections > Self::MAX_SECTIONS || columns > Self::MAX_COLUMNS {
+            return Err("The bounds are too large".into());
+        }
+        Ok(Frame { min, size, section_min, section_size })
     }
 
     fn has_section(&self, s: [i32; 3]) -> bool {
@@ -272,6 +336,133 @@ pub struct Load {
 
 const SECTION_BYTES: usize = 12 + 8192;
 
+// Tight bounding box + bitmask of columns marked for incremental relight.
+struct Region {
+    min_x: i32,
+    min_z: i32,
+    size_x: i32,
+    size_z: i32,
+    mask: Vec<bool>,
+    marked: Vec<(i32, i32)>,
+}
+
+impl Region {
+    #[inline(always)]
+    fn contains(&self, x: i32, z: i32) -> bool {
+        let lx = x - self.min_x;
+        let lz = z - self.min_z;
+        lx >= 0 && lx < self.size_x && lz >= 0 && lz < self.size_z && self.mask[(lz * self.size_x + lx) as usize]
+    }
+}
+
+// Nine cells in a 3x3 axis-aligned plane centered on a face's neighbor cell,
+// indexed by `(d1 + 1) * 3 + (d2 + 1)` with the center at slot 4.
+pub enum Plane3x3 {
+    UniformAir(u32, i32, i32),
+    Cells([(u32, i32, i32); 9]),
+}
+
+// What `World::patch_sections` changed: every dirty tile (identical to
+// `World::patch`), newly created tiles that must be meshed whole, and the
+// exact sorted page-coordinate 16x16x16 sections `([psx, psy, psz], geom_changed)`
+// per existing tile. When `geom_changed == false`, no block state changed in
+// the section's (±2, ±1, ±2) neighborhood — only sky/block light changed.
+pub struct DirtyPatch {
+    pub tiles: Vec<(i32, i32)>,
+    pub new_tiles: Vec<(i32, i32)>,
+    pub sections: Vec<((i32, i32), Vec<([i32; 3], bool)>)>,
+}
+
+fn load_section_into(world: &mut World, section: &[u8], palette_len: usize, built: &mut Vec<(i32, i32)>) -> Result<(), String> {
+    let int = |at: usize| i32::from_be_bytes([section[at], section[at + 1], section[at + 2], section[at + 3]]) << 4;
+    let (ox, oy, oz) = (int(0), int(4), int(8));
+    let cells = &section[12..];
+    if world.inside(ox, oy, oz) && world.inside(ox + 15, oy + 15, oz + 15) {
+        let slot = world.slot(ox >> 4, oy >> 4, oz >> 4);
+        let first_nz = if world.sections[slot].blocks.is_some() {
+            Some(0usize)
+        } else {
+            cells
+                .chunks_exact(8)
+                .enumerate()
+                .find_map(|(ci, chunk)| (u64::from_ne_bytes(chunk.try_into().unwrap()) != 0).then_some(ci))
+        };
+        if let Some(start_chunk) = first_nz {
+            if world.sections[slot].blocks.is_none() {
+                world.alloc_section_blocks(slot, ox >> 4, oy >> 4, oz >> 4);
+            }
+            let buf: &mut [u16; 4096] = world.sections[slot].blocks.as_deref_mut().unwrap();
+            for (ci, chunk) in cells.chunks_exact(8).enumerate().skip(start_chunk) {
+                if u64::from_ne_bytes(chunk.try_into().unwrap()) == 0 {
+                    continue;
+                }
+                let base = ci * 4;
+                for j in 0..4 {
+                    let value = u16::from_be_bytes([chunk[j * 2], chunk[j * 2 + 1]]);
+                    if value == 0 {
+                        continue;
+                    }
+                    if value as usize >= palette_len {
+                        return Err("The blueprint has a block outside its palette or bounds".into());
+                    }
+                    buf[base + j] = value;
+                }
+            }
+        }
+    } else {
+        for (ci, chunk) in cells.chunks_exact(8).enumerate() {
+            if u64::from_ne_bytes(chunk.try_into().unwrap()) == 0 {
+                continue;
+            }
+            let base = ci * 4;
+            for j in 0..4 {
+                let value = u16::from_be_bytes([chunk[j * 2], chunk[j * 2 + 1]]);
+                if value == 0 {
+                    continue;
+                }
+                let i = (base + j) as i32;
+                let (x, y, z) = (ox + (i & 15), oy + (i >> 8), oz + (i >> 4 & 15));
+                if value as usize >= palette_len || !world.inside(x, y, z) {
+                    return Err("The blueprint has a block outside its palette or bounds".into());
+                }
+                world.set(x, y, z, value);
+            }
+        }
+    }
+    built.push((ox >> 4, oz >> 4));
+    Ok(())
+}
+
+fn finish_loaded(mut world: World, mut built: Vec<(i32, i32)>, pack: &Pack) -> World {
+    world.relight(pack, None);
+    built.sort_unstable();
+    built.dedup();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    if built.len() >= 32 && threads > 1 {
+        let mut spans = vec![[(0, 0); 256]; built.len()];
+        let chunk_len = built.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            let world_ref = &world;
+            for (out_chunk, col_chunk) in spans.chunks_mut(chunk_len).zip(built.chunks(chunk_len)) {
+                s.spawn(move || {
+                    for (dst, &(cx, cz)) in out_chunk.iter_mut().zip(col_chunk.iter()) {
+                        *dst = world_ref.column_spans(cx, cz);
+                    }
+                });
+            }
+        });
+        world.spans = spans;
+    } else {
+        world.spans.reserve(built.len());
+        for &(cx, cz) in &built {
+            let span = world.column_spans(cx, cz);
+            world.spans.push(span);
+        }
+    }
+    world.columns = built;
+    world
+}
+
 impl Load {
     pub fn new(mask: Mask) -> Load {
         Load { mask, pending: Vec::new(), world: None, built: Vec::new() }
@@ -292,22 +483,10 @@ impl Load {
             }
         }
         let (world, remaining) = self.world.as_mut().unwrap();
+        let palette_len = world.palette.len();
         let whole = (self.pending.len() / SECTION_BYTES).min(*remaining);
         for section in self.pending[..whole * SECTION_BYTES].chunks_exact(SECTION_BYTES) {
-            let int = |at: usize| i32::from_be_bytes([section[at], section[at + 1], section[at + 2], section[at + 3]]) << 4;
-            let (ox, oy, oz) = (int(0), int(4), int(8));
-            for i in 0..4096i32 {
-                let value = u16::from_be_bytes([section[12 + i as usize * 2], section[13 + i as usize * 2]]);
-                if value == 0 {
-                    continue;
-                }
-                let (x, y, z) = (ox + (i & 15), oy + (i >> 8), oz + (i >> 4 & 15));
-                if value as usize >= world.palette.len() || !world.inside(x, y, z) {
-                    return Err("The blueprint has a block outside its palette or bounds".into());
-                }
-                world.set(x, y, z, value);
-            }
-            self.built.push((ox >> 4, oz >> 4));
+            load_section_into(world, section, palette_len, &mut self.built)?;
         }
         *remaining -= whole;
         self.pending.drain(..whole * SECTION_BYTES);
@@ -320,6 +499,9 @@ impl Load {
     // The palette, the bounds and the count of sections, and the world they make.
     fn header(pack: &Pack, input: &mut Input, mask: Mask) -> Result<(World, usize), String> {
         let entries = input.int()?;
+        if entries <= 0 {
+            return Err("The blueprint's palette is empty".into());
+        }
         let mut palette = Vec::new();
         let mut lit = Vec::new();
         for index in 0..entries {
@@ -335,24 +517,15 @@ impl Load {
         for value in bounds.iter_mut() {
             *value = input.int()?;
         }
-        let sections = input.int()?.max(0) as usize;
-        Ok((World::empty(palette, lit, bounds, mask), sections))
+        let sections = usize::try_from(input.int()?).map_err(|_| "The blueprint has a negative section count")?;
+        Ok((World::empty(palette, lit, bounds, mask)?, sections))
     }
 
     pub fn finish(mut self, pack: &Pack) -> Result<World, String> {
-        let Some((mut world, 0)) = self.world.take() else {
+        let Some((world, 0)) = self.world.take() else {
             return Err("The blueprint ends early".into());
         };
-        let everywhere = vec![true; (world.size_x * world.size_z) as usize];
-        world.relight(pack, &everywhere);
-        self.built.sort();
-        self.built.dedup();
-        for &(cx, cz) in &self.built {
-            let span = world.column_spans(cx, cz);
-            world.spans.push(span);
-        }
-        world.columns = self.built;
-        Ok(world)
+        Ok(finish_loaded(world, self.built, pack))
     }
 }
 
@@ -378,6 +551,7 @@ impl World {
             spans: Vec::new(),
             mask: Mask { min_x: i32::MIN, max_x: i32::MAX, min_z: i32::MIN, max_z: i32::MAX },
             relit: 0,
+            glow_scratch: GlowScratch::default(),
         }
     }
 
@@ -393,18 +567,34 @@ impl World {
         Ok((if index == 0 { pack.air } else { state }, state))
     }
 
-    // A blueprint whole (Load takes it a part at a time).
+    // A blueprint whole directly from `bytes` without copying into a staging buffer.
     pub fn read(pack: &Pack, bytes: &[u8], mask: Mask) -> Result<World, String> {
-        let mut load = Load::new(mask);
-        load.take(pack, bytes)?;
-        load.finish(pack)
+        let mut input = Input::new("blueprint", bytes);
+        let (mut world, remaining) = Load::header(pack, &mut input, mask)?;
+        let rest = &bytes[input.at..];
+        let expected = remaining
+            .checked_mul(SECTION_BYTES)
+            .ok_or_else(|| "The blueprint ends early".to_string())?;
+        let palette_len = world.palette.len();
+        let mut built = Vec::with_capacity(remaining);
+        let whole = (rest.len() / SECTION_BYTES).min(remaining);
+        for section in rest[..whole * SECTION_BYTES].chunks_exact(SECTION_BYTES) {
+            load_section_into(&mut world, section, palette_len, &mut built)?;
+        }
+        if rest.len() < expected {
+            return Err("The blueprint ends early".into());
+        }
+        if rest.len() > expected {
+            return Err("The blueprint has trailing bytes".into());
+        }
+        Ok(finish_loaded(world, built, pack))
     }
 
     // A world of no blocks over the volume of `bounds`, unlit.
-    fn empty(palette: Vec<u32>, lit: Vec<Lit>, bounds: [i32; 6], mask: Mask) -> World {
-        let frame = Frame::of(bounds);
-        let count = (frame.section_size[0] * frame.section_size[1] * frame.section_size[2]) as usize;
-        World {
+    fn empty(palette: Vec<u32>, lit: Vec<Lit>, bounds: [i32; 6], mask: Mask) -> Result<World, String> {
+        let frame = Frame::try_of(bounds)?;
+        let count = (frame.section_size[0] as usize) * (frame.section_size[1] as usize) * (frame.section_size[2] as usize);
+        let mut world = World {
             bounds,
             palette,
             lit,
@@ -417,12 +607,60 @@ impl World {
             section_min: frame.section_min,
             section_size: frame.section_size,
             sections: (0..count).map(|_| Section::open()).collect(),
-            open: vec![frame.min[1]; (frame.size[0] * frame.size[2]) as usize],
+            open: vec![frame.min[1]; (frame.size[0] as usize) * (frame.size[2] as usize)],
             columns: Vec::new(),
             spans: Vec::new(),
             mask,
             relit: 0,
+            glow_scratch: GlowScratch::default(),
+        };
+        world.refresh_strict_interior();
+        Ok(world)
+    }
+
+    fn refresh_strict_interior(&mut self) {
+        let max_x = self.min_x + self.size_x - 1;
+        let max_y = self.min_y + self.size_y - 1;
+        let max_z = self.min_z + self.size_z - 1;
+        let mut idx = 0usize;
+        for nx in 0..self.section_size[0] {
+            let sx = self.section_min[0] + nx;
+            let ox = (sx << 4) > self.min_x && (sx << 4) + 15 < max_x;
+            for nz in 0..self.section_size[2] {
+                let sz = self.section_min[2] + nz;
+                let oz = ox && (sz << 4) > self.min_z && (sz << 4) + 15 < max_z;
+                for ny in 0..self.section_size[1] {
+                    let sy = self.section_min[1] + ny;
+                    self.sections[idx].strict_interior =
+                        oz && (sy << 4) > self.min_y && (sy << 4) + 15 < max_y;
+                    idx += 1;
+                }
+            }
         }
+    }
+
+    // Approximate heap bytes currently allocated for sections, lighting, and tables.
+    pub fn memory_bytes(&self) -> u64 {
+        let mut bytes = (self.sections.capacity() * std::mem::size_of::<Section>()) as u64
+            + (self.open.capacity() * std::mem::size_of::<i32>()) as u64
+            + (self.palette.capacity() * std::mem::size_of::<u32>()) as u64
+            + (self.lit.capacity() * std::mem::size_of::<Lit>()) as u64
+            + (self.columns.capacity() * std::mem::size_of::<(i32, i32)>()) as u64
+            + (self.spans.capacity() * std::mem::size_of::<[(i32, i32); 256]>()) as u64;
+        let level_bytes = |level: &Level| -> u64 {
+            match level {
+                Level::Uniform(_) => 0,
+                Level::Columns(_) => 256,
+                Level::Cells(_) => 4096,
+            }
+        };
+        for section in &self.sections {
+            if section.blocks.is_some() {
+                bytes += 8192;
+            }
+            bytes += level_bytes(&section.sky) + level_bytes(&section.glow);
+        }
+        bytes
     }
 
     fn frame(&self) -> Frame {
@@ -442,6 +680,17 @@ impl World {
     // palette's, lie outside its bounds or build another count of columns
     // fails and changes nothing.
     pub fn patch(&mut self, pack: &Pack, bytes: &[u8]) -> Result<Vec<(i32, i32)>, String> {
+        self.patch_inner(pack, bytes, None).map(|d| d.tiles)
+    }
+
+    // Like `patch`, also returning the exact dirty 16x16x16 page-coordinate
+    // sections per existing tile so the live renderer remeshes only the
+    // sections touched by the patch rather than full-height columns.
+    pub fn patch_sections(&mut self, pack: &Pack, bytes: &[u8], y_offset: i32) -> Result<DirtyPatch, String> {
+        self.patch_inner(pack, bytes, Some(y_offset))
+    }
+
+    fn patch_inner(&mut self, pack: &Pack, bytes: &[u8], track_sections_y_offset: Option<i32>) -> Result<DirtyPatch, String> {
         let mut input = Input::new("patch", bytes);
         let mut added = Vec::new();
         for _ in 0..input.int()? {
@@ -485,11 +734,12 @@ impl World {
             return Err(format!("The patch builds {columns} chunk columns, its blocks {}", built.len()));
         }
 
-        let old_tiles = crate::mesh::tiles(self);
+        let same_columns = built == self.columns;
+        let old_tiles = if same_columns { Vec::new() } else { crate::mesh::tiles(self) };
         let both = [0, 1, 2].map(|axis| self.bounds[axis].min(bounds[axis]));
         let both = [both[0], both[1], both[2], self.bounds[3].max(bounds[3]), self.bounds[4].max(bounds[4]), self.bounds[5].max(bounds[5])];
         let after = bounds;
-        self.resize(both);
+        self.resize(both)?;
 
         // Apply the edits, keeping each position's first old value; those
         // whose block ends up as it was changed nothing. Air past the volume
@@ -511,49 +761,131 @@ impl World {
             self.lit.push(Lit::of(pack, state));
         }
 
-        // The built columns' spans: a column built before keeps its own.
-        let spans = built
-            .iter()
-            .map(|&(cx, cz)| match self.columns.binary_search(&(cx, cz)) {
-                Ok(at) => self.spans[at],
-                Err(_) => self.column_spans(cx, cz),
-            })
-            .collect();
-        self.columns = built;
-        self.spans = spans;
+        // The built columns' spans: when the built column set is unchanged
+        // (99.9% of live ticks), reuse `self.spans` in place with zero copy.
+        if !same_columns {
+            let spans = built
+                .iter()
+                .map(|&(cx, cz)| match self.columns.binary_search(&(cx, cz)) {
+                    Ok(at) => self.spans[at],
+                    Err(_) => self.column_spans(cx, cz),
+                })
+                .collect();
+            self.columns = built;
+            self.spans = spans;
+        }
 
         // Columns whose blocks or span membership differ, and the span of each.
         let mut differing = HashSet::new();
+        let track_3d = track_sections_y_offset.is_some();
+        let mut direct_edits: Vec<[i32; 3]> = Vec::new();
+        let mut light_boxes: Vec<([i32; 3], [i32; 3])> = Vec::new();
+        let mut geom_sec_set: HashSet<((i32, i32), [i32; 3])> = HashSet::new();
+        let mut light_sec_set: HashSet<((i32, i32), [i32; 3])> = HashSet::new();
         for &([x, y, z], old) in &changed {
             let new = self.palette_at(x, y, z) as u16;
-            if self.palette[old as usize] != self.palette[new as usize] || (old != 0) != (new != 0) {
+            let air_toggled = (old != 0) != (new != 0);
+            if air_toggled
+                || !pack.same_render_state(self.palette[old as usize], self.palette[new as usize])
+            {
                 differing.insert((x, z));
+                if track_3d {
+                    direct_edits.push([x, y, z]);
+                }
             }
-            if let Ok(chunk) = self.columns.binary_search(&(x >> 4, z >> 4)) {
-                self.spans[chunk][(((z & 15) << 4) | (x & 15)) as usize] = self.column_span(x, z);
+            if air_toggled {
+                if let Ok(chunk) = self.columns.binary_search(&(x >> 4, z >> 4)) {
+                    self.spans[chunk][(((z & 15) << 4) | (x & 15)) as usize] = self.column_span(x, z);
+                }
             }
         }
 
-        // Relight the columns near an edit that changes what relight reads of
-        // its block, all heights. The others cannot change light.
-        let lit: Vec<[i32; 3]> = changed
-            .iter()
-            .filter(|&&([x, y, z], old)| self.lit[old as usize] != self.lit[self.palette_at(x, y, z)])
-            .map(|&(at, _)| at)
-            .collect();
-        let (sx, sz) = (self.size_x as usize, self.size_z as usize);
-        let reach = REACH as usize;
-        let mut region = vec![false; sx * sz];
-        for &[x, _, z] in &lit {
-            let (lx, lz) = ((x - self.min_x) as usize, (z - self.min_z) as usize);
-            for z in lz.saturating_sub(reach)..=(lz + reach).min(sz - 1) {
-                region[z * sx + lx.saturating_sub(reach)..=z * sx + (lx + reach).min(sx - 1)].fill(true);
+        // Split light-affecting edits into sky/shape changes (require full
+        // column relight over their REACH=16 region) and pure-emission changes
+        // (redstone lamps/repeaters/torches, handled by exact incremental 3D
+        // block-light BFS).
+        let mut sky_lit: Vec<[i32; 3]> = Vec::new();
+        let mut glow_lit: Vec<[i32; 3]> = Vec::new();
+        for &([x, y, z], old) in &changed {
+            let old_l = self.lit[old as usize];
+            let new_l = self.lit[self.palette_at(x, y, z)];
+            if old_l != new_l {
+                if old_l.light_block != new_l.light_block || old_l.faces != new_l.faces {
+                    sky_lit.push([x, y, z]);
+                } else {
+                    glow_lit.push([x, y, z]);
+                }
             }
         }
-        let marked: Vec<usize> = (0..sx * sz).filter(|&column| region[column]).collect();
-        self.relit = marked.len();
-        if !lit.is_empty() {
-            // The light of every section the relight can change, as it was.
+        if sky_lit.is_empty() && glow_lit.is_empty() {
+            self.relit = 0;
+        } else if sky_lit.is_empty() {
+            self.relit = if track_3d {
+                0
+            } else {
+                self.count_relit_columns(&glow_lit)
+            };
+            self.relight_glow_inc(
+                pack,
+                &glow_lit,
+                None,
+                &mut differing,
+                track_sections_y_offset.map(|yo| (yo, &mut light_sec_set)),
+            );
+        } else {
+            let max_x = self.min_x + self.size_x - 1;
+            let max_z = self.min_z + self.size_z - 1;
+            let (mut rmin_x, mut rmax_x) = (i32::MAX, i32::MIN);
+            let (mut rmin_z, mut rmax_z) = (i32::MAX, i32::MIN);
+            for &[x, _, z] in &sky_lit {
+                rmin_x = rmin_x.min((x - REACH).max(self.min_x));
+                rmax_x = rmax_x.max((x + REACH).min(max_x));
+                rmin_z = rmin_z.min((z - REACH).max(self.min_z));
+                rmax_z = rmax_z.max((z + REACH).min(max_z));
+            }
+            let rsx = (rmax_x - rmin_x + 1) as usize;
+            let rsz = (rmax_z - rmin_z + 1) as usize;
+            let mut mask = vec![false; rsx * rsz];
+            for &[x, _, z] in &sky_lit {
+                let x0 = ((x - REACH).max(rmin_x) - rmin_x) as usize;
+                let x1 = ((x + REACH).min(rmax_x) - rmin_x) as usize;
+                let z0 = ((z - REACH).max(rmin_z) - rmin_z) as usize;
+                let z1 = ((z + REACH).min(rmax_z) - rmin_z) as usize;
+                for lz in z0..=z1 {
+                    mask[lz * rsx + x0..=lz * rsx + x1].fill(true);
+                }
+            }
+            let mut marked = Vec::with_capacity(rsx * rsz);
+            for lz in 0..rsz {
+                let row = &mask[lz * rsx..(lz + 1) * rsx];
+                let z = rmin_z + lz as i32;
+                for (lx, &m) in row.iter().enumerate() {
+                    if m {
+                        marked.push((rmin_x + lx as i32, z));
+                    }
+                }
+            }
+            self.relit = if track_3d {
+                0
+            } else if glow_lit.is_empty() {
+                marked.len()
+            } else {
+                let mut all_lit = Vec::with_capacity(sky_lit.len() + glow_lit.len());
+                all_lit.extend_from_slice(&sky_lit);
+                all_lit.extend_from_slice(&glow_lit);
+                self.count_relit_columns(&all_lit)
+            };
+            let region = Region {
+                min_x: rmin_x,
+                min_z: rmin_z,
+                size_x: rsx as i32,
+                size_z: rsz as i32,
+                mask,
+                marked,
+            };
+            // Snapshot every section `region` can touch BEFORE running either
+            // incremental glow or sky relight, so cells inside `region` are
+            // diffed strictly once (pre-patch vs post-patch).
             let chunks = self.region_chunks(&region);
             let height = self.section_size[1] as usize;
             let before: Vec<(Level, Level)> = chunks
@@ -563,31 +895,929 @@ impl World {
                     self.sections[first..first + height].iter().map(|section| (section.sky.clone(), section.glow.clone()))
                 })
                 .collect();
-            self.relight(pack, &region);
-            for &column in &marked {
-                let (x, z) = (self.min_x + (column % sx) as i32, self.min_z + (column / sx) as i32);
-                let chunk = chunks.binary_search(&(x >> 4, z >> 4)).unwrap();
-                let first = self.slot(x >> 4, self.section_min[1], z >> 4);
-                let differs = (0..height).any(|n| {
-                    let (old_sky, old_glow) = &before[chunk * height + n];
+            if !glow_lit.is_empty() {
+                self.relight_glow_inc(
+                    pack,
+                    &glow_lit,
+                    Some(&region),
+                    &mut differing,
+                    track_sections_y_offset.map(|yo| (yo, &mut light_sec_set)),
+                );
+            }
+            self.relight(pack, Some(&region));
+            for (ci, &(cx, cz)) in chunks.iter().enumerate() {
+                let first = self.slot(cx, self.section_min[1], cz);
+                for n in 0..height {
+                    let (old_sky, old_glow) = &before[ci * height + n];
                     let section = &self.sections[first + n];
+                    if old_sky.same_as(&section.sky) && old_glow.same_as(&section.glow) {
+                        continue;
+                    }
                     let sy = self.section_min[1] + n as i32;
-                    let (low, high) = ((sy << 4).max(self.min_y), ((sy << 4) + 15).min(self.min_y + self.size_y - 1));
-                    let heights = if old_sky.by_column() && old_glow.by_column() && section.sky.by_column() && section.glow.by_column() { low..=low } else { low..=high };
-                    heights.into_iter().any(|y| {
-                        let at = cell(x, y, z);
-                        old_sky.get(at) != section.sky.get(at) || old_glow.get(at) != section.glow.get(at)
-                    })
-                });
-                if differs {
-                    differing.insert((x, z));
+                    let clip = self.clip(cx, sy, cz);
+                    let by_col = old_sky.by_column()
+                        && old_glow.by_column()
+                        && section.sky.by_column()
+                        && section.glow.by_column();
+                    let (mut dmin, mut dmax) = ([i32::MAX; 3], [i32::MIN; 3]);
+                    let mut any_diff = false;
+                    for z in clip.z.0..=clip.z.1 {
+                        for x in clip.x.0..=clip.x.1 {
+                            if !region.contains(x, z) {
+                                continue;
+                            }
+                            if by_col {
+                                let at = cell(x, clip.y.0, z);
+                                if old_sky.get(at) != section.sky.get(at) || old_glow.get(at) != section.glow.get(at) {
+                                    differing.insert((x, z));
+                                    if track_3d {
+                                        any_diff = true;
+                                        dmin[0] = dmin[0].min(x);
+                                        dmax[0] = dmax[0].max(x);
+                                        dmin[1] = dmin[1].min(clip.y.0);
+                                        dmax[1] = dmax[1].max(clip.y.1);
+                                        dmin[2] = dmin[2].min(z);
+                                        dmax[2] = dmax[2].max(z);
+                                    }
+                                }
+                            } else {
+                                let mut col_diff = false;
+                                let xz = (((z & 15) << 4) | (x & 15)) as usize;
+                                for y in clip.y.0..=clip.y.1 {
+                                    let at = (((y & 15) as usize) << 8) | xz;
+                                    if old_sky.get(at) != section.sky.get(at) || old_glow.get(at) != section.glow.get(at) {
+                                        col_diff = true;
+                                        if track_3d {
+                                            any_diff = true;
+                                            dmin[0] = dmin[0].min(x);
+                                            dmax[0] = dmax[0].max(x);
+                                            dmin[1] = dmin[1].min(y);
+                                            dmax[1] = dmax[1].max(y);
+                                            dmin[2] = dmin[2].min(z);
+                                            dmax[2] = dmax[2].max(z);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if col_diff {
+                                    differing.insert((x, z));
+                                }
+                            }
+                        }
+                    }
+                    if any_diff {
+                        light_boxes.push((dmin, dmax));
+                    }
                 }
             }
         }
-        self.resize(after);
+        self.resize(after)?;
 
         let reading = crate::mesh::reading(differing);
-        Ok(crate::mesh::tiles(self).into_iter().filter(|tile| reading.contains(tile) || old_tiles.binary_search(tile).is_err()).collect())
+        let after_tiles = crate::mesh::tiles(self);
+        let mut tiles = Vec::new();
+        let mut new_tiles = Vec::new();
+        let mut existing_dirty = HashSet::new();
+        for tile in after_tiles {
+            let is_new = !same_columns && old_tiles.binary_search(&tile).is_err();
+            if is_new || reading.contains(&tile) {
+                tiles.push(tile);
+                if is_new {
+                    new_tiles.push(tile);
+                } else if track_3d {
+                    existing_dirty.insert(tile);
+                }
+            }
+        }
+        let sections = match track_sections_y_offset {
+            None => Vec::new(),
+            Some(y_offset) => {
+                // Direct block edits: mark the edit's own section unconditionally
+                // (in case a block was removed and emptied the section), and any
+                // neighbor section within (±2, ±1, ±2) that currently holds blocks.
+                for &[x, y, z] in &direct_edits {
+                    let own_tile = (crate::mesh::cell(x), crate::mesh::cell(z));
+                    if existing_dirty.contains(&own_tile) {
+                        geom_sec_set.insert((
+                            own_tile,
+                            [x.div_euclid(16), (y - y_offset).div_euclid(16), z.div_euclid(16)],
+                        ));
+                    }
+                    let (ex0, ex1) = (x - 2, x + 2);
+                    let (ey0, ey1) = (y - 1, y + 1);
+                    let (ez0, ez1) = (z - 2, z + 2);
+                    let psy0 = (ey0 - y_offset).div_euclid(16);
+                    let psy1 = (ey1 - y_offset).div_euclid(16);
+                    for tx in crate::mesh::cell(ex0)..=crate::mesh::cell(ex1) {
+                        let tx0 = tx * 32 + 2;
+                        let bx0 = ex0.max(tx0);
+                        let bx1 = ex1.min(tx0 + 31);
+                        if bx0 > bx1 {
+                            continue;
+                        }
+                        for tz in crate::mesh::cell(ez0)..=crate::mesh::cell(ez1) {
+                            if !existing_dirty.contains(&(tx, tz)) {
+                                continue;
+                            }
+                            let tz0 = tz * 32 + 2;
+                            let bz0 = ez0.max(tz0);
+                            let bz1 = ez1.min(tz0 + 31);
+                            if bz0 > bz1 {
+                                continue;
+                            }
+                            for psx in bx0.div_euclid(16)..=bx1.div_euclid(16) {
+                                for psy in psy0..=psy1 {
+                                    for psz in bz0.div_euclid(16)..=bz1.div_euclid(16) {
+                                        if self.page_section_has_blocks(psx, psy, psz, y_offset) {
+                                            geom_sec_set.insert(((tx, tz), [psx, psy, psz]));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Sky+block light diff boxes (sky_changed path): light reads only ±1.
+                for &(dmin, dmax) in &light_boxes {
+                    let (ex0, ex1) = (dmin[0] - 1, dmax[0] + 1);
+                    let (ey0, ey1) = (dmin[1] - 1, dmax[1] + 1);
+                    let (ez0, ez1) = (dmin[2] - 1, dmax[2] + 1);
+                    let psy0 = (ey0 - y_offset).div_euclid(16);
+                    let psy1 = (ey1 - y_offset).div_euclid(16);
+                    for tx in crate::mesh::cell(ex0)..=crate::mesh::cell(ex1) {
+                        let tx0 = tx * 32 + 2;
+                        let bx0 = ex0.max(tx0);
+                        let bx1 = ex1.min(tx0 + 31);
+                        if bx0 > bx1 {
+                            continue;
+                        }
+                        for tz in crate::mesh::cell(ez0)..=crate::mesh::cell(ez1) {
+                            if !existing_dirty.contains(&(tx, tz)) {
+                                continue;
+                            }
+                            let tz0 = tz * 32 + 2;
+                            let bz0 = ez0.max(tz0);
+                            let bz1 = ez1.min(tz0 + 31);
+                            if bz0 > bz1 {
+                                continue;
+                            }
+                            for psx in bx0.div_euclid(16)..=bx1.div_euclid(16) {
+                                for psy in psy0..=psy1 {
+                                    for psz in bz0.div_euclid(16)..=bz1.div_euclid(16) {
+                                        if self.page_section_has_blocks(psx, psy, psz, y_offset) {
+                                            light_sec_set.insert(((tx, tz), [psx, psy, psz]));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut by_tile: HashMap<(i32, i32), Vec<([i32; 3], bool)>> = HashMap::with_capacity(existing_dirty.len());
+                for &(tile, sec) in &geom_sec_set {
+                    if existing_dirty.contains(&tile) {
+                        by_tile.entry(tile).or_default().push((sec, true));
+                    }
+                }
+                for (tile, sec) in light_sec_set {
+                    if existing_dirty.contains(&tile) && !geom_sec_set.contains(&(tile, sec)) {
+                        by_tile.entry(tile).or_default().push((sec, false));
+                    }
+                }
+                let mut out: Vec<((i32, i32), Vec<([i32; 3], bool)>)> = by_tile
+                    .into_iter()
+                    .map(|(tile, mut secs)| {
+                        secs.sort_unstable_by_key(|&(s, _)| s);
+                        (tile, secs)
+                    })
+                    .collect();
+                out.sort_unstable_by_key(|&(tile, _)| tile);
+                out
+            }
+        };
+        Ok(DirtyPatch {
+            tiles,
+            new_tiles,
+            sections,
+        })
+    }
+
+    fn count_relit_columns(&self, lit: &[[i32; 3]]) -> usize {
+        let max_x = self.min_x + self.size_x - 1;
+        let max_z = self.min_z + self.size_z - 1;
+        let (mut rmin_x, mut rmax_x) = (i32::MAX, i32::MIN);
+        let (mut rmin_z, mut rmax_z) = (i32::MAX, i32::MIN);
+        for &[x, _, z] in lit {
+            rmin_x = rmin_x.min((x - REACH).max(self.min_x));
+            rmax_x = rmax_x.max((x + REACH).min(max_x));
+            rmin_z = rmin_z.min((z - REACH).max(self.min_z));
+            rmax_z = rmax_z.max((z + REACH).min(max_z));
+        }
+        let rsx = (rmax_x - rmin_x + 1) as usize;
+        let rsz = (rmax_z - rmin_z + 1) as usize;
+        let mut mask = vec![false; rsx * rsz];
+        for &[x, _, z] in lit {
+            let x0 = ((x - REACH).max(rmin_x) - rmin_x) as usize;
+            let x1 = ((x + REACH).min(rmax_x) - rmin_x) as usize;
+            let z0 = ((z - REACH).max(rmin_z) - rmin_z) as usize;
+            let z1 = ((z + REACH).min(rmax_z) - rmin_z) as usize;
+            for lz in z0..=z1 {
+                mask[lz * rsx + x0..=lz * rsx + x1].fill(true);
+            }
+        }
+        mask.iter().filter(|&&m| m).count()
+    }
+
+    #[inline]
+    fn page_section_has_blocks(&self, psx: i32, psy: i32, psz: i32, y_offset: i32) -> bool {
+        let mc_y0 = psy * 16 + y_offset;
+        let mc_y1 = mc_y0 + 15;
+        let sy0 = mc_y0 >> 4;
+        let sy1 = mc_y1 >> 4;
+        for sy in sy0..=sy1 {
+            if self.has_section(psx, sy, psz)
+                && self.sections[self.slot(psx, sy, psz)].blocks.is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Exact incremental 3D block-light BFS (Minecraft BlockLightEngine style)
+    // for pure emission changes (sky light, light_block, and faces untouched).
+    // Reuses `self.glow_scratch` (generation mask, 4 KB slab pool, packed
+    // 16-bucket Dial's queues), checks attenuation before face occlusion, and
+    // diffs touched sections in a single u64 + [u16; 256] 3D-dilation pass.
+    fn relight_glow_inc(
+        &mut self,
+        pack: &Pack,
+        lit: &[[i32; 3]],
+        skip_region: Option<&Region>,
+        differing: &mut HashSet<(i32, i32)>,
+        mut track_3d: Option<(i32, &mut HashSet<((i32, i32), [i32; 3])>)>,
+    ) {
+        let min_x = self.min_x;
+        let min_y = self.min_y;
+        let min_z = self.min_z;
+        let max_x = min_x + self.size_x - 1;
+        let max_y = min_y + self.size_y - 1;
+        let max_z = min_z + self.size_z - 1;
+        let smin_x = self.section_min[0];
+        let smin_y = self.section_min[1];
+        let smin_z = self.section_min[2];
+        let ssize_y = self.section_size[1];
+        let ssize_z = self.section_size[2];
+        let sy_stride = 1isize;
+        let sz_stride = ssize_y as isize;
+        let sx_stride = (ssize_z * ssize_y) as isize;
+        let air_open = !pack.occludes[0];
+
+        let mut scratch = std::mem::take(&mut self.glow_scratch);
+        if scratch.saved_gen.len() < self.sections.len() {
+            scratch.saved_gen.resize(self.sections.len(), 0);
+        }
+        scratch.gen = scratch.gen.wrapping_add(1);
+        if scratch.gen == 0 {
+            scratch.saved_gen.fill(0);
+            scratch.gen = 1;
+        }
+        let cur_gen = scratch.gen;
+        scratch.saved.clear();
+        for b in &mut scratch.dec_buckets {
+            b.clear();
+        }
+        for b in &mut scratch.inc_buckets {
+            b.clear();
+        }
+        scratch.reseed_emitters.clear();
+        scratch.reseed_border.clear();
+
+        let slot_to_sec = |sl: usize| -> (i32, i32, i32) {
+            let v = sl as i32;
+            let sy_i = v % ssize_y;
+            let rem = v / ssize_y;
+            let sz_i = rem % ssize_z;
+            let sx_i = rem / ssize_z;
+            (smin_x + sx_i, smin_y + sy_i, smin_z + sz_i)
+        };
+
+        macro_rules! ensure_saved {
+            ($slot:expr) => {{
+                let sl = $slot;
+                if scratch.saved_gen[sl] != cur_gen {
+                    scratch.saved_gen[sl] = cur_gen;
+                    let (sx, sy, sz) = slot_to_sec(sl);
+                    let snap = match &self.sections[sl].glow {
+                        Level::Uniform(v) => Level::Uniform(*v),
+                        Level::Columns(c) => Level::Columns(c.clone()),
+                        Level::Cells(cells) => {
+                            let mut slab = scratch
+                                .slab_pool
+                                .pop()
+                                .unwrap_or_else(|| Box::new([0i8; 4096]));
+                            slab.copy_from_slice(&**cells);
+                            Level::Cells(slab)
+                        }
+                    };
+                    scratch.saved.push((sl, sx, sy, sz, snap));
+                }
+            }};
+        }
+
+        macro_rules! glow_cells_mut {
+            ($slot:expr) => {{
+                let level = &mut self.sections[$slot].glow;
+                if !matches!(level, Level::Cells(_)) {
+                    let mut slab = scratch
+                        .slab_pool
+                        .pop()
+                        .unwrap_or_else(|| Box::new([0i8; 4096]));
+                    match level {
+                        Level::Uniform(v) => slab.fill(*v),
+                        Level::Columns(map) => {
+                            for y in 0..16 {
+                                slab[y * 256..(y + 1) * 256].copy_from_slice(&**map);
+                            }
+                        }
+                        Level::Cells(_) => unreachable!(),
+                    }
+                    *level = Level::Cells(slab);
+                }
+                match level {
+                    Level::Cells(cells) => &mut **cells,
+                    _ => unreachable!(),
+                }
+            }};
+        }
+
+        // Seed changed emission positions.
+        for &[x, y, z] in lit {
+            if !self.inside(x, y, z) {
+                continue;
+            }
+            let (sx, sy, sz) = (x >> 4, y >> 4, z >> 4);
+            let slot = (((sx - smin_x) * ssize_z + (sz - smin_z)) * ssize_y + (sy - smin_y)) as usize;
+            if !self.sections[slot].near {
+                continue;
+            }
+            let at = cell(x, y, z);
+            let old = self.sections[slot].glow.get(at);
+            let b = self.sections[slot].blocks.as_deref().map_or(0, |bk| bk[at]);
+            let em = self.lit[b as usize].emission as i8;
+            let node = ((slot as u64) << 12) | (at as u64);
+            if em < old {
+                ensure_saved!(slot);
+                glow_cells_mut!(slot)[at] = 0;
+                scratch.dec_buckets[old as usize].push(node);
+                if em > 0 {
+                    scratch.reseed_emitters.push((node, em));
+                }
+            } else if em > old {
+                scratch.reseed_emitters.push((node, em));
+            }
+        }
+
+        // Phase 1: Darkness (decrease) Dial's BFS (highest old level first).
+        for old_lvl_u in (1..16).rev() {
+            let old_lvl = old_lvl_u as i8;
+            while let Some(node) = scratch.dec_buckets[old_lvl_u].pop() {
+                let from_slot = (node >> 12) as usize;
+                let at = (node & 4095) as usize;
+                let lx = at & 15;
+                let lz = (at >> 4) & 15;
+                let ly = at >> 8;
+                let strict = self.sections[from_slot].strict_interior;
+                let from_block = self.sections[from_slot].blocks.as_deref().map_or(0, |b| b[at]);
+                let source = self.lit[from_block as usize];
+
+                macro_rules! step_dec {
+                    ($dir:expr, $to_slot:expr, $to_at:expr) => {{
+                        let ts = $to_slot;
+                        let ta = $to_at;
+                        if self.sections[ts].near {
+                            let cur_to = self.sections[ts].glow.get(ta);
+                            if cur_to > 0 {
+                                let to_block = self.sections[ts].blocks.as_deref().map_or(0, |b| b[ta]);
+                                let open = if from_block == 0 && to_block == 0 && air_open {
+                                    true
+                                } else {
+                                    !Self::closed(pack, &source, &self.lit[to_block as usize], $dir)
+                                };
+                                if open {
+                                    let to_node = ((ts as u64) << 12) | (ta as u64);
+                                    if cur_to < old_lvl {
+                                        ensure_saved!(ts);
+                                        glow_cells_mut!(ts)[ta] = 0;
+                                        scratch.dec_buckets[cur_to as usize].push(to_node);
+                                        if to_block != 0 {
+                                            let em = self.lit[to_block as usize].emission as i8;
+                                            if em > 0 {
+                                                scratch.reseed_emitters.push((to_node, em));
+                                            }
+                                        }
+                                    } else if cur_to > 1 {
+                                        scratch.reseed_border.push(to_node);
+                                    }
+                                }
+                            }
+                        }
+                    }};
+                }
+
+                if strict {
+                    let (ts, ta) = if ly == 0 { ((from_slot as isize - sy_stride) as usize, at + (15 << 8)) } else { (from_slot, at - 256) };
+                    step_dec!(0, ts, ta);
+                    let (ts, ta) = if ly == 15 { ((from_slot as isize + sy_stride) as usize, at - (15 << 8)) } else { (from_slot, at + 256) };
+                    step_dec!(1, ts, ta);
+                    let (ts, ta) = if lz == 0 { ((from_slot as isize - sz_stride) as usize, at + (15 << 4)) } else { (from_slot, at - 16) };
+                    step_dec!(2, ts, ta);
+                    let (ts, ta) = if lz == 15 { ((from_slot as isize + sz_stride) as usize, at - (15 << 4)) } else { (from_slot, at + 16) };
+                    step_dec!(3, ts, ta);
+                    let (ts, ta) = if lx == 0 { ((from_slot as isize - sx_stride) as usize, at + 15) } else { (from_slot, at - 1) };
+                    step_dec!(4, ts, ta);
+                    let (ts, ta) = if lx == 15 { ((from_slot as isize + sx_stride) as usize, at - 15) } else { (from_slot, at + 1) };
+                    step_dec!(5, ts, ta);
+                } else {
+                    let (sx, sy, sz) = slot_to_sec(from_slot);
+                    let x = (sx << 4) + lx as i32;
+                    let y = (sy << 4) + ly as i32;
+                    let z = (sz << 4) + lz as i32;
+                    if y > min_y {
+                        let (ts, ta) = if ly == 0 { ((from_slot as isize - sy_stride) as usize, at + (15 << 8)) } else { (from_slot, at - 256) };
+                        step_dec!(0, ts, ta);
+                    }
+                    if y < max_y {
+                        let (ts, ta) = if ly == 15 { ((from_slot as isize + sy_stride) as usize, at - (15 << 8)) } else { (from_slot, at + 256) };
+                        step_dec!(1, ts, ta);
+                    }
+                    if z > min_z {
+                        let (ts, ta) = if lz == 0 { ((from_slot as isize - sz_stride) as usize, at + (15 << 4)) } else { (from_slot, at - 16) };
+                        step_dec!(2, ts, ta);
+                    }
+                    if z < max_z {
+                        let (ts, ta) = if lz == 15 { ((from_slot as isize + sz_stride) as usize, at - (15 << 4)) } else { (from_slot, at + 16) };
+                        step_dec!(3, ts, ta);
+                    }
+                    if x > min_x {
+                        let (ts, ta) = if lx == 0 { ((from_slot as isize - sx_stride) as usize, at + 15) } else { (from_slot, at - 1) };
+                        step_dec!(4, ts, ta);
+                    }
+                    if x < max_x {
+                        let (ts, ta) = if lx == 15 { ((from_slot as isize + sx_stride) as usize, at - 15) } else { (from_slot, at + 1) };
+                        step_dec!(5, ts, ta);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Reseed emitters + surviving borders and run Dial's BFS.
+        for &(node, em) in &scratch.reseed_emitters {
+            let slot = (node >> 12) as usize;
+            let at = (node & 4095) as usize;
+            if em > self.sections[slot].glow.get(at) {
+                ensure_saved!(slot);
+                glow_cells_mut!(slot)[at] = em;
+                if em > 1 {
+                    scratch.inc_buckets[em as usize].push(node);
+                }
+            }
+        }
+        for &node in &scratch.reseed_border {
+            let slot = (node >> 12) as usize;
+            let at = (node & 4095) as usize;
+            let lvl = self.sections[slot].glow.get(at);
+            if lvl > 1 {
+                scratch.inc_buckets[lvl as usize].push(node);
+            }
+        }
+
+        for lvl in (2..16).rev() {
+            let lvl_i8 = lvl as i8;
+            let best_next_i8 = (lvl - 1) as i8;
+            let best_next = (lvl - 1) as i32;
+            while let Some(node) = scratch.inc_buckets[lvl].pop() {
+                let from_slot = (node >> 12) as usize;
+                let at = (node & 4095) as usize;
+                if self.sections[from_slot].glow.get(at) != lvl_i8 {
+                    continue;
+                }
+                let lx = at & 15;
+                let lz = (at >> 4) & 15;
+                let ly = at >> 8;
+                let strict = self.sections[from_slot].strict_interior;
+                let from_block = self.sections[from_slot].blocks.as_deref().map_or(0, |b| b[at]);
+                let source = self.lit[from_block as usize];
+
+                macro_rules! step_inc {
+                    ($dir:expr, $to_slot:expr, $to_at:expr) => {{
+                        let ts = $to_slot;
+                        let ta = $to_at;
+                        if self.sections[ts].near {
+                            let cur_to = self.sections[ts].glow.get(ta);
+                            if cur_to < best_next_i8 {
+                                let to_block = self.sections[ts].blocks.as_deref().map_or(0, |b| b[ta]);
+                                if from_block == 0 && to_block == 0 && air_open {
+                                    ensure_saved!(ts);
+                                    glow_cells_mut!(ts)[ta] = best_next_i8;
+                                    if best_next > 1 {
+                                        scratch.inc_buckets[best_next as usize].push(((ts as u64) << 12) | (ta as u64));
+                                    }
+                                } else {
+                                    let target = &self.lit[to_block as usize];
+                                    let next = lvl as i32 - (target.light_block as i32).max(1);
+                                    if next > cur_to as i32 && !Self::closed(pack, &source, target, $dir) {
+                                        ensure_saved!(ts);
+                                        glow_cells_mut!(ts)[ta] = next as i8;
+                                        if next > 1 {
+                                            scratch.inc_buckets[next as usize].push(((ts as u64) << 12) | (ta as u64));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }};
+                }
+
+                if strict {
+                    let (ts, ta) = if ly == 0 { ((from_slot as isize - sy_stride) as usize, at + (15 << 8)) } else { (from_slot, at - 256) };
+                    step_inc!(0, ts, ta);
+                    let (ts, ta) = if ly == 15 { ((from_slot as isize + sy_stride) as usize, at - (15 << 8)) } else { (from_slot, at + 256) };
+                    step_inc!(1, ts, ta);
+                    let (ts, ta) = if lz == 0 { ((from_slot as isize - sz_stride) as usize, at + (15 << 4)) } else { (from_slot, at - 16) };
+                    step_inc!(2, ts, ta);
+                    let (ts, ta) = if lz == 15 { ((from_slot as isize + sz_stride) as usize, at - (15 << 4)) } else { (from_slot, at + 16) };
+                    step_inc!(3, ts, ta);
+                    let (ts, ta) = if lx == 0 { ((from_slot as isize - sx_stride) as usize, at + 15) } else { (from_slot, at - 1) };
+                    step_inc!(4, ts, ta);
+                    let (ts, ta) = if lx == 15 { ((from_slot as isize + sx_stride) as usize, at - 15) } else { (from_slot, at + 1) };
+                    step_inc!(5, ts, ta);
+                } else {
+                    let (sx, sy, sz) = slot_to_sec(from_slot);
+                    let x = (sx << 4) + lx as i32;
+                    let y = (sy << 4) + ly as i32;
+                    let z = (sz << 4) + lz as i32;
+                    if y > min_y {
+                        let (ts, ta) = if ly == 0 { ((from_slot as isize - sy_stride) as usize, at + (15 << 8)) } else { (from_slot, at - 256) };
+                        step_inc!(0, ts, ta);
+                    }
+                    if y < max_y {
+                        let (ts, ta) = if ly == 15 { ((from_slot as isize + sy_stride) as usize, at - (15 << 8)) } else { (from_slot, at + 256) };
+                        step_inc!(1, ts, ta);
+                    }
+                    if z > min_z {
+                        let (ts, ta) = if lz == 0 { ((from_slot as isize - sz_stride) as usize, at + (15 << 4)) } else { (from_slot, at - 16) };
+                        step_inc!(2, ts, ta);
+                    }
+                    if z < max_z {
+                        let (ts, ta) = if lz == 15 { ((from_slot as isize + sz_stride) as usize, at - (15 << 4)) } else { (from_slot, at + 16) };
+                        step_inc!(3, ts, ta);
+                    }
+                    if x > min_x {
+                        let (ts, ta) = if lx == 0 { ((from_slot as isize - sx_stride) as usize, at + 15) } else { (from_slot, at - 1) };
+                        step_inc!(4, ts, ta);
+                    }
+                    if x < max_x {
+                        let (ts, ta) = if lx == 15 { ((from_slot as isize + sx_stride) as usize, at - 15) } else { (from_slot, at + 1) };
+                        step_inc!(5, ts, ta);
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Fused u64 diff + uniform compaction + [u16; 256] 1-cell
+        // bitwise dilation against only non-air neighbor sections.
+        let saved = std::mem::take(&mut scratch.saved);
+        for (slot, sx, sy, sz, old_glow) in saved {
+            let clip = self.clip(sx, sy, sz);
+            let full = clip.x.1 - clip.x.0 == 15
+                && clip.y.1 - clip.y.0 == 15
+                && clip.z.1 - clip.z.0 == 15;
+            let mut col_diff_bits = [0u16; 16];
+            let mut diff_rows = [0u16; 256];
+            let mut any_diff = false;
+            let mut compact_to: Option<i8> = None;
+
+            match (&old_glow, &self.sections[slot].glow) {
+                (Level::Cells(a), Level::Cells(b)) if full => {
+                    let first = b[0];
+                    let first_u64 = u64::from_ne_bytes([first as u8; 8]);
+                    let mut uniform = true;
+                    for yz in 0..256usize {
+                        let base = yz << 4;
+                        let a0 = u64::from_ne_bytes(std::array::from_fn(|k| a[base + k] as u8));
+                        let b0 = u64::from_ne_bytes(std::array::from_fn(|k| b[base + k] as u8));
+                        let a1 = u64::from_ne_bytes(std::array::from_fn(|k| a[base + 8 + k] as u8));
+                        let b1 = u64::from_ne_bytes(std::array::from_fn(|k| b[base + 8 + k] as u8));
+                        if ((b0 ^ first_u64) | (b1 ^ first_u64)) != 0 {
+                            uniform = false;
+                        }
+                        let d0 = a0 ^ b0;
+                        let d1 = a1 ^ b1;
+                        if (d0 | d1) != 0 {
+                            any_diff = true;
+                            let mut row_mask = 0u16;
+                            if d0 != 0 {
+                                for lx in 0..8 {
+                                    if a[base + lx] != b[base + lx] {
+                                        row_mask |= 1u16 << lx;
+                                    }
+                                }
+                            }
+                            if d1 != 0 {
+                                for lx in 8..16 {
+                                    if a[base + lx] != b[base + lx] {
+                                        row_mask |= 1u16 << lx;
+                                    }
+                                }
+                            }
+                            diff_rows[yz] = row_mask;
+                            col_diff_bits[yz & 15] |= row_mask;
+                        }
+                    }
+                    if uniform {
+                        compact_to = Some(first);
+                    }
+                }
+                _ => {
+                    Self::compact_level(&mut self.sections[slot].glow, &clip);
+                    let new_glow = &self.sections[slot].glow;
+                    if !old_glow.same_as(new_glow) {
+                        for y in clip.y.0..=clip.y.1 {
+                            let ly = (y & 15) as usize;
+                            let y_off = ly << 8;
+                            for z in clip.z.0..=clip.z.1 {
+                                let lz = (z & 15) as usize;
+                                let row_off = y_off | (lz << 4);
+                                let mut row_mask = 0u16;
+                                for x in clip.x.0..=clip.x.1 {
+                                    let lx = (x & 15) as usize;
+                                    let at = row_off | lx;
+                                    if old_glow.get(at) != new_glow.get(at) {
+                                        row_mask |= 1u16 << lx;
+                                    }
+                                }
+                                if row_mask != 0 {
+                                    any_diff = true;
+                                    diff_rows[(ly << 4) | lz] = row_mask;
+                                    col_diff_bits[lz] |= row_mask;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(first) = compact_to {
+                let old_lvl = std::mem::replace(&mut self.sections[slot].glow, Level::Uniform(first));
+                if let Level::Cells(slab) = old_lvl {
+                    if scratch.slab_pool.len() < 128 {
+                        scratch.slab_pool.push(slab);
+                    }
+                }
+            }
+            if let Level::Cells(slab) = old_glow {
+                if scratch.slab_pool.len() < 128 {
+                    scratch.slab_pool.push(slab);
+                }
+            }
+            if !any_diff {
+                continue;
+            }
+
+            // Mask out columns owned by `skip_region` (they will be diffed once
+            // against pre-patch snapshots after `relight(Some(&region))`).
+            if let Some(reg) = skip_region {
+                let mut kept_any = false;
+                for lz in 0..16usize {
+                    let z = (sz << 4) + lz as i32;
+                    let mut bits = col_diff_bits[lz];
+                    let mut kept = 0u16;
+                    while bits != 0 {
+                        let lx = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let x = (sx << 4) + lx as i32;
+                        if !reg.contains(x, z) {
+                            kept |= 1u16 << lx;
+                            differing.insert((x, z));
+                        }
+                    }
+                    col_diff_bits[lz] = kept;
+                    if kept != 0 {
+                        kept_any = true;
+                    }
+                }
+                if !kept_any {
+                    continue;
+                }
+                for ly in 0..16usize {
+                    let base = ly << 4;
+                    for lz in 0..16usize {
+                        diff_rows[base | lz] &= col_diff_bits[lz];
+                    }
+                }
+            } else {
+                for (lz, &bits_ref) in col_diff_bits.iter().enumerate() {
+                    let mut bits = bits_ref;
+                    let z = (sz << 4) + lz as i32;
+                    while bits != 0 {
+                        let lx = bits.trailing_zeros() as i32;
+                        bits &= bits - 1;
+                        differing.insert(((sx << 4) + lx, z));
+                    }
+                }
+            }
+
+            if let Some((y_offset, ref mut sec_set)) = track_3d {
+                let mut y_or = [0u16; 16];
+                let mut z_lo = false;
+                let mut z_hi = false;
+                let mut x_lo = false;
+                let mut x_hi = false;
+                for ly in 0..16usize {
+                    let base = ly << 4;
+                    let mut acc = 0u16;
+                    for lz in 0..16usize {
+                        acc |= diff_rows[base | lz];
+                    }
+                    y_or[ly] = acc;
+                    z_lo |= diff_rows[base] != 0;
+                    z_hi |= diff_rows[base | 15] != 0;
+                    x_lo |= (acc & 1) != 0;
+                    x_hi |= (acc & 0x8000) != 0;
+                }
+                let y_lo = y_or[0] != 0;
+                let y_hi = y_or[15] != 0;
+
+                for dsx in -1i32..=1 {
+                    if (dsx == -1 && !x_lo) || (dsx == 1 && !x_hi) {
+                        continue;
+                    }
+                    let nsx = sx + dsx;
+                    for dsz in -1i32..=1 {
+                        if (dsz == -1 && !z_lo) || (dsz == 1 && !z_hi) {
+                            continue;
+                        }
+                        let nsz = sz + dsz;
+                        for dsy in -1i32..=1 {
+                            if (dsy == -1 && !y_lo) || (dsy == 1 && !y_hi) {
+                                continue;
+                            }
+                            let nsy = sy + dsy;
+                            if !self.has_section(nsx, nsy, nsz) {
+                                continue;
+                            }
+                            let Some(blocks) =
+                                self.sections[self.slot(nsx, nsy, nsz)].blocks.as_deref()
+                            else {
+                                continue;
+                            };
+
+                            // Precompute all distinct (tile, page_sec) buckets overlapping
+                            // Minecraft section `(nsx, nsy, nsz)` (at most 2x2x2 = 8,
+                            // typically 1). Skip the entire section if all are already marked.
+                            let bx_base = nsx << 4;
+                            let by_base = nsy << 4;
+                            let bz_base = nsz << 4;
+                            let tx0 = crate::mesh::cell(bx_base);
+                            let tx1 = crate::mesh::cell(bx_base + 15);
+                            let tz0 = crate::mesh::cell(bz_base);
+                            let tz1 = crate::mesh::cell(bz_base + 15);
+                            let psy0 = (by_base - y_offset).div_euclid(16);
+                            let psy1 = (by_base + 15 - y_offset).div_euclid(16);
+                            let nx_t = if tx0 == tx1 { 1 } else { 2 };
+                            let nz_t = if tz0 == tz1 { 1 } else { 2 };
+                            let ny_p = if psy0 == psy1 { 1 } else { 2 };
+                            let txs = [tx0, tx1];
+                            let tzs = [tz0, tz1];
+                            let psys = [psy0, psy1];
+
+                            let mut needed = 0u8;
+                            for ix in 0..nx_t {
+                                for iz in 0..nz_t {
+                                    for iy in 0..ny_p {
+                                        let key = ((txs[ix], tzs[iz]), [nsx, psys[iy], nsz]);
+                                        if !sec_set.contains(&key) {
+                                            needed |= 1u8 << ((ix << 2) | (iz << 1) | iy);
+                                        }
+                                    }
+                                }
+                            }
+                            if needed == 0 {
+                                continue;
+                            }
+
+                            let ny_range = match dsy {
+                                -1 => 15usize..=15usize,
+                                1 => 0usize..=0usize,
+                                _ => 0usize..=15usize,
+                            };
+                            let nz_range = match dsz {
+                                -1 => 15usize..=15usize,
+                                1 => 0usize..=0usize,
+                                _ => 0usize..=15usize,
+                            };
+                            let mut done = false;
+                            for ny in ny_range {
+                                let (ly0, ly1) = match dsy {
+                                    -1 => (0usize, 0usize),
+                                    1 => (15usize, 15usize),
+                                    _ => (ny.saturating_sub(1), (ny + 1).min(15)),
+                                };
+                                let mut y_mask_any = 0u16;
+                                for ly in ly0..=ly1 {
+                                    y_mask_any |= y_or[ly];
+                                }
+                                if y_mask_any == 0 {
+                                    continue;
+                                }
+                                let iy = if ny_p == 1 || (by_base + ny as i32 - y_offset).div_euclid(16) == psy0 {
+                                    0usize
+                                } else {
+                                    1usize
+                                };
+                                let ny_off = ny << 8;
+                                for nz in nz_range.clone() {
+                                    let (lz0, lz1) = match dsz {
+                                        -1 => (0usize, 0usize),
+                                        1 => (15usize, 15usize),
+                                        _ => (nz.saturating_sub(1), (nz + 1).min(15)),
+                                    };
+                                    let mut raw = 0u16;
+                                    for ly in ly0..=ly1 {
+                                        let lbase = ly << 4;
+                                        for lz in lz0..=lz1 {
+                                            raw |= diff_rows[lbase | lz];
+                                        }
+                                    }
+                                    let mut mx = match dsx {
+                                        -1 => (raw & 1) << 15,
+                                        1 => raw >> 15,
+                                        _ => raw | (raw << 1) | (raw >> 1),
+                                    };
+                                    if mx == 0 {
+                                        continue;
+                                    }
+                                    let iz = if nz_t == 1 || crate::mesh::cell(bz_base + nz as i32) == tz0 {
+                                        0usize
+                                    } else {
+                                        1usize
+                                    };
+                                    let row_off = ny_off | (nz << 4);
+                                    while mx != 0 {
+                                        let nx = mx.trailing_zeros() as usize;
+                                        mx &= mx - 1;
+                                        if blocks[row_off | nx] != 0 {
+                                            let ix = if nx_t == 1 || crate::mesh::cell(bx_base + nx as i32) == tx0 {
+                                                0usize
+                                            } else {
+                                                1usize
+                                            };
+                                            let bit = 1u8 << ((ix << 2) | (iz << 1) | iy);
+                                            if needed & bit != 0 {
+                                                sec_set.insert((
+                                                    (txs[ix], tzs[iz]),
+                                                    [nsx, psys[iy], nsz],
+                                                ));
+                                                needed &= !bit;
+                                                if needed == 0 {
+                                                    done = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if done {
+                                        break;
+                                    }
+                                }
+                                if done {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.glow_scratch = scratch;
+    }
+
+    fn compact_level(level: &mut Level, clip: &Clip) {
+        if let Level::Cells(cells) = level {
+            let full = clip.x.1 - clip.x.0 == 15 && clip.y.1 - clip.y.0 == 15 && clip.z.1 - clip.z.0 == 15;
+            let first = cells[cell(clip.x.0, clip.y.0, clip.z.0)];
+            let same = if full {
+                cells.iter().all(|&v| v == first)
+            } else {
+                (clip.y.0..=clip.y.1)
+                    .all(|y| (clip.z.0..=clip.z.1).all(|z| (clip.x.0..=clip.x.1).all(|x| cells[cell(x, y, z)] == first)))
+            };
+            if same {
+                *level = Level::Uniform(first);
+            }
+        }
     }
 
     // Whether chunk column cx, cz is built and holds a block at a position
@@ -611,12 +1841,12 @@ impl World {
     // gives it: full sky light and no block light past the columns and
     // above the heights the volume held, and below them the light of its
     // column's lowest cell (see the top of this file).
-    fn resize(&mut self, bounds: [i32; 6]) {
+    fn resize(&mut self, bounds: [i32; 6]) -> Result<(), String> {
         let old = self.frame();
-        let frame = Frame::of(bounds);
+        let frame = Frame::try_of(bounds)?;
         self.bounds = bounds;
         if frame == old {
-            return;
+            return Ok(());
         }
         let old_max_y = old.min[1] + old.size[1] - 1;
         let floor: Vec<i8> = if frame.min[1] < old.min[1] {
@@ -710,6 +1940,8 @@ impl World {
             }
         }
         self.open = open;
+        self.refresh_strict_interior();
+        Ok(())
     }
 
     #[inline(always)]
@@ -752,6 +1984,20 @@ impl World {
         Clip { x: range(sx, self.min_x, self.size_x), y: range(sy, self.min_y, self.size_y), z: range(sz, self.min_z, self.size_z) }
     }
 
+    fn alloc_section_blocks(&mut self, slot: usize, sx: i32, sy: i32, sz: i32) {
+        self.sections[slot].blocks = Some(Box::new([0; 4096]));
+        for nx in sx - 1..=sx + 1 {
+            for ny in sy - 1..=sy + 1 {
+                for nz in sz - 1..=sz + 1 {
+                    if self.has_section(nx, ny, nz) {
+                        let near = self.slot(nx, ny, nz);
+                        self.sections[near].near = true;
+                    }
+                }
+            }
+        }
+    }
+
     // Sets a block inside the volume, giving its section blocks if it has none.
     fn set(&mut self, x: i32, y: i32, z: i32, value: u16) {
         let slot = self.slot(x >> 4, y >> 4, z >> 4);
@@ -759,20 +2005,14 @@ impl World {
             if value == 0 {
                 return;
             }
-            self.sections[slot].blocks = Some(Box::new([0; 4096]));
-            let [sx, sy, sz] = [x >> 4, y >> 4, z >> 4];
-            for nx in sx - 1..=sx + 1 {
-                for ny in sy - 1..=sy + 1 {
-                    for nz in sz - 1..=sz + 1 {
-                        if self.has_section(nx, ny, nz) {
-                            let near = self.slot(nx, ny, nz);
-                            self.sections[near].near = true;
-                        }
-                    }
-                }
-            }
+            self.alloc_section_blocks(slot, x >> 4, y >> 4, z >> 4);
         }
         self.sections[slot].blocks.as_mut().unwrap()[cell(x, y, z)] = value;
+    }
+
+    #[inline(always)]
+    pub fn has_blocks(&self, x: i32, y: i32, z: i32) -> bool {
+        self.inside(x, y, z) && self.section(x, y, z).blocks.is_some()
     }
 
     #[inline(always)]
@@ -816,6 +2056,260 @@ impl World {
         (self.palette[block as usize], section.sky.get(at) as i32, section.glow.get(at) as i32)
     }
 
+    // Reads the 3x3 axis-aligned plane centered at `f` along axes `(a1, a2)`
+    // with a single section lookup whenever all 9 cells share one section.
+    #[inline]
+    pub fn look_plane(&self, f: [i32; 3], a1: usize, a2: usize) -> Plane3x3 {
+        let min = [self.min_x, self.min_y, self.min_z];
+        let max_excl = [self.min_x + self.size_x, self.min_y + self.size_y, self.min_z + self.size_z];
+        let a3 = 3 - a1 - a2;
+        if f[a3] < min[a3] || f[a3] >= max_excl[a3] {
+            return Plane3x3::UniformAir(self.palette[0], 15, 0);
+        }
+        let l1 = f[a1] & 15;
+        let l2 = f[a2] & 15;
+        if l1 >= 1
+            && l1 <= 14
+            && l2 >= 1
+            && l2 <= 14
+            && f[a1] > min[a1]
+            && f[a1] + 1 < max_excl[a1]
+            && f[a2] > min[a2]
+            && f[a2] + 1 < max_excl[a2]
+        {
+            let section = self.section(f[0], f[1], f[2]);
+            if section.blocks.is_none() {
+                if let (Level::Uniform(s), Level::Uniform(g)) = (&section.sky, &section.glow) {
+                    return Plane3x3::UniformAir(self.palette[0], *s as i32, *g as i32);
+                }
+            }
+            const CELL_STRIDE: [isize; 3] = [1, 256, 16];
+            let base = cell(f[0], f[1], f[2]) as isize;
+            let s1 = CELL_STRIDE[a1];
+            let s2 = CELL_STRIDE[a2];
+            let mut out = [(self.palette[0], 15, 0); 9];
+            let blocks = section.blocks.as_deref();
+            for d1 in -1isize..=1 {
+                let row_base = base + d1 * s1;
+                let row_slot = ((d1 + 1) * 3) as usize;
+                for d2 in -1isize..=1 {
+                    let at = (row_base + d2 * s2) as usize;
+                    let block = blocks.map_or(0, |b| b[at]);
+                    out[row_slot + (d2 + 1) as usize] = (
+                        self.palette[block as usize],
+                        section.sky.get(at) as i32,
+                        section.glow.get(at) as i32,
+                    );
+                }
+            }
+            return Plane3x3::Cells(out);
+        }
+        let mut out = [(self.palette[0], 15, 0); 9];
+        for d1 in -1i32..=1 {
+            let row_slot = ((d1 + 1) * 3) as usize;
+            for d2 in -1i32..=1 {
+                let mut p = f;
+                p[a1] += d1;
+                p[a2] += d2;
+                out[row_slot + (d2 + 1) as usize] = self.look(p);
+            }
+        }
+        Plane3x3::Cells(out)
+    }
+
+    // Copies an exact 18x18x18 `(sky, block)` light halo around `[ox..ox+16,
+    // oy..oy+16, oz..oz+16]` (cells `[origin - 1 ..= origin + 16]`, indexed by
+    // `(hy * 18 + hz) * 18 + hx`) using direct section slice copies.
+    pub fn fill_light_halo(&self, origin: [i32; 3], sky: &mut [u8; 5832], block: &mut [u8; 5832]) {
+        sky.fill(15);
+        block.fill(0);
+        let h_min = [origin[0] - 1, origin[1] - 1, origin[2] - 1];
+        let h_max = [origin[0] + 16, origin[1] + 16, origin[2] + 16];
+        let v_min = [self.min_x, self.min_y, self.min_z];
+        let v_max = [
+            self.min_x + self.size_x - 1,
+            self.min_y + self.size_y - 1,
+            self.min_z + self.size_z - 1,
+        ];
+        let x0 = h_min[0].max(v_min[0]);
+        let x1 = h_max[0].min(v_max[0]);
+        let y0 = h_min[1].max(v_min[1]);
+        let y1 = h_max[1].min(v_max[1]);
+        let z0 = h_min[2].max(v_min[2]);
+        let z1 = h_max[2].min(v_max[2]);
+        if x0 > x1 || y0 > y1 || z0 > z1 {
+            return;
+        }
+        for sx in (x0 >> 4)..=(x1 >> 4) {
+            let cx0 = x0.max(sx << 4);
+            let cx1 = x1.min((sx << 4) + 15);
+            let lx0 = (cx0 & 15) as usize;
+            let len_x = (cx1 - cx0 + 1) as usize;
+            let hx0 = (cx0 - h_min[0]) as usize;
+            for sz in (z0 >> 4)..=(z1 >> 4) {
+                let cz0 = z0.max(sz << 4);
+                let cz1 = z1.min((sz << 4) + 15);
+                let lz0 = (cz0 & 15) as usize;
+                let lz1 = (cz1 & 15) as usize;
+                let hz0 = (cz0 - h_min[2]) as usize;
+                for sy in (y0 >> 4)..=(y1 >> 4) {
+                    let cy0 = y0.max(sy << 4);
+                    let cy1 = y1.min((sy << 4) + 15);
+                    let ly0 = (cy0 & 15) as usize;
+                    let ly1 = (cy1 & 15) as usize;
+                    let hy0 = (cy0 - h_min[1]) as usize;
+                    let sec = &self.sections[self.slot(sx, sy, sz)];
+                    match &sec.sky {
+                        Level::Uniform(15) => {}
+                        Level::Uniform(v) => {
+                            let val = *v as u8;
+                            for (dy, _) in (ly0..=ly1).enumerate() {
+                                let y_dst = (hy0 + dy) * 324;
+                                for (dz, _) in (lz0..=lz1).enumerate() {
+                                    let dst = y_dst + (hz0 + dz) * 18 + hx0;
+                                    sky[dst..dst + len_x].fill(val);
+                                }
+                            }
+                        }
+                        Level::Columns(map) => {
+                            for (dy, _) in (ly0..=ly1).enumerate() {
+                                let y_dst = (hy0 + dy) * 324;
+                                for (dz, lz) in (lz0..=lz1).enumerate() {
+                                    let src = (lz << 4) | lx0;
+                                    let dst = y_dst + (hz0 + dz) * 18 + hx0;
+                                    for i in 0..len_x {
+                                        sky[dst + i] = map[src + i] as u8;
+                                    }
+                                }
+                            }
+                        }
+                        Level::Cells(cells) => {
+                            for (dy, ly) in (ly0..=ly1).enumerate() {
+                                let y_dst = (hy0 + dy) * 324;
+                                let y_src = ly << 8;
+                                for (dz, lz) in (lz0..=lz1).enumerate() {
+                                    let src = y_src | (lz << 4) | lx0;
+                                    let dst = y_dst + (hz0 + dz) * 18 + hx0;
+                                    for i in 0..len_x {
+                                        sky[dst + i] = cells[src + i] as u8;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    match &sec.glow {
+                        Level::Uniform(0) => {}
+                        Level::Uniform(v) => {
+                            let val = *v as u8;
+                            for (dy, _) in (ly0..=ly1).enumerate() {
+                                let y_dst = (hy0 + dy) * 324;
+                                for (dz, _) in (lz0..=lz1).enumerate() {
+                                    let dst = y_dst + (hz0 + dz) * 18 + hx0;
+                                    block[dst..dst + len_x].fill(val);
+                                }
+                            }
+                        }
+                        Level::Columns(map) => {
+                            for (dy, _) in (ly0..=ly1).enumerate() {
+                                let y_dst = (hy0 + dy) * 324;
+                                for (dz, lz) in (lz0..=lz1).enumerate() {
+                                    let src = (lz << 4) | lx0;
+                                    let dst = y_dst + (hz0 + dz) * 18 + hx0;
+                                    for i in 0..len_x {
+                                        block[dst + i] = map[src + i] as u8;
+                                    }
+                                }
+                            }
+                        }
+                        Level::Cells(cells) => {
+                            for (dy, ly) in (ly0..=ly1).enumerate() {
+                                let y_dst = (hy0 + dy) * 324;
+                                let y_src = ly << 8;
+                                for (dz, lz) in (lz0..=lz1).enumerate() {
+                                    let src = y_src | (lz << 4) | lx0;
+                                    let dst = y_dst + (hz0 + dz) * 18 + hx0;
+                                    for i in 0..len_x {
+                                        block[dst + i] = cells[src + i] as u8;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Copies an exact 18x18x18 `(state, sky, block)` halo around `[ox..ox+16,
+    // oy..oy+16, oz..oz+16]` (cells `[origin - 1 ..= origin + 16]`, indexed by
+    // `(hy * 18 + hz) * 18 + hx`).
+    pub fn fill_halo(
+        &self,
+        origin: [i32; 3],
+        states: &mut [u32; 5832],
+        sky: &mut [u8; 5832],
+        block: &mut [u8; 5832],
+    ) {
+        self.fill_light_halo(origin, sky, block);
+        states.fill(self.palette[0]);
+        let h_min = [origin[0] - 1, origin[1] - 1, origin[2] - 1];
+        let h_max = [origin[0] + 16, origin[1] + 16, origin[2] + 16];
+        let v_min = [self.min_x, self.min_y, self.min_z];
+        let v_max = [
+            self.min_x + self.size_x - 1,
+            self.min_y + self.size_y - 1,
+            self.min_z + self.size_z - 1,
+        ];
+        let x0 = h_min[0].max(v_min[0]);
+        let x1 = h_max[0].min(v_max[0]);
+        let y0 = h_min[1].max(v_min[1]);
+        let y1 = h_max[1].min(v_max[1]);
+        let z0 = h_min[2].max(v_min[2]);
+        let z1 = h_max[2].min(v_max[2]);
+        if x0 > x1 || y0 > y1 || z0 > z1 {
+            return;
+        }
+        let palette = &self.palette;
+        for sx in (x0 >> 4)..=(x1 >> 4) {
+            let cx0 = x0.max(sx << 4);
+            let cx1 = x1.min((sx << 4) + 15);
+            let lx0 = (cx0 & 15) as usize;
+            let len_x = (cx1 - cx0 + 1) as usize;
+            let hx0 = (cx0 - h_min[0]) as usize;
+            for sz in (z0 >> 4)..=(z1 >> 4) {
+                let cz0 = z0.max(sz << 4);
+                let cz1 = z1.min((sz << 4) + 15);
+                let lz0 = (cz0 & 15) as usize;
+                let lz1 = (cz1 & 15) as usize;
+                let hz0 = (cz0 - h_min[2]) as usize;
+                for sy in (y0 >> 4)..=(y1 >> 4) {
+                    let Some(blocks) = self.sections[self.slot(sx, sy, sz)].blocks.as_deref() else {
+                        continue;
+                    };
+                    let cy0 = y0.max(sy << 4);
+                    let cy1 = y1.min((sy << 4) + 15);
+                    let ly0 = (cy0 & 15) as usize;
+                    let ly1 = (cy1 & 15) as usize;
+                    let hy0 = (cy0 - h_min[1]) as usize;
+                    for (dy, ly) in (ly0..=ly1).enumerate() {
+                        let y_dst = (hy0 + dy) * 324;
+                        let y_src = ly << 8;
+                        for (dz, lz) in (lz0..=lz1).enumerate() {
+                            let src = y_src | (lz << 4) | lx0;
+                            let dst = y_dst + (hz0 + dz) * 18 + hx0;
+                            for i in 0..len_x {
+                                let p = blocks[src + i];
+                                if p != 0 {
+                                    states[dst + i] = palette[p as usize];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // The (sky, block) light the world holds at a position: open sky
     // outside the lit volume.
     #[inline(always)]
@@ -839,10 +2333,52 @@ impl World {
     }
 
     fn column_spans(&self, cx: i32, cz: i32) -> [(i32, i32); 256] {
-        let mut spans = [(0, 0); 256];
-        for (column, span) in spans.iter_mut().enumerate() {
-            let column = column as i32;
-            *span = self.column_span((cx << 4) | (column & 15), (cz << 4) | (column >> 4));
+        let (x0, z0) = (cx << 4, cz << 4);
+        let mut spans = [(-65 | 7, -64); 256];
+        let full_inside = x0 >= self.min_x
+            && x0 + 15 < self.min_x + self.size_x
+            && z0 >= self.min_z
+            && z0 + 15 < self.min_z + self.size_z;
+        if !full_inside {
+            for (column, span) in spans.iter_mut().enumerate() {
+                let column = column as i32;
+                *span = self.column_span(x0 | (column & 15), z0 | (column >> 4));
+            }
+            return spans;
+        }
+        let first = self.slot(cx, self.section_min[1], cz);
+        let height = self.section_size[1] as usize;
+        let mut top = [i32::MIN; 256];
+        let mut bottom = [i32::MAX; 256];
+        for n in 0..height {
+            let Some(blocks) = self.sections[first + n].blocks.as_deref() else {
+                continue;
+            };
+            let sy_base = (self.section_min[1] + n as i32) << 4;
+            for ly in 0..16 {
+                let y = sy_base + ly as i32;
+                let layer = &blocks[ly * 256..(ly + 1) * 256];
+                for (ci, chunk) in layer.chunks_exact(4).enumerate() {
+                    if (chunk[0] | chunk[1] | chunk[2] | chunk[3]) == 0 {
+                        continue;
+                    }
+                    let base = ci * 4;
+                    for j in 0..4 {
+                        if chunk[j] != 0 {
+                            let xz = base + j;
+                            if bottom[xz] == i32::MAX {
+                                bottom[xz] = y;
+                            }
+                            top[xz] = y;
+                        }
+                    }
+                }
+            }
+        }
+        for xz in 0..256 {
+            if top[xz] != i32::MIN {
+                spans[xz] = (top[xz] | 7, bottom[xz] & !7);
+            }
         }
         spans
     }
@@ -879,25 +2415,40 @@ impl World {
     // face between them.
     fn sky_stop(&self, pack: &Pack, x: i32, z: i32) -> i32 {
         let air = self.lit[0];
+        let air_open = !pack.occludes[0];
         let mut above = air;
+        let mut above_is_air = true;
+        let col_base = self.slot(x >> 4, self.section_min[1], z >> 4);
+        let xz = (((z & 15) << 4) | (x & 15)) as usize;
         let mut y = self.min_y + self.size_y - 1;
         while y >= self.min_y {
-            match &self.section(x, y, z).blocks {
+            let sy_idx = ((y >> 4) - self.section_min[1]) as usize;
+            match &self.sections[col_base + sy_idx].blocks {
                 None => {
-                    if Self::closed(pack, &above, &air, 0) {
+                    if !above_is_air && Self::closed(pack, &above, &air, 0) {
+                        return y + 1;
+                    }
+                    if above_is_air && !air_open {
                         return y + 1;
                     }
                     above = air;
+                    above_is_air = true;
                     y = ((y >> 4) << 4) - 1;
                 }
                 Some(blocks) => {
                     let floor = ((y >> 4) << 4).max(self.min_y);
                     while y >= floor {
-                        let block = self.lit[blocks[cell(x, y, z)] as usize];
+                        let b = blocks[((y & 15) as usize) << 8 | xz];
+                        if b == 0 && above_is_air && air_open {
+                            y -= 1;
+                            continue;
+                        }
+                        let block = self.lit[b as usize];
                         if block.light_block != 0 || Self::closed(pack, &above, &block, 0) {
                             return y + 1;
                         }
                         above = block;
+                        above_is_air = b == 0;
                         y -= 1;
                     }
                 }
@@ -907,16 +2458,13 @@ impl World {
     }
 
     // The chunk columns (section x, z) holding a column `region` marks, sorted.
-    fn region_chunks(&self, region: &[bool]) -> Vec<(i32, i32)> {
+    fn region_chunks(&self, region: &Region) -> Vec<(i32, i32)> {
         let mut chunks = HashSet::new();
-        for (column, &marked) in region.iter().enumerate() {
-            if marked {
-                let (x, z) = (self.min_x + column as i32 % self.size_x, self.min_z + column as i32 / self.size_x);
-                chunks.insert((x >> 4, z >> 4));
-            }
+        for &(x, z) in &region.marked {
+            chunks.insert((x >> 4, z >> 4));
         }
         let mut chunks: Vec<(i32, i32)> = chunks.into_iter().collect();
-        chunks.sort();
+        chunks.sort_unstable();
         chunks
     }
 
@@ -925,24 +2473,23 @@ impl World {
     // is open to the sky at their height. No block is within 16 of them, so
     // which columns within 15 are open is the same at every height of a run
     // of such sections, as is the light.
-    fn far_light(&mut self, cx: i32, cz: i32) {
-        let height = self.section_size[1];
+    fn far_light_column(&self, cx: i32, cz: i32, col_sections: &mut [Section]) {
+        let height = col_sections.len() as i32;
         let mut n = height - 1;
         while n >= 0 {
-            if self.sections[self.slot(cx, self.section_min[1] + n, cz)].near {
+            if col_sections[n as usize].near {
                 n -= 1;
                 continue;
             }
             let top = n;
-            while n >= 0 && !self.sections[self.slot(cx, self.section_min[1] + n, cz)].near {
+            while n >= 0 && !col_sections[n as usize].near {
                 n -= 1;
             }
             let y = ((self.section_min[1] + n + 1) << 4).max(self.min_y);
             let level = self.far_level(cx, cz, y);
             for m in n + 1..=top {
-                let slot = self.slot(cx, self.section_min[1] + m, cz);
-                self.sections[slot].sky = level.clone();
-                self.sections[slot].glow = Level::Uniform(0);
+                col_sections[m as usize].sky = level.clone();
+                col_sections[m as usize].glow = Level::Uniform(0);
             }
         }
     }
@@ -988,225 +2535,592 @@ impl World {
             }
         }
         let mut map = [0i8; 256];
-        let mut values = HashSet::new();
+        let mut single: Option<i8> = None;
+        let mut uniform = true;
         for z in 0..16 {
             for x in 0..16 {
                 let value = 15 - (d[z + 16][x + 16] as i8).min(15);
                 map[z << 4 | x] = value;
                 if self.footprint(x0 + x as i32, z0 + z as i32) {
-                    values.insert(value);
+                    match single {
+                        None => single = Some(value),
+                        Some(first) if first != value => uniform = false,
+                        _ => {}
+                    }
                 }
             }
         }
-        if values.len() == 1 {
-            Level::Uniform(*values.iter().next().unwrap())
-        } else {
-            Level::Columns(Arc::new(map))
-        }
-    }
-
-    // Computes the light of the columns `region` marks (one flag per column,
-    // z-major), all heights, from their blocks, taking the light of the
-    // unmarked columns beside them as it stands. With every column marked
-    // this is the whole volume's light.
-    fn relight(&mut self, pack: &Pack, region: &[bool]) {
-        let chunks = self.region_chunks(region);
-        let max_y = self.min_y + self.size_y - 1;
-        let (bottom, height) = (self.section_min[1], self.section_size[1]);
-        for (column, &marked) in region.iter().enumerate() {
-            if marked {
-                let (x, z) = (self.min_x + column as i32 % self.size_x, self.min_z + column as i32 / self.size_x);
-                self.open[column] = self.sky_stop(pack, x, z);
+        if uniform {
+            if let Some(value) = single {
+                return Level::Uniform(value);
             }
         }
-        for &(cx, cz) in &chunks {
-            self.far_light(cx, cz);
+        Level::Columns(Arc::new(map))
+    }
+
+    // Computes the light of the columns `region` marks (`None` marks every
+    // column of the volume), all heights, from their blocks, taking the light
+    // of the unmarked columns beside them as it stands.
+    fn relight(&mut self, pack: &Pack, region: Option<&Region>) {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        let chunks = match region {
+            Some(region) => self.region_chunks(region),
+            None => {
+                let mut chunks = Vec::with_capacity((self.section_size[0] * self.section_size[2]) as usize);
+                for sx in self.section_min[0]..self.section_min[0] + self.section_size[0] {
+                    for sz in self.section_min[2]..self.section_min[2] + self.section_size[2] {
+                        chunks.push((sx, sz));
+                    }
+                }
+                chunks
+            }
+        };
+        let max_y = self.min_y + self.size_y - 1;
+        let (bottom, height) = (self.section_min[1], self.section_size[1]);
+        let height_u = height as usize;
+        match region {
+            Some(region) => {
+                for &(x, z) in &region.marked {
+                    let column = self.column(x, z);
+                    self.open[column] = self.sky_stop(pack, x, z);
+                }
+            }
+            None => {
+                let sx = self.size_x as usize;
+                let sz = self.size_z as usize;
+                if sx * sz >= 4096 && threads > 1 {
+                    let mut open = std::mem::take(&mut self.open);
+                    let rows_per = sz.div_ceil(threads);
+                    std::thread::scope(|s| {
+                        let world_ref = &*self;
+                        for (ti, chunk) in open.chunks_mut(rows_per * sx).enumerate() {
+                            let z_start = world_ref.min_z + (ti * rows_per) as i32;
+                            s.spawn(move || {
+                                for (rz, row) in chunk.chunks_exact_mut(sx).enumerate() {
+                                    let z = z_start + rz as i32;
+                                    for (rx, dst) in row.iter_mut().enumerate() {
+                                        *dst = world_ref.sky_stop(pack, world_ref.min_x + rx as i32, z);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    self.open = open;
+        self.refresh_strict_interior();
+                } else {
+                    let mut column = 0;
+                    for z in self.min_z..self.min_z + self.size_z {
+                        for x in self.min_x..self.min_x + self.size_x {
+                            self.open[column] = self.sky_stop(pack, x, z);
+                            column += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Compute far-section sky/glow light and reset near-section cells.
+        // For full-world relights, each chunk column owns a contiguous slice of
+        // `height_u` sections in `self.sections`, so both phases run in parallel.
+        if region.is_none() && chunks.len() >= 32 && threads > 1 {
+            let mut sections = std::mem::take(&mut self.sections);
+            let cols_per = chunks.len().div_ceil(threads);
+            let smin_x = self.section_min[0];
+            let smin_z = self.section_min[2];
+            let ssize_z = self.section_size[2] as usize;
+            std::thread::scope(|s| {
+                let world_ref = &*self;
+                for (ti, sec_chunk) in sections.chunks_mut(cols_per * height_u).enumerate() {
+                    let first_col = ti * cols_per;
+                    s.spawn(move || {
+                        for (local_col, col_secs) in sec_chunk.chunks_exact_mut(height_u).enumerate() {
+                            let col_idx = first_col + local_col;
+                            let cx = smin_x + (col_idx / ssize_z) as i32;
+                            let cz = smin_z + (col_idx % ssize_z) as i32;
+                            world_ref.far_light_column(cx, cz, col_secs);
+                            for (n, section) in col_secs.iter_mut().enumerate() {
+                                if !section.near {
+                                    continue;
+                                }
+                                let sy = bottom + n as i32;
+                                let clip = world_ref.clip(cx, sy, cz);
+                                let needs_sky = !section.sky.is(15)
+                                    || (clip.z.0..=clip.z.1).any(|z| {
+                                        (clip.x.0..=clip.x.1).any(|x| world_ref.open[world_ref.column(x, z)] > clip.y.0)
+                                    });
+                                if needs_sky {
+                                    let sky = section.sky.cells();
+                                    for z in clip.z.0..=clip.z.1 {
+                                        for x in clip.x.0..=clip.x.1 {
+                                            let open = world_ref.open[world_ref.column(x, z)];
+                                            let xz = (((z & 15) << 4) | (x & 15)) as usize;
+                                            for y in clip.y.0..=clip.y.1 {
+                                                sky[((y & 15) as usize) << 8 | xz] = if y >= open { 15 } else { 0 };
+                                            }
+                                        }
+                                    }
+                                }
+                                if !section.glow.is(0) {
+                                    section.glow = Level::Uniform(0);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            self.sections = sections;
+        } else {
+            let mut sections = std::mem::take(&mut self.sections);
+            for &(cx, cz) in &chunks {
+                let first = self.slot(cx, bottom, cz);
+                self.far_light_column(cx, cz, &mut sections[first..first + height_u]);
+            }
+            self.sections = sections;
+            for &(cx, cz) in &chunks {
+                let first = self.slot(cx, bottom, cz);
+                for n in 0..height_u {
+                    let slot = first + n;
+                    if !self.sections[slot].near {
+                        continue;
+                    }
+                    let sy = bottom + n as i32;
+                    let clip = self.clip(cx, sy, cz);
+                    match region {
+                        None => {
+                            let needs_sky = !self.sections[slot].sky.is(15)
+                                || (clip.z.0..=clip.z.1).any(|z| {
+                                    (clip.x.0..=clip.x.1).any(|x| self.open[self.column(x, z)] > clip.y.0)
+                                });
+                            if needs_sky {
+                                let open_slice = &self.open;
+                                let (min_x, min_z, size_x) = (self.min_x, self.min_z, self.size_x);
+                                let sky = self.sections[slot].sky.cells();
+                                for z in clip.z.0..=clip.z.1 {
+                                    for x in clip.x.0..=clip.x.1 {
+                                        let open = open_slice[((z - min_z) * size_x + (x - min_x)) as usize];
+                                        let xz = (((z & 15) << 4) | (x & 15)) as usize;
+                                        for y in clip.y.0..=clip.y.1 {
+                                            sky[((y & 15) as usize) << 8 | xz] = if y >= open { 15 } else { 0 };
+                                        }
+                                    }
+                                }
+                            }
+                            if !self.sections[slot].glow.is(0) {
+                                self.sections[slot].glow = Level::Uniform(0);
+                            }
+                        }
+                        Some(reg) => {
+                            let mut any_below_open = false;
+                            if self.sections[slot].sky.is(15) {
+                                'scan: for z in clip.z.0..=clip.z.1 {
+                                    for x in clip.x.0..=clip.x.1 {
+                                        if reg.contains(x, z) && self.open[self.column(x, z)] > clip.y.0 {
+                                            any_below_open = true;
+                                            break 'scan;
+                                        }
+                                    }
+                                }
+                            } else {
+                                any_below_open = true;
+                            }
+                            if any_below_open {
+                                let open_slice = &self.open;
+                                let (min_x, min_z, size_x) = (self.min_x, self.min_z, self.size_x);
+                                let sky = self.sections[slot].sky.cells();
+                                for z in clip.z.0..=clip.z.1 {
+                                    for x in clip.x.0..=clip.x.1 {
+                                        if reg.contains(x, z) {
+                                            let open = open_slice[((z - min_z) * size_x + (x - min_x)) as usize];
+                                            let xz = (((z & 15) << 4) | (x & 15)) as usize;
+                                            for y in clip.y.0..=clip.y.1 {
+                                                sky[((y & 15) as usize) << 8 | xz] = if y >= open { 15 } else { 0 };
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !self.sections[slot].glow.is(0) {
+                                let glow = self.sections[slot].glow.cells();
+                                for z in clip.z.0..=clip.z.1 {
+                                    for x in clip.x.0..=clip.x.1 {
+                                        if reg.contains(x, z) {
+                                            let xz = (((z & 15) << 4) | (x & 15)) as usize;
+                                            for y in clip.y.0..=clip.y.1 {
+                                                glow[((y & 15) as usize) << 8 | xz] = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // The near sections' cells in marked columns start over: sky light
-        // 15 where it comes straight down, else zero; no block light.
         let near: Vec<(i32, i32, i32)> = chunks
             .iter()
             .flat_map(|&(cx, cz)| (0..height).map(move |n| (cx, bottom + n, cz)))
             .filter(|&(sx, sy, sz)| self.sections[self.slot(sx, sy, sz)].near)
             .collect();
-        for &(sx, sy, sz) in &near {
-            let clip = self.clip(sx, sy, sz);
-            let slot = self.slot(sx, sy, sz);
-            let marked: Vec<(i32, i32, i32)> = (clip.z.0..=clip.z.1)
-                .flat_map(|z| (clip.x.0..=clip.x.1).map(move |x| (x, z)))
-                .filter_map(|(x, z)| {
-                    let column = self.column(x, z);
-                    region[column].then(|| (x, z, self.open[column]))
-                })
-                .collect();
-            let section = &mut self.sections[slot];
-            if !section.sky.is(15) || marked.iter().any(|&(_, _, open)| open > clip.y.0) {
-                let sky = section.sky.cells();
-                for &(x, z, open) in &marked {
-                    for y in clip.y.0..=clip.y.1 {
-                        sky[cell(x, y, z)] = if y >= open { 15 } else { 0 };
-                    }
-                }
-            }
-            if !section.glow.is(0) {
-                let glow = section.glow.cells();
-                for &(x, z, _) in &marked {
-                    for y in clip.y.0..=clip.y.1 {
-                        glow[cell(x, y, z)] = 0;
-                    }
-                }
-            }
-        }
 
-        // Sky light: the cells next to one that takes light (in a marked
-        // column, a near section and below where sky light comes straight
-        // down) and that do not take it themselves give theirs.
-        let mut queue = VecDeque::new();
+        // Sky light: seed every giver adjacent to a shadowed cell first, then
+        // run a single Dial's-algorithm pass from level 15 down to 2 so every
+        // shadowed cell is settled at most once.
+        let mut buckets: [Vec<[i32; 3]>; 16] = std::array::from_fn(|_| Vec::new());
+        let is_marked = |x: i32, z: i32| region.is_none_or(|r| r.contains(x, z));
         for &(sx, sy, sz) in &near {
             let clip = self.clip(sx, sy, sz);
             for z in clip.z.0..=clip.z.1 {
                 for x in clip.x.0..=clip.x.1 {
-                    let column = self.column(x, z);
-                    let open = self.open[column];
-                    if !region[column] || open <= clip.y.0 {
+                    if !is_marked(x, z) {
+                        continue;
+                    }
+                    let open = self.open[self.column(x, z)];
+                    if open <= clip.y.0 {
                         continue;
                     }
                     let (low, high) = (clip.y.0, clip.y.1.min(open - 1));
                     if high == open - 1 {
                         if open <= max_y {
-                            queue.push_back([x, open, z]);
+                            buckets[15].push([x, open, z]);
                         }
                     } else if !self.section(x, high + 1, z).near {
-                        queue.push_back([x, high + 1, z]);
+                        let lvl = self.section(x, high + 1, z).sky.get(cell(x, high + 1, z));
+                        if lvl > 1 {
+                            buckets[lvl as usize].push([x, high + 1, z]);
+                        }
                     }
                     if low > self.min_y && !self.section(x, low - 1, z).near {
-                        queue.push_back([x, low - 1, z]);
+                        let lvl = self.section(x, low - 1, z).sky.get(cell(x, low - 1, z));
+                        if lvl > 1 {
+                            buckets[lvl as usize].push([x, low - 1, z]);
+                        }
                     }
                     for [dx, dz] in SIDES {
                         let (nx, nz) = (x + dx, z + dz);
                         if !self.footprint(nx, nz) {
                             continue;
                         }
-                        let beside = self.column(nx, nz);
-                        let from = if region[beside] && self.section(nx, low, nz).near { low.max(self.open[beside]) } else { low };
-                        for y in from..=high {
-                            queue.push_back([nx, y, nz]);
+                        if is_marked(nx, nz) && self.section(nx, low, nz).near {
+                            let from = low.max(self.open[self.column(nx, nz)]);
+                            for y in from..=high {
+                                buckets[15].push([nx, y, nz]);
+                            }
+                        } else {
+                            let sec = self.section(nx, low, nz);
+                            let xz = (((nz & 15) << 4) | (nx & 15)) as usize;
+                            for y in low..=high {
+                                let lvl = sec.sky.get(((y & 15) as usize) << 8 | xz);
+                                if lvl > 1 {
+                                    buckets[lvl as usize].push([nx, y, nz]);
+                                }
+                            }
                         }
                     }
                 }
             }
-            // A section's givers spread before the next section's are found:
-            // light settles the same in any order, and the queue stays short.
-            self.spread(pack, &mut queue, true, region);
         }
+        self.spread(pack, &mut buckets, true, region);
 
         // Block light: every light source in a marked column, and the lit
         // cells of the unmarked columns beside a marked one.
-        for &(sx, sy, sz) in &near {
-            let slot = self.slot(sx, sy, sz);
-            let Some(blocks) = &self.sections[slot].blocks else {
-                continue;
-            };
-            let clip = self.clip(sx, sy, sz);
-            let mut sources = Vec::new();
-            for z in clip.z.0..=clip.z.1 {
-                for x in clip.x.0..=clip.x.1 {
-                    if !region[self.column(x, z)] {
-                        continue;
-                    }
-                    for y in clip.y.0..=clip.y.1 {
-                        let level = self.lit[blocks[cell(x, y, z)] as usize].emission;
-                        if level > 0 {
-                            sources.push(([x, y, z], level));
-                        }
-                    }
-                }
-            }
-            for (at, level) in sources {
-                self.sections[slot].glow.cells()[cell(at[0], at[1], at[2])] = level as i8;
-                queue.push_back(at);
-            }
-        }
-        for (column, &marked) in region.iter().enumerate() {
-            if !marked {
-                continue;
-            }
-            let (x, z) = (self.min_x + column as i32 % self.size_x, self.min_z + column as i32 / self.size_x);
-            for [dx, dz] in SIDES {
-                let (nx, nz) = (x + dx, z + dz);
-                if !self.footprint(nx, nz) || region[self.column(nx, nz)] {
+        let has_emitters = self.lit.iter().any(|l| l.emission > 0);
+        if has_emitters {
+            for &(sx, sy, sz) in &near {
+                let slot = self.slot(sx, sy, sz);
+                let Some(blocks) = self.sections[slot].blocks.as_deref() else {
                     continue;
-                }
-                for n in 0..height {
-                    let sy = self.section_min[1] + n;
-                    let glow = &self.sections[self.slot(nx >> 4, sy, nz >> 4)].glow;
-                    if glow.is(0) {
-                        continue;
-                    }
-                    let clip = self.clip(nx >> 4, sy, nz >> 4);
+                };
+                let clip = self.clip(sx, sy, sz);
+                let mut sources = Vec::new();
+                let full_x = clip.x.0 == (sx << 4) && clip.x.1 == (sx << 4) + 15;
+                if region.is_none() && full_x {
                     for y in clip.y.0..=clip.y.1 {
-                        if glow.get(cell(nx, y, nz)) > 0 {
-                            queue.push_back([nx, y, nz]);
+                        let y_off = ((y & 15) as usize) << 8;
+                        for z in clip.z.0..=clip.z.1 {
+                            let row_start = y_off | (((z & 15) as usize) << 4);
+                            let row = &blocks[row_start..row_start + 16];
+                            for (ci, chunk) in row.chunks_exact(4).enumerate() {
+                                if (chunk[0] | chunk[1] | chunk[2] | chunk[3]) == 0 {
+                                    continue;
+                                }
+                                let bx = (sx << 4) + (ci as i32 * 4);
+                                for j in 0..4 {
+                                    let b = chunk[j];
+                                    if b != 0 {
+                                        let level = self.lit[b as usize].emission;
+                                        if level > 0 {
+                                            sources.push(([bx + j as i32, y, z], level));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for y in clip.y.0..=clip.y.1 {
+                        for z in clip.z.0..=clip.z.1 {
+                            for x in clip.x.0..=clip.x.1 {
+                                if !is_marked(x, z) {
+                                    continue;
+                                }
+                                let b = blocks[cell(x, y, z)];
+                                if b != 0 {
+                                    let level = self.lit[b as usize].emission;
+                                    if level > 0 {
+                                        sources.push(([x, y, z], level));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !sources.is_empty() {
+                    let glow = self.sections[slot].glow.cells();
+                    for (at, level) in sources {
+                        glow[cell(at[0], at[1], at[2])] = level as i8;
+                        if level > 1 {
+                            buckets[level as usize].push(at);
                         }
                     }
                 }
             }
         }
-        self.spread(pack, &mut queue, false, region);
+        if let Some(region) = region {
+            for &(x, z) in &region.marked {
+                for [dx, dz] in SIDES {
+                    let (nx, nz) = (x + dx, z + dz);
+                    if !self.footprint(nx, nz) || region.contains(nx, nz) {
+                        continue;
+                    }
+                    let first = self.slot(nx >> 4, bottom, nz >> 4);
+                    let xz = (((nz & 15) << 4) | (nx & 15)) as usize;
+                    for n in 0..height {
+                        let sy = bottom + n;
+                        let glow = &self.sections[first + n as usize].glow;
+                        if glow.is(0) {
+                            continue;
+                        }
+                        let clip = self.clip(nx >> 4, sy, nz >> 4);
+                        for y in clip.y.0..=clip.y.1 {
+                            let lvl = glow.get(((y & 15) as usize) << 8 | xz);
+                            if lvl > 1 {
+                                buckets[lvl as usize].push([nx, y, nz]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if buckets.iter().any(|b| !b.is_empty()) {
+            self.spread(pack, &mut buckets, false, region);
+        }
 
         // Sections that came out the same everywhere keep one value.
-        for &(sx, sy, sz) in &near {
-            let clip = self.clip(sx, sy, sz);
-            let slot = self.slot(sx, sy, sz);
-            let section = &mut self.sections[slot];
-            for level in [&mut section.sky, &mut section.glow] {
-                if let Level::Cells(cells) = level {
-                    let first = cells[cell(clip.x.0, clip.y.0, clip.z.0)];
-                    let same = (clip.y.0..=clip.y.1).all(|y| (clip.z.0..=clip.z.1).all(|z| (clip.x.0..=clip.x.1).all(|x| cells[cell(x, y, z)] == first)));
-                    if same {
-                        *level = Level::Uniform(first);
-                    }
+        if region.is_none() && chunks.len() >= 32 && threads > 1 {
+            let mut sections = std::mem::take(&mut self.sections);
+            let cols_per = chunks.len().div_ceil(threads);
+            let smin_x = self.section_min[0];
+            let smin_z = self.section_min[2];
+            let ssize_z = self.section_size[2] as usize;
+            std::thread::scope(|s| {
+                let world_ref = &*self;
+                for (ti, sec_chunk) in sections.chunks_mut(cols_per * height_u).enumerate() {
+                    let first_col = ti * cols_per;
+                    s.spawn(move || {
+                        for (local_col, col_secs) in sec_chunk.chunks_exact_mut(height_u).enumerate() {
+                            let col_idx = first_col + local_col;
+                            let cx = smin_x + (col_idx / ssize_z) as i32;
+                            let cz = smin_z + (col_idx % ssize_z) as i32;
+                            for (n, section) in col_secs.iter_mut().enumerate() {
+                                if !section.near {
+                                    continue;
+                                }
+                                let clip = world_ref.clip(cx, bottom + n as i32, cz);
+                                Self::compact_section(section, &clip);
+                            }
+                        }
+                    });
+                }
+            });
+            self.sections = sections;
+        } else {
+            for &(sx, sy, sz) in &near {
+                let clip = self.clip(sx, sy, sz);
+                let slot = self.slot(sx, sy, sz);
+                Self::compact_section(&mut self.sections[slot], &clip);
+            }
+        }
+    }
+
+    fn compact_section(section: &mut Section, clip: &Clip) {
+        let full = clip.x.1 - clip.x.0 == 15 && clip.y.1 - clip.y.0 == 15 && clip.z.1 - clip.z.0 == 15;
+        for level in [&mut section.sky, &mut section.glow] {
+            if let Level::Cells(cells) = level {
+                let first = cells[cell(clip.x.0, clip.y.0, clip.z.0)];
+                let same = if full {
+                    cells.iter().all(|&v| v == first)
+                } else {
+                    (clip.y.0..=clip.y.1)
+                        .all(|y| (clip.z.0..=clip.z.1).all(|z| (clip.x.0..=clip.x.1).all(|x| cells[cell(x, y, z)] == first)))
+                };
+                if same {
+                    *level = Level::Uniform(first);
                 }
             }
         }
     }
 
-    // Spreads light from the queued cells into the cells that take it: in
-    // a marked column and a near section (and, for sky light, below where it
-    // comes straight down). Every other cell already holds its light.
-    fn spread(&mut self, pack: &Pack, queue: &mut VecDeque<[i32; 3]>, sky_light: bool, region: &[bool]) {
-        while let Some([x, y, z]) = queue.pop_front() {
-            let from = self.section(x, y, z);
-            let at = cell(x, y, z);
-            let current = if sky_light { from.sky.get(at) } else { from.glow.get(at) } as i32;
-            if current <= 1 {
-                continue;
-            }
-            let source = self.lit[from.blocks.as_ref().map_or(0, |blocks| blocks[at]) as usize];
-            for (direction, step) in STEPS.iter().enumerate() {
-                let (nx, ny, nz) = (x + step[0], y + step[1], z + step[2]);
-                if !self.inside(nx, ny, nz) {
+    // Spreads light from the bucketed cells (highest level first, Dial's
+    // algorithm) into the cells that take it: in a marked column and a near
+    // section (and, for sky light, below where it comes straight down). Every
+    // other cell already holds its light.
+    fn spread(&mut self, pack: &Pack, buckets: &mut [Vec<[i32; 3]>; 16], sky_light: bool, region: Option<&Region>) {
+        match (sky_light, region) {
+            (true, None) => self.spread_inner::<true, true>(pack, buckets, None),
+            (true, Some(r)) => self.spread_inner::<true, false>(pack, buckets, Some(r)),
+            (false, None) => self.spread_inner::<false, true>(pack, buckets, None),
+            (false, Some(r)) => self.spread_inner::<false, false>(pack, buckets, Some(r)),
+        }
+    }
+
+    fn spread_inner<const SKY: bool, const FULL: bool>(
+        &mut self,
+        pack: &Pack,
+        buckets: &mut [Vec<[i32; 3]>; 16],
+        region: Option<&Region>,
+    ) {
+        let min_x = self.min_x;
+        let min_y = self.min_y;
+        let min_z = self.min_z;
+        let max_x = min_x + self.size_x - 1;
+        let max_y = min_y + self.size_y - 1;
+        let max_z = min_z + self.size_z - 1;
+        let col_stride_z = self.size_x as usize;
+        let sy_stride = 1isize;
+        let sz_stride = self.section_size[1] as isize;
+        let sx_stride = (self.section_size[2] * self.section_size[1]) as isize;
+        let air_open = !pack.occludes[0];
+        let sections = &mut self.sections;
+        let lit = &self.lit;
+        let open = &self.open;
+        let smin_x = self.section_min[0];
+        let smin_y = self.section_min[1];
+        let smin_z = self.section_min[2];
+        let ssize_y = self.section_size[1];
+        let ssize_z = self.section_size[2];
+
+        for lvl in (2..16).rev() {
+            let lvl_i8 = lvl as i8;
+            let best_next_i8 = (lvl - 1) as i8;
+            let best_next = (lvl - 1) as i32;
+            while let Some([x, y, z]) = buckets[lvl].pop() {
+                let from_slot = (((x >> 4) - smin_x) * ssize_z + ((z >> 4) - smin_z)) * ssize_y + ((y >> 4) - smin_y);
+                let from_slot = from_slot as usize;
+                let lx = (x & 15) as usize;
+                let ly = (y & 15) as usize;
+                let lz = (z & 15) as usize;
+                let at = (ly << 8) | (lz << 4) | lx;
+                let from_sec = &sections[from_slot];
+                let current = if SKY { from_sec.sky.get(at) } else { from_sec.glow.get(at) };
+                if current != lvl_i8 {
                     continue;
                 }
-                let column = self.column(nx, nz);
-                if !region[column] || (sky_light && ny >= self.open[column]) {
-                    continue;
+                let from_block = from_sec.blocks.as_deref().map_or(0, |b| b[at]);
+                let source = lit[from_block as usize];
+                let from_col = ((z - min_z) * (max_x - min_x + 1) + (x - min_x)) as usize;
+
+                // Unrolled 6-neighbor propagation with stride-based section/cell updates.
+                macro_rules! step_dir {
+                    ($dir:expr, $nx:expr, $ny:expr, $nz:expr, $to_slot:expr, $to_at:expr, $to_col:expr) => {{
+                        if !FULL && !region.unwrap().contains($nx, $nz) {
+                            // outside marked patch region
+                        } else if SKY && $ny >= open[$to_col] {
+                            // already open to the sky
+                        } else {
+                            let sec = &mut sections[$to_slot];
+                            if sec.near {
+                                let cur_to = if SKY { sec.sky.get($to_at) } else { sec.glow.get($to_at) };
+                                if cur_to < best_next_i8 {
+                                    let to_block = sec.blocks.as_deref().map_or(0, |b| b[$to_at]);
+                                    if from_block == 0 && to_block == 0 && air_open {
+                                        let level = if SKY { &mut sec.sky } else { &mut sec.glow };
+                                        level.cells()[$to_at] = best_next_i8;
+                                        if best_next > 1 {
+                                            buckets[best_next as usize].push([$nx, $ny, $nz]);
+                                        }
+                                    } else {
+                                        let target = &lit[to_block as usize];
+                                        if !Self::closed(pack, &source, target, $dir) {
+                                            let next = lvl as i32 - (target.light_block as i32).max(1);
+                                            if next > cur_to as i32 {
+                                                let level = if SKY { &mut sec.sky } else { &mut sec.glow };
+                                                level.cells()[$to_at] = next as i8;
+                                                if next > 1 {
+                                                    buckets[next as usize].push([$nx, $ny, $nz]);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }};
                 }
-                let slot = self.slot(nx >> 4, ny >> 4, nz >> 4);
-                if !self.sections[slot].near {
-                    continue;
+
+                // 0: -Y
+                if y > min_y {
+                    let (ts, ta) = if ly == 0 {
+                        ((from_slot as isize - sy_stride) as usize, at + (15 << 8))
+                    } else {
+                        (from_slot, at - 256)
+                    };
+                    step_dir!(0, x, y - 1, z, ts, ta, from_col);
                 }
-                let to = cell(nx, ny, nz);
-                let target = self.lit[self.sections[slot].blocks.as_ref().map_or(0, |blocks| blocks[to]) as usize];
-                if Self::closed(pack, &source, &target, direction) {
-                    continue;
+                // 1: +Y
+                if y < max_y {
+                    let (ts, ta) = if ly == 15 {
+                        ((from_slot as isize + sy_stride) as usize, at - (15 << 8))
+                    } else {
+                        (from_slot, at + 256)
+                    };
+                    step_dir!(1, x, y + 1, z, ts, ta, from_col);
                 }
-                let next = current - (target.light_block as i32).max(1);
-                let level = if sky_light { &mut self.sections[slot].sky } else { &mut self.sections[slot].glow };
-                if next > level.get(to) as i32 {
-                    level.cells()[to] = next as i8;
-                    queue.push_back([nx, ny, nz]);
+                // 2: -Z
+                if z > min_z {
+                    let (ts, ta) = if lz == 0 {
+                        ((from_slot as isize - sz_stride) as usize, at + (15 << 4))
+                    } else {
+                        (from_slot, at - 16)
+                    };
+                    step_dir!(2, x, y, z - 1, ts, ta, from_col - col_stride_z);
+                }
+                // 3: +Z
+                if z < max_z {
+                    let (ts, ta) = if lz == 15 {
+                        ((from_slot as isize + sz_stride) as usize, at - (15 << 4))
+                    } else {
+                        (from_slot, at + 16)
+                    };
+                    step_dir!(3, x, y, z + 1, ts, ta, from_col + col_stride_z);
+                }
+                // 4: -X
+                if x > min_x {
+                    let (ts, ta) = if lx == 0 {
+                        ((from_slot as isize - sx_stride) as usize, at + 15)
+                    } else {
+                        (from_slot, at - 1)
+                    };
+                    step_dir!(4, x - 1, y, z, ts, ta, from_col - 1);
+                }
+                // 5: +X
+                if x < max_x {
+                    let (ts, ta) = if lx == 15 {
+                        ((from_slot as isize + sx_stride) as usize, at - 15)
+                    } else {
+                        (from_slot, at + 1)
+                    };
+                    step_dir!(5, x + 1, y, z, ts, ta, from_col + 1);
                 }
             }
         }
@@ -1334,7 +3248,11 @@ impl World {
         let mut input = Snapshot { bytes, at: 0 };
         let (tx, tz) = (input.int()?, input.int()?);
         let mask = Mask { min_x: input.int()?, max_x: input.int()?, min_z: input.int()?, max_z: input.int()? };
-        let palette = (0..input.int()?).map(|_| input.int().map(|state| state as u32)).collect::<Result<Vec<u32>, String>>()?;
+        let palette_len = usize::try_from(input.int()?).map_err(|_| "The snapshot has a negative palette length")?;
+        if palette_len > (bytes.len() - input.at) / 4 {
+            return Err("The snapshot ends early".into());
+        }
+        let palette = (0..palette_len).map(|_| input.int().map(|state| state as u32)).collect::<Result<Vec<u32>, String>>()?;
         let mut four = [[0i32; 3]; 4];
         for vector in four.iter_mut() {
             for value in vector.iter_mut() {
@@ -1342,14 +3260,27 @@ impl World {
             }
         }
         let [min, size, section_min, section_size] = four;
-        let count = (section_size[0] * section_size[1] * section_size[2]) as usize;
+        if size.iter().any(|&v| v < 0) || section_size.iter().any(|&v| v < 0) {
+            return Err("The snapshot has negative dimensions".into());
+        }
+        let count = (section_size[0] as usize)
+            .checked_mul(section_size[1] as usize)
+            .and_then(|n| n.checked_mul(section_size[2] as usize))
+            .ok_or("The snapshot dimensions overflow")?;
+        if count > (bytes.len() - input.at) / 3 {
+            return Err("The snapshot ends early".into());
+        }
         let mut sections = Vec::with_capacity(count);
         for _ in 0..count {
             let flags = input.take(1)?[0];
             let blocks = if flags & 1 != 0 {
                 let mut blocks = Box::new([0u16; 4096]);
                 for (block, pair) in blocks.iter_mut().zip(input.take(8192)?.chunks_exact(2)) {
-                    *block = u16::from_le_bytes([pair[0], pair[1]]);
+                    let v = u16::from_le_bytes([pair[0], pair[1]]);
+                    if v as usize >= palette.len() {
+                        return Err("The snapshot has a block outside its palette".into());
+                    }
+                    *block = v;
                 }
                 Some(blocks)
             } else {
@@ -1357,11 +3288,15 @@ impl World {
             };
             let sky = input.level(flags >> 1 & 3)?;
             let glow = input.level(flags >> 3 & 3)?;
-            sections.push(Section { blocks, sky, glow, near: false });
+            sections.push(Section { blocks, sky, glow, near: false, strict_interior: false });
         }
-        let mut columns = Vec::new();
-        let mut spans = Vec::new();
-        for _ in 0..input.int()? {
+        let column_count = usize::try_from(input.int()?).map_err(|_| "The snapshot has a negative column count")?;
+        if column_count > (bytes.len() - input.at) / (8 + 256 * 8) {
+            return Err("The snapshot ends early".into());
+        }
+        let mut columns = Vec::with_capacity(column_count);
+        let mut spans = Vec::with_capacity(column_count);
+        for _ in 0..column_count {
             columns.push((input.int()?, input.int()?));
             let mut span = [(0, 0); 256];
             for column in span.iter_mut() {
@@ -1390,6 +3325,7 @@ impl World {
             spans,
             mask,
             relit: 0,
+            glow_scratch: GlowScratch::default(),
         };
         Ok((world, tx, tz))
     }
@@ -1403,8 +3339,9 @@ struct Snapshot<'a> {
 
 impl<'a> Snapshot<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let slice = self.bytes.get(self.at..self.at + n).ok_or("The snapshot ends early")?;
-        self.at += n;
+        let end = self.at.checked_add(n).ok_or("The snapshot ends early")?;
+        let slice = self.bytes.get(self.at..end).ok_or("The snapshot ends early")?;
+        self.at = end;
         Ok(slice)
     }
 
@@ -1448,7 +3385,7 @@ impl View<'_> {
 mod tests {
     use super::*;
     use crate::pack::{Block, Cull, SkipRow, State, AIR, NONE, SHADES};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
 
     // A pack of light-relevant blocks, one state each: air and cave_air,
     // stone, glass, glowstone, a torch, water, a bottom slab, leaves, a wire

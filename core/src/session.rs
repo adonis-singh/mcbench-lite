@@ -39,8 +39,7 @@ impl Session {
             self.renew();
         }
         self.level.reported = None;
-        let lines: Vec<String> = commands.lines().map(str::to_string).collect();
-        engine::place_all(&mut self.level, &lines, false)?;
+        engine::place_all_str(&mut self.level, commands, false)?;
         let (stream, blueprint) = engine::write(&mut self.level)?;
         self.stream = Some(stream);
         Ok(blueprint)
@@ -60,8 +59,7 @@ impl Session {
     // world is the one place leaves, delivered without a new base.
     pub fn edit(&mut self, commands: &str) -> Result<Ticked, String> {
         self.level.reported = None;
-        let lines: Vec<String> = commands.lines().map(str::to_string).collect();
-        engine::place_all(&mut self.level, &lines, false)?;
+        engine::place_all_str(&mut self.level, commands, false)?;
         engine::tick(&mut self.level, &mut self.stream, 0, false)
     }
 

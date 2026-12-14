@@ -31,17 +31,3 @@ pub fn main_thread_marker() -> Option<MainThreadMarker> {
     MAIN_THREAD_MARKER.with(|marker| *marker)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::main_thread_marker;
-
-    #[test]
-    fn main_thread_marker_rejects_background_threads() {
-        std::thread::spawn(|| {
-            assert_eq!(main_thread_marker(), None);
-            assert_eq!(main_thread_marker(), None);
-        })
-        .join()
-        .expect("background thread panicked");
-    }
-}

@@ -15,7 +15,7 @@
 // prompt. The match is certain only when exactly one prompt in the library
 // matches.
 
-const { FILL_IN } = require('../web/composer.mjs');
+const FILL_IN = /\{\{([^{}\n]*)\}\}/g;
 
 const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 

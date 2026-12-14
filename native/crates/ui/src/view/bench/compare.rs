@@ -9,8 +9,8 @@
 //! round adds the tie row; a revealed bench keeps a blind tie as a mark.
 //! After the rounds, a failed read says so with `Read again`.
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::{BenchPane, Member};
 use crate::state::bench::{self as rules, RoundState};

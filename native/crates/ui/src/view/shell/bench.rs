@@ -3,7 +3,7 @@
 //! library; Bench's updates; the new bench's line-up kept with the
 //! preferences; `Build` from the new bench and `Run bench` from a prompt.
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::Shell;
 use crate::state::place::{Mode, Place};

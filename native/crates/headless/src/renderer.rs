@@ -19,11 +19,15 @@ use mcbench_tools::shots::SharedRenderer;
 pub const MEMORY_LIMIT: u64 = mcbench_draw::store::DEFAULT_BYTES;
 
 /// The renderer: `Draw` on the platform's hardware adapter with
-/// [`MEMORY_LIMIT`]. It opens the adapter and reads the assets, which
-/// takes seconds on a cold machine: never call it on the window's thread
-/// or a runtime worker.
+/// the host-scaled memory budget (`mcbench_draw::store::default_bytes`).
+/// It opens the adapter and reads the assets, which takes seconds on a cold
+/// machine: never call it on the window's thread or a runtime worker.
 pub fn draw(assets: &Assets) -> Result<Draw, RenderError> {
-    Draw::start(assets, AdapterChoice::Hardware, MEMORY_LIMIT)
+    Draw::start(
+        assets,
+        AdapterChoice::Hardware,
+        mcbench_draw::store::default_bytes(false),
+    )
 }
 
 /// A renderer's failure as its sentence.

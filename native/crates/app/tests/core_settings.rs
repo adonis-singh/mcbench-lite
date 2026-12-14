@@ -406,13 +406,13 @@ fn reading_the_settings_answers_the_view_and_a_refresh_the_providers_first() {
         [
             "openrouter",
             "openai",
-            "codex",
             "anthropic",
             "groq",
             "google",
             "qwencloud",
             "claude-code",
-            "codex-cli"
+            "codex-cli",
+            "antigravity",
         ]
     );
     assert_eq!(provider(&view, "groq").summary, "No key");
@@ -434,7 +434,7 @@ fn reading_the_settings_answers_the_view_and_a_refresh_the_providers_first() {
             Some(run_folder().join("fake-claude").to_str().unwrap())
         );
         assert!(
-            provider(&view, "codex")
+            provider(&view, "codex-cli")
                 .sign_in
                 .as_ref()
                 .unwrap()
@@ -591,11 +591,11 @@ fn a_refused_sign_in_or_sign_out_says_why_then_the_state() {
     );
     assert_eq!(
         kinds(&app.command(Command::CancelSignIn {
-            provider: "codex".into()
+            provider: "codex-cli".into()
         })),
         [
             "error: No sign-in was started here".to_string(),
-            nobody("codex")
+            nobody("codex-cli")
         ]
     );
     assert_eq!(
@@ -617,7 +617,7 @@ fn a_refused_install_says_why() {
             program: "nosuch".into()
         })),
         [
-            "error: No CLI named nosuch can be installed: claude or codex",
+            "error: No CLI named nosuch can be installed: claude, codex or agy",
             "settings"
         ]
     );
@@ -680,6 +680,43 @@ fn setup_votes_and_shares_answer_as_the_seam_says() {
             share_id: "0123456789ab".into()
         })),
         ["share 0123456789ab kept: Set the GitHub repository for shared builds in Settings"]
+    );
+}
+
+/// `ReadCliExtras` answers exactly one `Update::CliExtras` for the
+/// provider and chat asked about, with the core's sentence when it cannot
+/// read them: a chat the store does not have, a provider that is unknown,
+/// one that is no CLI. (The lists themselves are the providers' tests',
+/// `tests/unix/extras_tests.rs`, which run in a scratch home.)
+#[test]
+fn reading_a_clis_extras_answers_once_with_the_lists_or_the_sentence() {
+    let app = App::new("extras");
+    let read = |provider: &str, workspace: Option<&str>| {
+        let updates = app.command(Command::ReadCliExtras {
+            provider: provider.into(),
+            workspace: workspace.map(str::to_owned),
+        });
+        let [
+            Update::CliExtras {
+                provider: answered,
+                workspace: chat,
+                extras,
+            },
+        ] = &updates[..]
+        else {
+            panic!("{:?}", kinds(&updates));
+        };
+        assert_eq!((answered.as_str(), chat.as_deref()), (provider, workspace));
+        extras.clone()
+    };
+    assert_eq!(
+        read("codex-cli", Some("no-such-chat")),
+        Err("Conversation not found".to_owned())
+    );
+    assert_eq!(read("nope", None), Err("Unknown provider: nope".to_owned()));
+    assert_eq!(
+        read("openai", None),
+        Err("openai is not a CLI, so it has no commands or skills of its own".to_owned())
     );
 }
 
@@ -888,10 +925,7 @@ fn a_sign_in_publishes_each_change_once_in_order_and_ends_in_fresh_settings() {
         panic!("{:?}", kinds(&failed));
     };
     assert_eq!(text, unread);
-    assert_eq!(
-        text,
-        "Expected property name or '}' in JSON at position 2 (line 1 column 3)"
-    );
+    assert_eq!(text, "key must be a string at line 1 column 3");
     std::fs::remove_file(claude_dir().join(".claude.json")).unwrap();
     let read = app.command(Command::ReadProviders);
     let [Update::Providers(Ok(list))] = &read[..] else {
@@ -962,7 +996,7 @@ fn an_install_publishes_each_change_once_in_order_and_ends_in_fresh_settings() {
     // Settings opened meanwhile show it.
     let view = settings_of(&app.command(Command::ReadSettings { refresh: false }));
     assert_eq!(
-        provider(&view, "codex")
+        provider(&view, "codex-cli")
             .sign_in
             .as_ref()
             .unwrap()

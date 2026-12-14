@@ -12,8 +12,8 @@
 //! <m>`. A star is a toggle button `Favorite <name>`, a switch `Show <name>
 //! in the model picker`. The 150 rows are all laid out (not virtual).
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::parts::{field, section};
 use super::{Dragging, MODEL_ROW, SettingsLayer};
@@ -36,7 +36,8 @@ impl SettingsLayer {
         by_keys: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(crate::state::settings::Pane::Provider(id)) = self.panel.view().cloned() else {
+        let Some(crate::state::settings::Pane::Providers(Some(id))) = self.panel.view().cloned()
+        else {
             return;
         };
         let Some(catalogue) = ready(&id, cx) else {
@@ -205,7 +206,7 @@ impl SettingsLayer {
             theme::text(
                 super::parts::text_label(
                     "models-intro",
-                    "Hidden models stay out of the model picker. Order and favorites apply wherever this provider is listed.",
+                    "Switched-off models stay out of the model picker. Order and favorites apply everywhere.",
                 ),
                 TextKind::SettingsRowHelp,
                 &fonts,
@@ -421,6 +422,7 @@ impl SettingsLayer {
             };
             let item = div()
                 .id(SharedString::from(format!("model-{}", model.id)))
+                .debug_selector(|| format!("settings-model:{}", model.id))
                 .role(Role::ListItem)
                 .aria_label(format!("{name}, {}", model.id))
                 .aria_position_in_set(row)
@@ -452,6 +454,7 @@ impl SettingsLayer {
                         .when(hidden, |d| d.opacity(0.45))
                         .child(
                             theme::text(div(), TextKind::SettingsValue, &fonts)
+                                .debug_selector(|| format!("settings-model-name:{}", model.id))
                                 .flex_none()
                                 .text_color(colour::bone())
                                 .child(name.clone()),
@@ -459,16 +462,24 @@ impl SettingsLayer {
                         // At 980 px and below the id and the
                         // capabilities are not shown.
                         .when(!self.narrow, |d| {
-                            d.child(
+                            // A long id is shortened in the middle, the
+                            // whole of it on hover (the row's name holds it).
+                            d.child(crate::view::controls::pointer_tip(
                                 div()
+                                    .id(SharedString::from(format!("id-{}", model.id)))
+                                    .debug_selector(|| format!("settings-model-id:{}", model.id))
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
                                     .font_family(fonts.data.clone())
                                     .text_size(px(11.5))
                                     .text_color(colour::dim())
                                     .child(model.id.clone()),
-                            )
+                                SharedString::from(format!("id-tip-{}", model.id)),
+                                model.id.clone(),
+                            ))
                             .children(fast)
                         }),
                 )

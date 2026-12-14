@@ -18,9 +18,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use crate::view::input::{Input, InputEvent, InputState};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::super::controls::popover::{Placement, PopoverState, panel};
 use super::super::controls::{Button, fonts};
@@ -199,6 +199,20 @@ impl Sidebar {
         super::super::keys::close_top_from_field(window, cx);
     }
 
+    /// Cached [`Self::offer`] keyed on `(mode, lists_version, offer_gen)` so
+    /// sidebar scroll ticks never recompute facets or sort filter offers.
+    pub(crate) fn offer_cached(&mut self, cx: &App) -> std::rc::Rc<(Offer, Vec<(Value, Label)>)> {
+        let key = (self.mode, self.lists.read(cx).version(), self.offer_gen);
+        if let Some((cached_key, value)) = &self.offer_cache
+            && *cached_key == key
+        {
+            return std::rc::Rc::clone(value);
+        }
+        let value = std::rc::Rc::new(self.offer(cx));
+        self.offer_cache = Some((key, std::rc::Rc::clone(&value)));
+        value
+    }
+
     /// The facets of every row the mode lists, the offer, and the labels.
     pub(crate) fn offer(&self, cx: &App) -> (Offer, Vec<(Value, Label)>) {
         let lists = self.lists.read(cx);
@@ -224,11 +238,11 @@ impl Sidebar {
                 .benches()
                 .iter()
                 .map(|b| {
-                    let members: Vec<&mcbench_store::ConversationSummary> =
-                        crate::state::sidebar::members(b, lists.all())
-                            .into_iter()
-                            .map(|m| &m.summary)
-                            .collect();
+                    let members: Vec<&mcbench_store::ConversationSummary> = lists
+                        .bench_members(b)
+                        .into_iter()
+                        .map(|m| &m.summary)
+                        .collect();
                     filters::bench_facets(b, &members)
                 })
                 .collect(),
@@ -288,12 +302,16 @@ impl Sidebar {
             Button::icon("find-filter", Icon::Filter, button_label).tip("Filter"),
             cx,
         );
-        let menu_panel = panel(
-            &menu,
-            Placement::Below,
-            self.filter_menu(&menu, offer, labels, shown, cx),
-            cx,
-        );
+        let menu_panel = if open {
+            panel(
+                &menu,
+                Placement::Below,
+                self.filter_menu(&menu, offer, labels, shown, cx),
+                cx,
+            )
+        } else {
+            None
+        };
         // Focus leaving the menu any other way (a reader moving it, a
         // press outside) closes it, as a press outside does.
         if open {

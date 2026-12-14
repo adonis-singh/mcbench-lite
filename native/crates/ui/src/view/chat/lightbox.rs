@@ -8,7 +8,7 @@
 //! Thumbnails of a message's pictures and of shots open it; the composer's
 //! tiles do not.
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::super::icons::{self, Icon};
 use super::super::{Activate, colour, keys, ring};

@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::catalog::{Catalog, Remember};
 use super::effort::effort_picker;

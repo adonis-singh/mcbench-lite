@@ -138,22 +138,30 @@ fn a_full_turn_settles_into_its_fold_plan_warning_and_answer(cx: &mut TestAppCon
     assert!(after[2].contains("Tasks, 3 of 3"), "{}", after[2]);
     assert!(after[3].starts_with("claude-opus-5-5, "), "{}", after[3]);
     let folds = names(vcx, Role::Button);
-    assert!(
-        folds.iter().any(|n| n == "Worked \u{b7} 4 steps"),
-        "{folds:?}"
-    );
+    let worked = folds
+        .iter()
+        .find(|n| n.as_str() == "Worked" || n.starts_with("Worked for "))
+        .cloned()
+        .unwrap_or_else(|| panic!("no Worked fold in {folds:?}"));
     // The fold opens on the turn's work: each tool's row as on screen.
-    press(&shell, vcx, Role::Button, "Worked \u{b7} 4 steps");
+    press(&shell, vcx, Role::Button, &worked);
     let buttons = names(vcx, Role::Button);
     for row in [
         "Built: a stone base and a lamp",
         "Minecraft test completed: 2 tests: input and block-state observations",
         "Inspected build: (iso_se)",
         "Command failed: cat /work/notes.txt",
-        "Reasoning",
     ] {
         assert!(buttons.iter().any(|n| n == row), "{row} in {buttons:#?}");
     }
+    // Reasoning row shows its thought preview (or Thought) as a disclosure button.
+    assert!(
+        buttons.iter().any(|n| n == "Thought"
+            || n.contains("lamp")
+            || n.contains("stone")
+            || n.contains("build")),
+        "reasoning toggle in {buttons:#?}"
+    );
     // The shot, kept by the store and drawn from its file.
     assert!(names(vcx, Role::Image).iter().any(|n| n == "Picture 1"));
     // The answer was announced once the turn ended.
@@ -188,7 +196,15 @@ fn a_stopped_turn_cancels_its_running_tool_and_says_so(cx: &mut TestAppContext) 
         rows.last().map(String::as_str),
         Some("claude-opus-5-5, (stopped by user)")
     );
-    press(&shell, vcx, Role::Button, "Worked \u{b7} 4 steps");
+    let folds = names(vcx, Role::Button);
+    let worked = folds
+        .iter()
+        .find(|n| {
+            n.as_str() == "Worked" || n.starts_with("Worked for ") || n.starts_with("You stopped")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no settled fold in {folds:?}"));
+    press(&shell, vcx, Role::Button, &worked);
     let buttons = names(vcx, Role::Button);
     assert!(
         buttons

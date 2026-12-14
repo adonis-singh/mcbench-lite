@@ -37,8 +37,8 @@ pub mod selectable;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::icons::{self, Icon};
 use super::theme::{self, TextKind, colour, radius, shadow};
@@ -632,13 +632,9 @@ fn disabled_look(kind: Kind) -> (Hsla, Hsla) {
     }
 }
 
-/// The families the theme resolved (gpui-kit's theme holds them).
+/// The font families resolved for this platform.
 pub fn fonts(cx: &App) -> theme::Fonts {
-    let kit = cx.global::<gpui_kit::component::Theme>();
-    theme::Fonts {
-        ui: kit.font_family.clone(),
-        data: kit.mono_font_family.clone(),
-    }
+    super::fonts::resolved(cx)
 }
 
 /// A switch (`Toggle`, `web/app.js:628-637`): `role="switch"`, checked when

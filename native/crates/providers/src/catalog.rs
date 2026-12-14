@@ -20,14 +20,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use icu_collator::Collator;
-use icu_collator::options::CollatorOptions;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::http::{self, Deadline, Request};
-use crate::api::{self, Api, Endpoints, js, provider_error_message, qwencloud};
+use crate::api::{self, Api, Endpoints, js, provider_error_message};
 use crate::{CliRuntime, ModelFacts, ModelInfo, ProviderConfig, ProviderError, ProviderId};
 
 /// How often the catalog is fetched again (`CATALOG_REFRESH_MS`).
@@ -80,19 +78,29 @@ pub fn catalog_ids(provider: ProviderId, model: &str) -> Vec<String> {
     if matches!(provider, ProviderId::OpenRouter | ProviderId::Groq) {
         return vec![model.to_owned()];
     }
-    // Date snapshots are stripped (`/-\d{8}$/`).
+    // Date snapshots are stripped (`/-\d{8}$/` or `/-\d{4}-\d{2}-\d{2}$/`).
     let b = model.as_bytes();
     let bare = if b.len() >= 9
         && b[b.len() - 9] == b'-'
         && b[b.len() - 8..].iter().all(u8::is_ascii_digit)
     {
         &model[..model.len() - 9]
+    } else if b.len() >= 11
+        && b[b.len() - 11] == b'-'
+        && b[b.len() - 10..b.len() - 6].iter().all(u8::is_ascii_digit)
+        && b[b.len() - 6] == b'-'
+        && b[b.len() - 5..b.len() - 3].iter().all(u8::is_ascii_digit)
+        && b[b.len() - 3] == b'-'
+        && b[b.len() - 2..].iter().all(u8::is_ascii_digit)
+    {
+        &model[..model.len() - 11]
     } else {
         model
     };
     let vendor = match provider {
-        ProviderId::Codex | ProviderId::CodexCli => "openai",
+        ProviderId::CodexCli => "openai",
         ProviderId::ClaudeCode => "anthropic",
+        ProviderId::QwenCloud => "qwen",
         other => other.key(),
     };
     let mut ids = vec![format!("{vendor}/{bare}")];
@@ -100,6 +108,9 @@ pub fn catalog_ids(provider: ProviderId, model: &str) -> Vec<String> {
     // claude-sonnet-4-6 -> anthropic/claude-sonnet-4.6 (`/-(\d+)-(\d+)$/`).
     if let Some(dotted) = dotted(bare) {
         ids.push(format!("{vendor}/{dotted}"));
+    }
+    if bare != model {
+        ids.push(format!("{vendor}/{model}"));
     }
     ids
 }
@@ -183,27 +194,6 @@ pub fn info_from_entry(entry: Option<&Value>) -> ModelFacts {
         ),
         fast: None,
     }
-}
-
-/// `claudeCodeModels`: Claude Code takes Anthropic's native ids; the catalog
-/// knows them dotted (`anthropic/claude-opus-5.5` -> `claude-opus-5-5`).
-/// Variants such as `:batch` are catalog routing, not models. Each comes
-/// with its catalog entry.
-pub fn claude_code_models(entries: &Entries) -> Vec<(String, String, f64, &Value)> {
-    entries
-        .values()
-        .filter_map(|entry| {
-            let id = entry.get("id").and_then(Value::as_str)?;
-            (id.starts_with("anthropic/claude-") && !id.contains(':')).then(|| {
-                (
-                    id["anthropic/".len()..].replace('.', "-"),
-                    name_or_id(entry),
-                    created(entry),
-                    entry,
-                )
-            })
-        })
-        .collect()
 }
 
 fn name_or_id(entry: &Value) -> String {
@@ -315,7 +305,7 @@ impl Catalog {
             .text()
             .await
             .map_err(|failure| failure.message().to_owned())?;
-        let payload = api::v8json::parse(&text)?;
+        let payload = mcbench_json::parse(&text)?;
         let data = payload
             .get("data")
             .and_then(Value::as_array)
@@ -371,6 +361,12 @@ impl Catalog {
         }
     }
 
+    /// Clears cached per-provider model lists so the next read fetches fresh
+    /// lists from each provider.
+    pub fn forget_lists(&self) {
+        self.state.lock().expect("the catalog").lists.clear();
+    }
+
     /// The catalog's facts of a provider's model (`modelInfo` for the
     /// providers it describes).
     pub async fn facts(&self, provider: ProviderId, model: &str) -> Result<ModelFacts, String> {
@@ -387,10 +383,7 @@ impl Catalog {
     ) -> Result<ModelFacts, ProviderError> {
         let _ = api;
         match config.id {
-            ProviderId::QwenCloud => {
-                Ok(qwencloud::model_info(model).unwrap_or_else(ModelFacts::unknown))
-            }
-            ProviderId::Codex | ProviderId::CodexCli => {
+            ProviderId::CodexCli => {
                 let models = self
                     .codex
                     .list(config.cli.as_ref().expect("the Codex CLI's runtime"))
@@ -412,13 +405,6 @@ impl Catalog {
         api: &Api,
         config: &ProviderConfig,
     ) -> Result<Vec<ModelInfo>, ProviderError> {
-        if config.id == ProviderId::Codex {
-            api::resolve(config)?;
-            return self
-                .codex
-                .list(config.cli.as_ref().expect("the Codex CLI's runtime"))
-                .await;
-        }
         {
             let state = self.state.lock().expect("the catalog");
             if let Some((at, models)) = state.lists.get(&config.id)
@@ -428,46 +414,32 @@ impl Catalog {
             }
         }
         api::resolve(config)?;
-        let models = if config.id == ProviderId::QwenCloud {
-            let payload = self.provider_json(api, config, "/models").await?;
-            qwencloud::recent_models(
-                payload
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default(),
-            )
-        } else {
-            let entries = self.entries().await.map_err(ProviderError::new)?;
-            let native = self.native_models(api, config, &entries).await?;
-            let mut models: Vec<ModelInfo> = native
-                .into_iter()
-                .map(|(id, name, created, entry)| {
-                    let entry = entry.or_else(|| find_entry(&entries, config.id, &id).cloned());
-                    ModelInfo {
-                        facts: info_from_entry(entry.as_ref()),
-                        id,
-                        name,
-                        created,
-                    }
-                })
-                .filter(|m| !m.facts.image_output && !m.id.starts_with("gpt-image-"))
-                .collect();
-            let collator = Collator::try_new(Default::default(), CollatorOptions::default())
-                .expect("ICU's root collation is compiled in");
-            models.sort_by(|a, b| {
-                let by_date = b.created - a.created;
-                if by_date != 0.0 && !by_date.is_nan() {
-                    return if by_date > 0.0 {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    };
+        let entries = self.entries().await.map_err(ProviderError::new)?;
+        let native = self.native_models(api, config, &entries).await?;
+        let mut models: Vec<ModelInfo> = native
+            .into_iter()
+            .map(|(id, name, created, entry)| {
+                let entry = entry.or_else(|| find_entry(&entries, config.id, &id).cloned());
+                ModelInfo {
+                    facts: info_from_entry(entry.as_ref()),
+                    id,
+                    name,
+                    created,
                 }
-                collator.compare(&a.name, &b.name)
-            });
-            models
-        };
+            })
+            .filter(|m| !m.facts.image_output && !m.id.starts_with("gpt-image-"))
+            .collect();
+        models.sort_by(|a, b| {
+            let by_date = b.created - a.created;
+            if by_date != 0.0 && !by_date.is_nan() {
+                return if by_date > 0.0 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+            compare_names(&a.name, &b.name)
+        });
         self.state
             .lock()
             .expect("the catalog")
@@ -485,13 +457,6 @@ impl Catalog {
     ) -> Result<Vec<(String, String, f64, Option<Value>)>, ProviderError> {
         let mut native = Vec::new();
         match config.id {
-            // Claude Code has no address of its own to ask: its models are
-            // Anthropic's as the catalog lists them (`claudeCodeModels`).
-            ProviderId::ClaudeCode => {
-                for (id, name, created, entry) in claude_code_models(entries) {
-                    native.push((id, name, created, Some(entry.clone())));
-                }
-            }
             ProviderId::OpenRouter => {
                 for entry in entries.values() {
                     native.push((
@@ -674,7 +639,7 @@ impl Catalog {
                 &text,
             )));
         }
-        api::v8json::parse(&text).map_err(ProviderError::new)
+        mcbench_json::parse(&text).map_err(ProviderError::new)
     }
 }
 
@@ -785,7 +750,7 @@ async fn run_debug_models(runtime: &CliRuntime) -> Result<Vec<ModelInfo>, String
     let mut decoder = api::sse::Utf8Decoder::default();
     let mut text = decoder.decode(&output.stdout);
     text.push_str(&decoder.finish());
-    let cache = api::v8json::parse(&text)?;
+    let cache = mcbench_json::parse(&text)?;
     Ok(models_from_cache(&cache))
 }
 
@@ -870,6 +835,14 @@ pub fn models_from_cache(cache: &Value) -> Vec<ModelInfo> {
         .collect()
 }
 
+/// Case-insensitive model name comparator with deterministic tie-breaking.
+fn compare_names(a: &str, b: &str) -> Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+        .then_with(|| a.cmp(b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,12 +863,24 @@ mod tests {
             ["openai/gpt-5.5"]
         );
         assert_eq!(
-            catalog_ids(ProviderId::Codex, "gpt-5.6-sol"),
+            catalog_ids(ProviderId::CodexCli, "gpt-5.6-sol"),
             ["openai/gpt-5.6-sol"]
         );
         assert_eq!(
             catalog_ids(ProviderId::Anthropic, "claude-sonnet-4-6-20261001"),
-            ["anthropic/claude-sonnet-4-6", "anthropic/claude-sonnet-4.6"]
+            [
+                "anthropic/claude-sonnet-4-6",
+                "anthropic/claude-sonnet-4.6",
+                "anthropic/claude-sonnet-4-6-20261001",
+            ]
+        );
+        assert_eq!(
+            catalog_ids(ProviderId::QwenCloud, "qwen4-max"),
+            ["qwen/qwen4-max"]
+        );
+        assert_eq!(
+            catalog_ids(ProviderId::QwenCloud, "qwen3.7-max-2026-05-17"),
+            ["qwen/qwen3.7-max", "qwen/qwen3.7-max-2026-05-17"]
         );
     }
 
@@ -908,24 +893,6 @@ mod tests {
         assert_eq!(
             catalog_ids(ProviderId::CodexCli, "gpt-6-astra"),
             ["openai/gpt-6-astra"]
-        );
-        let entry = |id: &str, created: u64| json!({"id": id, "name": format!("Anthropic: {id}"), "created": created});
-        let entries = Entries::new(&[
-            entry("anthropic/claude-opus-5.5", 5),
-            entry("anthropic/claude-opus-5.5:batch", 5),
-            entry("anthropic/claude-sonnet-4-6", 4),
-            json!({"id": "openai/gpt-5.5", "created": 9}),
-        ]);
-        let models: Vec<(String, f64)> = claude_code_models(&entries)
-            .into_iter()
-            .map(|(id, _, created, _)| (id, created))
-            .collect();
-        assert_eq!(
-            models,
-            [
-                ("claude-opus-5-5".to_string(), 5.0),
-                ("claude-sonnet-4-6".to_string(), 4.0)
-            ]
         );
     }
 
@@ -977,41 +944,15 @@ mod tests {
         );
     }
 
-    /// `localeCompare` as Node 24.13.1 (ICU 78.2, locale en-US) answers it
-    /// for every pair of `tests/collation.json`'s names, written by
-    /// `tests/node/collation.js`, against the collator the lists sort with.
     #[test]
-    fn names_compare_as_javascripts_locale_compare_does() {
-        let golden: Value = serde_json::from_str(include_str!("../tests/collation.json")).unwrap();
-        let names: Vec<&str> = golden["names"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|n| n.as_str().unwrap())
-            .collect();
-        let collator = Collator::try_new(Default::default(), CollatorOptions::default()).unwrap();
-        let mut wrong = Vec::new();
-        for (i, row) in golden["signs"].as_array().unwrap().iter().enumerate() {
-            for (j, sign) in row.as_str().unwrap().chars().enumerate() {
-                let got = match collator.compare(names[i], names[j]) {
-                    Ordering::Less => '-',
-                    Ordering::Equal => '0',
-                    Ordering::Greater => '+',
-                };
-                if got != sign {
-                    wrong.push(format!(
-                        "{:?} vs {:?}: node {sign} rust {got}",
-                        names[i], names[j]
-                    ));
-                }
-            }
-        }
-        assert!(
-            wrong.is_empty(),
-            "{} pairs differ:\n{}",
-            wrong.len(),
-            wrong[..wrong.len().min(20)].join("\n")
+    fn names_compare_case_insensitively_with_deterministic_ties() {
+        assert_eq!(compare_names("alpha", "Beta"), Ordering::Less);
+        assert_eq!(
+            compare_names("Claude Opus", "claude sonnet"),
+            Ordering::Less
         );
+        assert_eq!(compare_names("GPT-5", "gpt-5"), Ordering::Less);
+        assert_eq!(compare_names("same", "same"), Ordering::Equal);
     }
 
     #[test]

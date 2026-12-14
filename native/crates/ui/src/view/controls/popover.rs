@@ -24,8 +24,8 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::super::theme::{self, TextKind, colour, radius, shadow};
 use super::super::{Activate, Dismiss, MoveFirst, MoveLast, MoveNext, MovePrevious, ring};

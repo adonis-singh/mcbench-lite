@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # vm-cargo.sh <tree> <log folder> -- <cargo arguments...>
 #
-# On adipc: runs one cargo command of the native workspace in the Windows 11
+# On linux-host: runs one cargo command of the native workspace in the Windows 11
 # VM's hold slot (hold.sh), as bench, for a fast loop on one crate, for
 # example
 #   vm-cargo.sh tree logs -- test -p mcbench-updater --all-features --locked --no-fail-fast
 #
-#   <tree>        a tree brought to adipc by content (COMMON's git ls-files and
+#   <tree>        a tree brought to linux-host by content (COMMON's git ls-files and
 #                 rsync line: native core renderer server README.md LICENSE NOTICE.md)
 #   <log folder>  where cargo-<time>.log goes, with the command's whole output,
 #                 whether it passes or fails
 #
 # The guest keeps a copy of the tree (\ctree) and a target folder (\ctarget)
-# on stage five's own cache disk, ~/mcbench-native-scratch/s5/win/cache.qcow2
+# on stage five's own cache disk, ~/mcbench-scratch/s5/win/cache.qcow2
 # (a sparse 40 GiB qcow2, NTFS volume mcbs5cache, made when missing; never the
 # check's cache disk), with cargo's registry (\cargo). The tree goes into the
 # guest by content, as native/check.sh's Windows path does: only files whose

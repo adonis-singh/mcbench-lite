@@ -61,6 +61,8 @@ pub mod prompts;
 pub mod share;
 // quit-ask: asking before a quit while builds run.
 pub mod quit;
+// slash: the composer's `/` menu of the chosen CLI's commands and skills.
+pub mod slash;
 
 /// Moves a current index in a list of `count` (Up, Down, Home, End, Page Up,
 /// Page Down by `page`): the chat list and the transcript's messages.

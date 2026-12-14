@@ -167,6 +167,10 @@ struct Draw<'a> {
     // Which variants model() draws: its models (MODELS), what block entity
     // renderers draw (ENTITIES), or both.
     drawn: Cell<u8>,
+    // Whether to compute per-corner BlueMap ambient occlusion (`tile.ao`).
+    // BlueMap's PRBM exporter reads `tile.ao`; `native/draw` computes its own
+    // Minecraft smooth lighting and skips it.
+    compute_ao: bool,
 }
 
 const MODELS: u8 = 1;
@@ -175,9 +179,94 @@ const ENTITIES: u8 = 2;
 // Draws tile tx, tz into `tile`, whose memory it reuses.
 pub fn tile(pack: &Pack, world: &World, tx: i32, tz: i32, tile: &mut Tile) {
     tile.clear();
-    let draw = Draw { pack, world, cache: Neighborhood::new(), looks: [const { Cell::new(UNSEEN) }; 27], culled: None, drawn: Cell::new(MODELS | ENTITIES) };
+    let draw = Draw { pack, world, cache: Neighborhood::new(), looks: [const { Cell::new(UNSEEN) }; 27], culled: None, drawn: Cell::new(MODELS | ENTITIES), compute_ao: true };
     let _ = draw.blocks(tile, tx * TILE_SIZE + TILE_OFFSET, tz * TILE_SIZE + TILE_OFFSET);
     tile.sort();
+}
+
+// Draws tile tx, tz into `tile` for `native/draw`: skips BlueMap's `tile.ao`
+// and `tile.order` material sort, neither of which `native/draw` reads.
+pub fn tile_for_draw(pack: &Pack, world: &World, tx: i32, tz: i32, tile: &mut Tile) {
+    tile.clear();
+    let draw = Draw { pack, world, cache: Neighborhood::new(), looks: [const { Cell::new(UNSEEN) }; 27], culled: None, drawn: Cell::new(MODELS | ENTITIES), compute_ao: false };
+    let _ = draw.blocks(tile, tx * TILE_SIZE + TILE_OFFSET, tz * TILE_SIZE + TILE_OFFSET);
+}
+
+// Draws one 3D box `[x0..x1, y_min..=y_max, z0..z1]` clipped to tile `(tx, tz)`
+// into `tile` for `native/draw`, producing the exact same quads and tile-local
+// coordinates for those blocks as `tile_for_draw`.
+#[allow(clippy::too_many_arguments)]
+pub fn tile_section_for_draw(
+    pack: &Pack,
+    world: &World,
+    tx: i32,
+    tz: i32,
+    x0: i32,
+    x1: i32,
+    y_min: i32,
+    y_max: i32,
+    z0: i32,
+    z1: i32,
+    tile: &mut Tile,
+) {
+    tile.clear();
+    let ox = tx * TILE_SIZE + TILE_OFFSET;
+    let oz = tz * TILE_SIZE + TILE_OFFSET;
+    let draw = Draw {
+        pack,
+        world,
+        cache: Neighborhood {
+            main: Cell::new(Spot { at: [0; 3] }),
+            main_index: Cell::new(-1),
+        },
+        looks: [const { Cell::new(UNSEEN) }; 27],
+        culled: None,
+        drawn: Cell::new(MODELS | ENTITIES),
+        compute_ao: false,
+    };
+    let _ = draw.blocks_in(
+        tile,
+        ox,
+        oz,
+        x0.max(ox),
+        x1.min(ox + TILE_SIZE),
+        y_min,
+        y_max,
+        z0.max(oz),
+        z1.min(oz + TILE_SIZE),
+    );
+}
+
+// Draws a single block `[x, y, z]` inside tile `(ox, oz)` into `tile` for
+// `native/draw` (used by `Draw::section` for the <0.5% of blocks that are not
+// unit-grid fast cubes).
+#[allow(clippy::too_many_arguments)]
+pub fn block_for_draw(
+    pack: &Pack,
+    world: &World,
+    ox: i32,
+    oz: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    tile: &mut Tile,
+) {
+    tile.clear();
+    let draw = Draw {
+        pack,
+        world,
+        cache: Neighborhood {
+            main: Cell::new(Spot { at: [x, y, z] }),
+            main_index: Cell::new(cache_index([x, y, z])),
+        },
+        looks: [const { Cell::new(UNSEEN) }; 27],
+        culled: None,
+        drawn: Cell::new(MODELS | ENTITIES),
+        compute_ao: false,
+    };
+    tile.drawing.at = [x, y, z];
+    let _ = draw.block(tile);
+    tile.translate(0, (x - ox) as f32, y as f32, (z - oz) as f32);
 }
 
 // The faces the tile mesher draws of `state` (not the water it may hold)
@@ -190,7 +279,7 @@ pub fn tile(pack: &Pack, world: &World, tx: i32, tz: i32, tile: &mut Tile) {
 // them (web/viewer.js).
 pub fn lone(pack: &Pack, state: u32, culled: u8, models: &mut Tile, entities: &mut Tile) {
     let world = World::open_air(pack);
-    let draw = Draw { pack, world: &world, cache: Neighborhood::new(), looks: [const { Cell::new(UNSEEN) }; 27], culled: Some(culled), drawn: Cell::new(MODELS) };
+    let draw = Draw { pack, world: &world, cache: Neighborhood::new(), looks: [const { Cell::new(UNSEEN) }; 27], culled: Some(culled), drawn: Cell::new(MODELS), compute_ao: true };
     draw.looks[13].set(Look { state, sky: 15, block: 0 });
     let selection = pack.states[state as usize].selection;
     models.clear();
@@ -221,21 +310,42 @@ pub fn partner(pack: &Pack, state: u32) -> [i32; 3] {
 
 impl Draw<'_> {
     fn blocks(&self, tile: &mut Tile, min_x: i32, min_z: i32) -> Result<(), Full> {
-        for x in min_x..min_x + TILE_SIZE {
-            for z in min_z..min_z + TILE_SIZE {
+        self.blocks_in(tile, min_x, min_z, min_x, min_x + TILE_SIZE, i32::MIN, i32::MAX, min_z, min_z + TILE_SIZE)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blocks_in(
+        &self,
+        tile: &mut Tile,
+        ox: i32,
+        oz: i32,
+        x0: i32,
+        x1: i32,
+        y_min: i32,
+        y_max: i32,
+        z0: i32,
+        z1: i32,
+    ) -> Result<(), Full> {
+        for x in x0..x1 {
+            for z in z0..z1 {
                 if !self.world.mask.contains(x, z) {
                     continue;
                 }
-                let (max_y, min_y) = self.world.span(x, z);
-                let mut y = max_y;
-                while y >= min_y {
+                let (span_max, span_min) = self.world.span(x, z);
+                let mut y = span_max.min(y_max);
+                let floor = span_min.max(y_min);
+                while y >= floor {
+                    if !self.world.has_blocks(x, y, z) {
+                        y = ((y >> 4) << 4) - 1;
+                        continue;
+                    }
                     self.cache.set([x, y, z]);
                     let [ax, _, az] = self.cache.main.get().at;
                     if self.world.mask.contains(ax, az) {
                         let start = tile.size;
                         tile.drawing.at = [x, y, z];
                         self.block(tile)?;
-                        tile.translate(start, (x - min_x) as f32, y as f32, (z - min_z) as f32);
+                        tile.translate(start, (x - ox) as f32, y as f32, (z - oz) as f32);
                     }
                     y -= 1;
                 }
@@ -274,6 +384,19 @@ impl Draw<'_> {
         }
     }
 
+    // Block state only at `offset` (for draw-only culling where light is not read).
+    #[inline(always)]
+    fn look_state(&self, offset: [i32; 3]) -> u32 {
+        let slot = &self.looks[((offset[0] + 1) * 9 + (offset[1] + 1) * 3 + offset[2] + 1) as usize];
+        let look = slot.get();
+        if look.state != pack::NONE {
+            return look.state;
+        }
+        let state = self.state(self.cache.neighbor(offset));
+        slot.set(Look { state, sky: -1, block: -1 });
+        state
+    }
+
     // The block at `offset` (each of x, y, z in -1..=1) from the main block.
     // The cache answers the same offset with the same block for as long as
     // the main block stays, and no two positions around it share a cache
@@ -282,7 +405,7 @@ impl Draw<'_> {
     fn look(&self, offset: [i32; 3]) -> Look {
         let slot = &self.looks[((offset[0] + 1) * 9 + (offset[1] + 1) * 3 + offset[2] + 1) as usize];
         let look = slot.get();
-        if look.state != pack::NONE {
+        if look.state != pack::NONE && look.sky >= 0 {
             return look;
         }
         let look = self.see(self.cache.neighbor(offset));
@@ -294,17 +417,6 @@ impl Draw<'_> {
         &self.pack.states[state as usize]
     }
 
-    // BlendedBlockColorCalculator's reads: the 5x3x5 blocks around.
-    fn blend(&self) {
-        for dy in -1..=1 {
-            for dx in -2..=2 {
-                for dz in -2..=2 {
-                    self.cache.neighbor([dx, dy, dz]);
-                }
-            }
-        }
-    }
-
     // BlockStateModelRenderer.render
     fn block(&self, tile: &mut Tile) -> Result<(), Full> {
         let main = self.cache.main.get();
@@ -313,15 +425,33 @@ impl Draw<'_> {
         if state_props.has(pack::AIR) {
             return Ok(());
         }
-        for look in &self.looks {
-            look.set(UNSEEN);
+        if self.compute_ao {
+            for look in &self.looks {
+                look.set(UNSEEN);
+            }
+            let (sky, block) = self.light(main);
+            self.looks[13].set(Look { state, sky, block });
+        } else {
+            // Draw-only path (`native/draw`) computes its own Minecraft smooth
+            // lighting and never reads `tile.ao` or `tile.sunlight/blocklight`
+            // on model quads; only clear the 6 cardinal cull slots + center
+            // (fluids/entities lazily load full light if encountered).
+            for &i in &[4usize, 10, 12, 14, 16, 22] {
+                self.looks[i].set(UNSEEN);
+            }
+            self.looks[13].set(Look { state, sky: -1, block: -1 });
         }
-        let (sky, block) = self.light(main);
-        self.looks[13].set(Look { state, sky, block });
         tile.drawing.state = state;
         // SectionCompiler.compile: the block's fluid first (any state whose
         // FluidState is not empty), then its model.
         if self.drawn.get() & MODELS != 0 && self.pack.render(state).fluid != 0 {
+            if !self.compute_ao {
+                for look in &self.looks {
+                    look.set(UNSEEN);
+                }
+                let (sky, block) = self.light(main);
+                self.looks[13].set(Look { state, sky, block });
+            }
             tile.drawing.kind = tile::FLUID;
             self.fluid(tile)?;
         }
@@ -340,20 +470,27 @@ impl Draw<'_> {
         if selection == pack::NONE {
             return Ok(());
         }
-        let [x, y, z] = self.cache.main.get().at;
-        let random_class = self.pack.render(self.look([0, 0, 0]).state);
-        let [sx, sy, sz] = random_class.seed_step.map(i32::from);
-        let mut random = LegacyRandom::new(block_seed(x + sx, y + sy, z + sz));
         let selection = &self.pack.selections[selection as usize];
-        let shared = if selection.multipart { random.next_long() } else { 0 };
+        let needs_rng = selection.sets.iter().any(|&s| self.pack.sets[s as usize].variants.len() > 1);
+        let (mut random, shared) = if needs_rng {
+            let [x, y, z] = self.cache.main.get().at;
+            let random_class = self.pack.render(self.looks[13].get().state);
+            let [sx, sy, sz] = random_class.seed_step.map(i32::from);
+            let mut rng = LegacyRandom::new(block_seed(x + sx, y + sy, z + sz));
+            let shared = if selection.multipart { rng.next_long() } else { 0 };
+            (rng, shared)
+        } else {
+            (LegacyRandom::new(0), 0)
+        };
+        let drawn = self.drawn.get();
         for &set in &selection.sets {
             let set = &self.pack.sets[set as usize];
-            if selection.multipart {
-                random.set_seed(shared);
-            }
             let variant = if set.variants.len() == 1 {
                 set.variants[0].1
             } else {
+                if selection.multipart {
+                    random.set_seed(shared);
+                }
                 let mut left = random.next_int(set.total_weight as i32);
                 let Some(&(_, variant)) = set.variants.iter().find(|&&(weight, _)| {
                     left -= weight as i32;
@@ -363,7 +500,6 @@ impl Draw<'_> {
                 };
                 variant
             };
-            let drawn = self.drawn.get();
             match self.pack.variants[variant as usize] {
                 Variant::Empty => {}
                 Variant::Model { mesh, transformed, matrix, directions } if drawn & MODELS != 0 => {
@@ -386,12 +522,15 @@ impl Draw<'_> {
     // ResourceModelRenderer.render
     fn resource(&self, tile: &mut Tile, mesh: u32, transform: Option<u32>, directions: u32) -> Result<(), Full> {
         let main = self.cache.main.get();
-        let own = self.look([0, 0, 0]);
+        let own = if self.compute_ao {
+            self.look([0, 0, 0])
+        } else {
+            self.looks[13].get()
+        };
         let own_props = self.props(own.state);
         let mesh = &self.pack.meshes[mesh as usize];
         let table = &self.pack.directions[directions as usize];
         let start = tile.size;
-        let mut tinted = false;
         for &element in &mesh.elements {
             let element = &self.pack.elements[element as usize];
             let element_start = tile.size;
@@ -407,39 +546,37 @@ impl Draw<'_> {
                 [hi[0], hi[1], hi[2]],
             ];
             for face in &element.faces {
-                let direction = face.direction as usize;
-                let faced = self.look(relative(table, DIRECTIONS[direction]));
-                let sun = own.sky.max(faced.sky);
-                let block_light = own.block.max(faced.block);
                 if face.cullface != 255 {
                     let [x, y, z] = relative(table, DIRECTIONS[face.cullface as usize]);
                     let toward = DIRECTION_OF[((x + 1) * 9 + (y + 1) * 3 + z + 1) as usize];
                     let hidden = match self.culled {
                         Some(bits) => bits >> toward & 1 == 1,
-                        None => self.pack.hides(own.state, self.look([x, y, z]).state, toward),
+                        None => self.pack.hides(own.state, self.look_state([x, y, z]), toward),
                     };
                     if hidden {
                         continue;
                     }
                 }
+                let direction = face.direction as usize;
+                let (sun, block_light) = if self.compute_ao {
+                    let faced = self.look(relative(table, DIRECTIONS[direction]));
+                    (own.sky.max(faced.sky) as u8, own.block.max(faced.block).max(element.emission) as u8)
+                } else {
+                    (0u8, 0u8)
+                };
                 tile.room(2)?;
                 let c = CORNERS[direction].map(|corner| corners[corner]);
                 let color = if face.tinted {
-                    // The tint is taken once per variant, at its first tinted face.
-                    if !tinted && own_props.blends {
-                        self.blend();
-                    }
-                    tinted = true;
                     self.pack.tints[own_props.tint as usize]
                 } else {
                     [1.0, 1.0, 1.0]
                 };
-                let ao = if mesh.ambient_occlusion && own_props.emission == 0 {
+                let ao = if self.compute_ao && mesh.ambient_occlusion && own_props.emission == 0 {
                     c.map(|corner| self.ao(table, corner, DIRECTIONS[direction]))
                 } else {
                     [1.0; 4]
                 };
-                tile.quad(c, face.uv, color, ao, sun as u8, block_light.max(element.emission) as u8, face.texture);
+                tile.quad(c, face.uv, color, ao, sun, block_light, face.texture);
             }
             tile.transform(element_start, &self.pack.matrices[element.matrix as usize]);
         }
@@ -539,9 +676,6 @@ impl Draw<'_> {
         let tint = if fluid.lava {
             [1.0; 3]
         } else {
-            if self.pack.water_blends {
-                self.blend();
-            }
             self.pack.tints[self.pack.water_tint as usize]
         };
         let same = |offset: [i32; 3]| self.render_at(offset).fluid == group;

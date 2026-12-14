@@ -60,13 +60,6 @@ mod util;
 mod view;
 mod window;
 
-#[cfg(feature = "profiler")]
-mod debug_overlay;
-#[cfg(feature = "profiler")]
-pub use debug_overlay::*;
-
-#[cfg(gpui_hot_reload)]
-mod hot_reload;
 #[cfg(any(
     test,
     target_os = "windows",
@@ -76,9 +69,6 @@ mod hot_reload;
     feature = "bench-support"
 ))]
 pub mod queue;
-
-#[cfg(any(test, feature = "bench-support"))]
-pub mod randomized_element_tree;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 mod bench;
@@ -91,11 +81,6 @@ pub use seeds::calculate_seeds;
 pub mod test;
 #[cfg(any(test, feature = "test-support"))]
 pub use test::*;
-
-#[cfg(doc)]
-pub mod _accessibility;
-#[cfg(doc)]
-pub mod _ownership_and_data_flow;
 
 /// Do not touch, here be dragons for use by gpui_macros and such.
 #[doc(hidden)]

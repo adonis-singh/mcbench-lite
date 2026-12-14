@@ -1,10 +1,14 @@
 //! The runner, the fake CLI's helpers and the differential driver.
 
+mod agy_box_tests;
+mod agy_tests;
+mod agy_vm_tests;
 mod box_tests;
 mod bridge_tests;
 mod claude_tests;
 mod codex_tests;
 mod diff;
+mod extras_tests;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -37,6 +41,14 @@ pub fn main() {
     if args.get(1).map(String::as_str) == Some("tool-bridge") {
         relay_main(&BridgeAddress::UnixSocket(PathBuf::from(&args[2])));
     }
+    // The VM's stream helper (`mcbench-lite sandbox-agent vm-stream`), as
+    // the app starts it for agy's box in the macOS VM.
+    if args.get(1).map(String::as_str) == Some("sandbox-agent") {
+        mcbench_sandbox::agent::main(
+            vec![args[0].clone().into(), "sandbox-agent".into()],
+            &args[2..],
+        );
+    }
     if let Ok(dir) = std::env::var("MCBENCH_DIFF_HARNESS") {
         let filter = args.iter().skip(1).find(|a| !a.starts_with('-')).cloned();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -62,14 +74,25 @@ pub fn main() {
     unsafe { std::env::set_var("TMPDIR", &tmpdir) };
     let filter = args.iter().skip(1).find(|a| !a.starts_with('-')).cloned();
     let mut all: Vec<Test> = Vec::new();
-    all.extend(bridge_tests::all());
-    all.extend(claude_tests::all());
-    all.extend(codex_tests::all());
-    all.extend(box_tests::all());
-    all.push(("dump::a_failure_dump_never_holds_the_login", || {
-        Box::pin(crate::dump::a_failure_dump_never_holds_the_login())
-            as Pin<Box<dyn Future<Output = ()> + Send>>
-    }));
+    // `--ignored`, as libtest's: only the tests that need more than the
+    // machine (the macOS VM, which needs a signed test binary: native/check.sh
+    // --macos-vm runs them).
+    if args.iter().any(|a| a == "--ignored") {
+        all.extend(agy_vm_tests::all());
+        all.extend(extras_tests::ignored());
+    } else {
+        all.extend(bridge_tests::all());
+        all.extend(claude_tests::all());
+        all.extend(codex_tests::all());
+        all.extend(agy_tests::all());
+        all.extend(agy_box_tests::all());
+        all.extend(box_tests::all());
+        all.extend(extras_tests::all());
+        all.push(("dump::a_failure_dump_never_holds_the_login", || {
+            Box::pin(crate::dump::a_failure_dump_never_holds_the_login())
+                as Pin<Box<dyn Future<Output = ()> + Send>>
+        }));
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -116,18 +139,32 @@ pub fn main() {
 
 /// The scripted fake CLI in its own folder: `<dir>/bin/<name>`.
 pub struct Fake {
-    pub dir: PathBuf,
     pub program: PathBuf,
+    /// The folder of its `record.jsonl`: `bin`, or where it records when
+    /// its folder is read only (agy's: `$HOME/fake-record`).
+    pub records: PathBuf,
 }
 
 impl Fake {
     pub fn new(dir: &Path, name: &str, script: &Value) -> Fake {
+        Fake::of("fake_cli.py", dir, name, script)
+    }
+
+    /// The fake Antigravity CLI (`tests/fakes/fake_agy.py`) as
+    /// `<dir>/bin/antigravity`, the program of an agy install.
+    pub fn agy(dir: &Path, script: &Value) -> Fake {
+        Fake::of("fake_agy.py", dir, "antigravity", script)
+    }
+
+    fn of(file: &str, dir: &Path, name: &str, script: &Value) -> Fake {
         let _ = std::fs::remove_dir_all(dir);
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let program = bin.join(name);
         std::fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/fake_cli.py"),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fakes")
+                .join(file),
             &program,
         )
         .unwrap();
@@ -138,14 +175,14 @@ impl Fake {
         .unwrap();
         std::fs::write(bin.join("script.json"), mcbench_json::stringify(script)).unwrap();
         Fake {
-            dir: dir.to_path_buf(),
             program,
+            records: bin,
         }
     }
 
     /// Every line the fake recorded.
     pub fn records(&self) -> Vec<Value> {
-        match std::fs::read_to_string(self.dir.join("bin/record.jsonl")) {
+        match std::fs::read_to_string(self.records.join("record.jsonl")) {
             Ok(text) => text
                 .lines()
                 .map(|l| serde_json::from_str(l).unwrap())
@@ -238,15 +275,12 @@ pub fn scratch(name: &str) -> crate::scratch::Scratch {
 }
 
 pub fn claude(data: &Path, binary: &Path) -> ClaudeCode {
-    ClaudeCode::new(
-        ClaudeConfig {
-            data_dir: data.to_path_buf(),
-            binary: binary.into(),
-            home: None,
-            bridge: bridge(),
-        },
-        None,
-    )
+    ClaudeCode::new(ClaudeConfig {
+        data_dir: data.to_path_buf(),
+        binary: binary.into(),
+        home: None,
+        bridge: bridge(),
+    })
 }
 
 pub fn codex(data: &Path, binary: &Path, login: &Path, launch: Option<Launch>) -> CodexCli {

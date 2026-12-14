@@ -60,6 +60,7 @@ fn answer(content: &str, tool_calls: Vec<ToolCall>) -> AssistantMessage {
         },
         notices: None,
         plan: None,
+        activities: None,
         rate_limit: None,
         tool_calls,
     }

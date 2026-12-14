@@ -29,7 +29,7 @@
 //! `<alias>` rules, and takes the first family of the last alias for a
 //! generic name, installed or not: on a machine whose configuration assigns
 //! the family in a `<match>` rule it names a different family than
-//! fontconfig does (adipc: `Nimbus Sans Narrow` and `Nimbus Mono PS` where
+//! fontconfig does (linux-host: `Nimbus Sans Narrow` and `Nimbus Mono PS` where
 //! fontconfig matches `Liberation Sans` and `JetBrainsMono Nerd Font`), and
 //! it has no `system-ui` at all.
 //!
@@ -47,7 +47,7 @@
 
 use std::sync::OnceLock;
 
-use gpui_kit::{App, SharedString, TextSystem, font};
+use gpui::{App, Global, SharedString, TextSystem, font};
 
 use super::theme::Fonts;
 
@@ -57,10 +57,12 @@ pub const SANS: &str = "Inter Variable";
 /// The embedded monospace family's name.
 pub const MONO: &str = "JetBrains Mono";
 
-/// [`SANS`]'s file.
+/// [`SANS`]'s file (embedded on Linux as fallback when system fonts are absent).
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const SANS_FILE: &[u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
 
-/// [`MONO`]'s file.
+/// [`MONO`]'s file (embedded on Linux as fallback when system fonts are absent).
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const MONO_FILE: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-wght.ttf");
 
 /// SF Mono's family as the system names it (`/System/Library/Fonts/SFNSMono.ttf`,
@@ -74,31 +76,66 @@ pub const MAC_MONO: &str = ".SF NS Mono";
 #[cfg(target_os = "macos")]
 pub const MAC_MONO_FILE: &str = "/System/Library/Fonts/SFNSMono.ttf";
 
-/// Adds the embedded families to the text system, makes [`SANS`] the last
-/// entry of GPUI's fallback stack, and returns the families the two stacks
-/// resolve to. `setup` calls it first, before anything lays out text.
+#[derive(Clone)]
+struct ResolvedFonts(Fonts);
+
+impl Global for ResolvedFonts {}
+
+/// Returns the resolved UI and monospace font families installed by [`install`].
+pub fn resolved(cx: &App) -> Fonts {
+    cx.global::<ResolvedFonts>().0.clone()
+}
+
+/// Adds the platform/embedded families to the text system and returns the
+/// families the two stacks resolve to. `setup` calls it first, before anything
+/// lays out text.
 pub fn install(cx: &mut App) -> Fonts {
     let text = cx.text_system();
     add(text);
     let (ui, data) = system_families();
-    Fonts {
-        ui: first(text, ui.clone(), SANS),
-        data: first(text, data.clone(), MONO),
-    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let (ui, data) = {
+        let ui = first(text, ui.clone(), SANS);
+        let data = match data
+            .as_deref()
+            .filter(|family| text.loads_font(&font(family.to_string())))
+        {
+            Some(family) => family.to_string().into(),
+            None => {
+                text.add_fonts(vec![MONO_FILE.into()])
+                    .expect("the embedded monospace font loads");
+                MONO.into()
+            }
+        };
+        (ui, data)
+    };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let (ui, data) = {
+        let ui = SharedString::from(ui.clone().expect("platform UI font family"));
+        let data = SharedString::from(data.clone().expect("platform monospace font family"));
+        (ui, data)
+    };
+    let fonts = Fonts { ui, data };
+    cx.set_global(ResolvedFonts(fonts.clone()));
+    fonts
 }
 
-/// Adds the embedded families (and SF Mono on macOS) to `text` and makes
-/// [`SANS`] the last entry of its fallback stack.
+/// Adds platform/embedded fonts to `text`.
 pub fn add(text: &TextSystem) {
-    text.add_fonts(vec![SANS_FILE.into(), MONO_FILE.into()])
-        .expect("the embedded fonts load");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        text.add_fonts(vec![SANS_FILE.into()])
+            .expect("the embedded sans font loads");
+        text.push_fallback_font(font(SANS));
+    }
     #[cfg(target_os = "macos")]
     {
         let mono = std::fs::read(MAC_MONO_FILE)
             .unwrap_or_else(|e| panic!("cannot read SF Mono ({MAC_MONO_FILE}): {e}"));
         text.add_fonts(vec![mono.into()]).expect("SF Mono loads");
     }
-    text.push_fallback_font(font(SANS));
+    #[cfg(target_os = "windows")]
+    let _ = text;
 }
 
 /// A stack of two entries: the system's family when `text` loads it, else

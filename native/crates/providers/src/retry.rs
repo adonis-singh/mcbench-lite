@@ -192,6 +192,7 @@ mod tests {
             },
             notices: None,
             plan: None,
+            activities: None,
             rate_limit: None,
             tool_calls: vec![ToolCall {
                 id: "complete".into(),

@@ -76,16 +76,13 @@ fn the_generation_effort_is_offered_for_a_reasoning_model_and_goes_with_improve(
 }
 
 #[gpui::test]
-fn the_ai_menu_s_items_say_what_each_does(cx: &mut TestAppContext) {
+fn the_ai_menu_names_its_two_items(cx: &mut TestAppContext) {
     let (shell, _core, vcx) = open_bench(cx, "prompts-ai-menu", Some(Place::Prompt), &[]);
     settle(&shell, vcx);
     press(&shell, vcx, Role::Button, "Choose what the AI works from");
     assert_eq!(
         labels(vcx, Role::MenuItemRadio),
-        [
-            "Improve the text Rewrites what is in the editor",
-            "Write from a note Opens a box for a short description"
-        ]
+        ["Improve the text", "Write from a note"]
     );
 }
 
@@ -94,12 +91,7 @@ fn the_note_box_closes_on_escape_and_on_a_press_outside(cx: &mut TestAppContext)
     let (shell, _core, vcx) = open_bench(cx, "prompts-note", Some(Place::Prompt), &[]);
     settle(&shell, vcx);
     press(&shell, vcx, Role::Button, "Choose what the AI works from");
-    press(
-        &shell,
-        vcx,
-        Role::MenuItemRadio,
-        "Write from a note Opens a box for a short description",
-    );
+    press(&shell, vcx, Role::MenuItemRadio, "Write from a note");
     press(&shell, vcx, Role::Button, "Write with AI");
     assert!(labels(vcx, Role::MultilineTextInput).contains(&"Note for the AI".to_string()));
     assert_eq!(focused(vcx).1.as_deref(), Some("Note for the AI"));
@@ -141,7 +133,7 @@ fn a_copied_message_pasted_in_the_body_brings_its_text_and_files(cx: &mut TestAp
     } else {
         "ctrl-end"
     });
-    vcx.dispatch_action(gpui_kit::component::input::Paste);
+    vcx.dispatch_action(mcbench_ui::view::input::Paste);
     settle(&shell, vcx);
     let castle = library(&shell, vcx)
         .into_iter()
@@ -205,10 +197,8 @@ fn the_palette_names_an_untitled_prompt_s_edit_button_edit_prompt(cx: &mut TestA
         })
     });
     settle(&shell, vcx);
-    let chat = vcx.update(|_, cx| shell.entity.read(cx).chat());
-    vcx.update(|window, cx| chat.update(cx, |c, cx| c.focus_composer(window, cx)));
-    vcx.simulate_input("/");
-    settle(&shell, vcx);
+    // slash agent: the palette opens from the prompts button.
+    press(&shell, vcx, Role::Button, "Insert a saved prompt");
     let edits = labels(vcx, Role::Button)
         .into_iter()
         .filter(|b| b.starts_with("Edit "))

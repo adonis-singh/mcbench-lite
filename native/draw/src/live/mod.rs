@@ -22,13 +22,14 @@
 // that comes back waits; both go on after it.
 //
 // Pacing (mcbench_render::live, How a frame reaches the screen): a frame is
-// drawn when the view changed, no frame of the pane's is on the GPU, the
-// pane is visible and its slot is empty. A drawn frame's rows are copied out
-// of its ring slot into the slot and the waker is called. `take` empties
+// drawn when a visible view changes and the consumer has given credit.
+// A shared texture can be delivered at submission. The stock path waits
+// for readback. In both cases the waker is called and `take` empties
 // the slot and wakes the render thread. An idle pane draws nothing.
 
 pub mod camera;
 pub mod entities;
+pub mod hiz;
 pub mod night;
 pub mod view;
 pub mod world;
@@ -38,6 +39,7 @@ use crate::gpu::{Choice, DeviceError, Draws, Failure, Gpu, Renderer as Shots, CO
 use crate::picture::{self, Font};
 use crate::store::{self, Lit, Store};
 use camera::{Camera, Lens};
+use mcbench_render::live::WindowGpu;
 use mcbench_render::live::{
     CameraInput, CameraState, Frame, Framing, LiveFacts, LivePane, LivePatch, LiveRenderer,
     Overlays, PaneSize, PaneStatus, Pick, Shown, TimeOfDay, ViewKey,
@@ -49,7 +51,7 @@ use mcbench_render::{
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use view::{InFlight, View};
@@ -110,7 +112,7 @@ impl Stage {
 // world's lit world and blueprint, and what the batch made.
 struct Returned {
     lit: Lit,
-    current: Current,
+    current: Option<Current>,
     result: Result<world::Patched, String>,
 }
 
@@ -141,6 +143,8 @@ enum Job {
     Time(TimeOfDay),
     Pick(u64, [f32; 2], Box<dyn FnOnce(Pick) + Send>),
     Taken,
+    // Sent by `mcbench-gpu-wait` the microsecond an in-flight GPU frame finishes.
+    GpuDone,
     // A batch of patches back from rayon's threads, for the shown world of
     // that generation.
     Patched(u64, Box<Returned>),
@@ -181,6 +185,16 @@ impl Job {
             _ => unreachable!("only requests are refused"),
         }
     }
+}
+
+const MAX_STAT_SAMPLES: usize = 1024;
+
+fn push_stat<T>(values: &mut Vec<T>, item: T) {
+    if values.len() >= MAX_STAT_SAMPLES {
+        let drop = values.len() + 1 - MAX_STAT_SAMPLES;
+        values.drain(..drop);
+    }
+    values.push(item);
 }
 
 // What the pane measured, for the timings and the tests.
@@ -454,7 +468,9 @@ struct Live {
     time: TimeOfDay,
     overlays: Overlays,
     changed: bool,
-    drawing: Option<Drawing>,
+    drawing: VecDeque<Drawing>,
+    draws_since_take: usize,
+    last_taken_ms: f64,
     seq: u64,
     kept: VecDeque<KeptFrame>,
     patches: Vec<Waiting>,
@@ -465,10 +481,14 @@ struct Live {
     failed: bool,
     software: bool,
     tx: Sender<Job>,
+    wait_tx: Sender<(wgpu::Device, wgpu::SubmissionIndex)>,
     // A device lost during a request, recovered once it has answered.
     lost: Option<String>,
     // The renderer stopped (a second lost device): nothing shows again.
     dead: bool,
+    cull: store::CullScratch,
+    hiz: hiz::HizInputs,
+    pending_uploads: Vec<crate::gpu::PendingUpload>,
 }
 
 struct Thread {
@@ -559,8 +579,15 @@ fn paths_of(assets: &mcbench_render::Assets) -> Paths {
 // assets' sentence as it is). The wait for the GPU at its end is given
 // apart: a device lost while starting is a lost device, which the helper
 // answers `deviceLost` and the server answers by starting another.
-fn make(paths: &Paths, choice: &Choice) -> Result<(Ready, Result<(), DeviceError>), String> {
-    let gpu = Gpu::open(choice)?;
+fn make(
+    paths: &Paths,
+    choice: &Choice,
+    window: Option<WindowGpu>,
+) -> Result<(Ready, Result<(), DeviceError>), String> {
+    let gpu = match window {
+        Some(window) => Gpu::from_window(window),
+        None => Gpu::open(choice)?,
+    };
     let mut assets = Assets::load(paths)?;
     let night_path = paths.night.as_ref().ok_or(
         "The live view draws Minecraft's night from night.json, and the renderer was given none",
@@ -593,6 +620,7 @@ fn spawn(
     start: &Start,
     id: u64,
     stopped: bool,
+    window: Option<WindowGpu>,
 ) -> Result<(Running, AdapterReport, Arc<Pane>), RenderError> {
     let (tx, rx) = mpsc::channel::<Job>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(AdapterReport, Arc<Pane>), RenderError>>();
@@ -605,7 +633,7 @@ fn spawn(
     let thread = std::thread::Builder::new()
         .name("mcbench-render".into())
         .spawn(move || {
-            let (r, waited) = match make(&paths, &choice) {
+            let (r, waited) = match make(&paths, &choice, window) {
                 Ok(made) => made,
                 Err(e) => {
                     let _ = ready_tx.send(Err(RenderError::NoAdapter(e)));
@@ -622,6 +650,19 @@ fn spawn(
             let pane = Arc::new(Pane::new(thread_tx.clone(), camera.state(1.0), facts));
             let view = View::new(&r.gpu, &r.renderer, software, &r.night);
             store.in_process(&r.gpu);
+            let (wait_tx, wait_rx) = mpsc::channel::<(wgpu::Device, wgpu::SubmissionIndex)>();
+            let notify_tx = thread_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("mcbench-gpu-wait".into())
+                .spawn(move || {
+                    while let Ok((device, submission)) = wait_rx.recv() {
+                        let _ = device.poll(wgpu::PollType::Wait {
+                            submission_index: Some(submission),
+                            timeout: None,
+                        });
+                        let _ = notify_tx.send(Job::GpuDone);
+                    }
+                });
             let live = Live {
                 pane: pane.clone(),
                 view,
@@ -633,7 +674,9 @@ fn spawn(
                 time: TimeOfDay::Day,
                 overlays: Overlays::default(),
                 changed: false,
-                drawing: None,
+                drawing: VecDeque::new(),
+                draws_since_take: 0,
+                last_taken_ms: 0.0,
                 seq: 0,
                 kept: VecDeque::new(),
                 patches: Vec::new(),
@@ -643,10 +686,14 @@ fn spawn(
                 failed: stopped,
                 software,
                 tx: thread_tx,
+                wait_tx,
                 // A device lost while starting is made again at once, as
                 // any lost device (Thread::turn).
                 lost: waited.err().map(|e| e.0),
                 dead: stopped,
+                cull: store::CullScratch::default(),
+                hiz: hiz::HizInputs::default(),
+                pending_uploads: Vec::new(),
             };
             let mut t = Thread {
                 rx,
@@ -692,13 +739,37 @@ impl Draw {
         memory_limit: u64,
         bound: Duration,
     ) -> Result<Draw, RenderError> {
+        Self::open_with_window(paths, choice, memory_limit, bound, None)
+    }
+
+    /// Use the window's queue for both live scenes and GPUI presentation.
+    #[cfg(target_os = "linux")]
+    pub fn for_window(
+        assets: &mcbench_render::Assets,
+        gpu: WindowGpu,
+    ) -> Result<Self, RenderError> {
+        let paths = paths_of(assets);
+        let choice = Choice {
+            software: false,
+            software_vulkan: paths.software_vulkan.clone(),
+        };
+        Self::open_with_window(paths, choice, store::default_bytes(false), STAGE, Some(gpu))
+    }
+
+    fn open_with_window(
+        paths: Paths,
+        choice: Choice,
+        memory_limit: u64,
+        bound: Duration,
+        window: Option<WindowGpu>,
+    ) -> Result<Draw, RenderError> {
         let start = Start {
             paths,
             choice,
             memory_limit,
             bound,
         };
-        let (running, report, pane) = spawn(&start, 0, false)?;
+        let (running, report, pane) = spawn(&start, 0, false, window)?;
         Ok(Draw {
             report,
             pane,
@@ -797,7 +868,7 @@ impl Draw {
                 break (running.tx.clone(), running.id);
             }
             let id = self.started.fetch_add(1, Ordering::SeqCst);
-            let (fresh, _, _) = spawn(&self.start, id, true)?;
+            let (fresh, _, _) = spawn(&self.start, id, true, None)?;
             stage.begin(label);
             let mut current = self.current.lock().unwrap();
             match &*current {
@@ -1003,35 +1074,18 @@ impl Thread {
                 self.turn();
                 continue;
             }
-            let job = if let Some(drawing) = &self.live.drawing {
-                match self.rx.try_recv() {
-                    Ok(job) => Some(job),
-                    Err(TryRecvError::Empty) => {
-                        // The frame's GPU work waited for a millisecond at a time.
-                        let _ = self.r.gpu.device.poll(wgpu::PollType::Wait {
-                            submission_index: Some(drawing.gpu.submission.clone()),
-                            timeout: Some(std::time::Duration::from_millis(1)),
-                        });
-                        None
-                    }
-                    Err(TryRecvError::Disconnected) => return,
-                }
-            } else {
-                match self.rx.recv() {
-                    Ok(job) => Some(job),
-                    Err(_) => return,
-                }
+            let job = match self.rx.recv() {
+                Ok(job) => job,
+                Err(_) => return,
             };
-            if let Some(job) = job {
-                dispatch(
-                    &mut self.live,
-                    &self.r,
-                    &mut self.queue,
-                    &mut self.quit,
-                    &mut Access::Write(&mut self.store),
-                    job,
-                );
-            }
+            dispatch(
+                &mut self.live,
+                &self.r,
+                &mut self.queue,
+                &mut self.quit,
+                &mut Access::Write(&mut self.store),
+                job,
+            );
             self.turn();
         }
     }
@@ -1057,7 +1111,7 @@ impl Thread {
         if self.dead.is_some() {
             return;
         }
-        let health = self.r.gpu.health.lock().unwrap();
+        let health = self.r.gpu.health();
         let (lost, error) = (health.lost.clone(), health.error.clone());
         drop(health);
         if let Some(reason) = lost.or(self.live.lost.take()) {
@@ -1085,7 +1139,9 @@ impl Thread {
     // waited for), and its blueprint with them written back.
     fn settle_shown(&mut self) {
         loop {
-            self.live.install_held(&self.r, &mut self.store);
+            if !self.live.held.is_empty() {
+                self.live.install_held(&self.r, &mut self.store);
+            }
             if !self.live.patching && !self.live.patches.is_empty() {
                 self.live.send_batch(&self.r, &mut self.store);
             }
@@ -1104,17 +1160,16 @@ impl Thread {
                 Err(_) => return,
             }
         }
+        crate::gpu::flush_pending_uploads(&self.r.gpu, &mut self.live.pending_uploads);
         if let Some(shown) = &mut self.live.shown {
             if shown.stale {
-                let current = shown
-                    .current
-                    .as_ref()
-                    .expect("the blueprint is home once no batch is out");
-                self.store
-                    .worlds
-                    .get_mut(&shown.name)
-                    .expect("the shown world is kept")
-                    .blueprint = current.bytes();
+                if let Some(current) = shown.current.as_ref() {
+                    self.store
+                        .worlds
+                        .get_mut(&shown.name)
+                        .expect("the shown world is kept")
+                        .blueprint = Arc::new(current.bytes());
+                }
                 shown.stale = false;
             }
         }
@@ -1146,8 +1201,10 @@ impl Thread {
             let mut assets = Assets::load(&self.paths)?;
             let renderer = Shots::new(&gpu, &assets.atlas, COLOR);
             assets.atlas.levels = Vec::new();
-            self.live.drawing = None;
+            self.live.drawing.clear();
+            self.live.draws_since_take = 0;
             self.live.kept.clear();
+            self.live.pending_uploads.clear();
             self.live.view = View::new(&gpu, &renderer, self.live.software, &self.r.night);
             if let (Some(name), Some(mut old)) = (shown, old) {
                 let lit = old.lit.take().expect("the shown world keeps its lit world");
@@ -1192,7 +1249,7 @@ impl Thread {
     // to the live view's seam, 4). A start that fails answers its sentence
     // and the renderer stays stopped, for the next request to try again.
     fn remake(&mut self) -> Result<(), RenderError> {
-        let (r, waited) = make(&self.paths, &self.choice).map_err(RenderError::NoAdapter)?;
+        let (r, waited) = make(&self.paths, &self.choice, None).map_err(RenderError::NoAdapter)?;
         if let Err(e) = waited {
             return Err(RenderError::DeviceLost(format!(
                 "The graphics device was lost: {}",
@@ -1204,6 +1261,7 @@ impl Thread {
         self.live.unshow(&mut self.store);
         self.live.held.clear();
         self.live.kept.clear();
+        self.live.pending_uploads.clear();
         self.live.lost = None;
         let software = r.gpu.report().software;
         self.live.software = software;
@@ -1423,15 +1481,24 @@ impl Thread {
         // read again; a shown world the request let go is shown no more.
         if let Some(shown) = &mut self.live.shown {
             match self.store.worlds.get(&shown.name) {
-                Some(kept) if replaced.as_deref() == Some(shown.name.as_str()) => {
-                    match Current::read(&kept.blueprint) {
-                        Ok(current) => {
-                            shown.current = Some(current);
-                            shown.stale = false;
-                            self.live.changed = true;
+                Some(_) if replaced.as_deref() == Some(shown.name.as_str()) => {
+                    if self
+                        .store
+                        .scenes
+                        .get(&(shown.name.clone(), None))
+                        .is_some_and(|s| !s.entities.is_empty())
+                    {
+                        match self.r.assets.entity() {
+                            Ok(entity) => self.r.renderer.entity_atlas(&self.r.gpu, &entity.atlas),
+                            Err(e) => {
+                                self.live.fail(&e);
+                                return;
+                            }
                         }
-                        Err(e) => self.live.fail(&e),
                     }
+                    shown.current = None;
+                    shown.stale = false;
+                    self.live.changed = true;
                 }
                 Some(_) => {}
                 None => {
@@ -1482,18 +1549,9 @@ fn dispatch(
                 }
                 _ => None,
             };
-            let lost = std::cell::RefCell::new(None);
-            let Live {
-                camera,
-                view,
-                shown,
-                ..
-            } = live;
-            let terrain = |x: f64, z: f64| terrain(view, r, store, shown.as_ref(), &lost, x, z);
+            let Live { camera, shown, .. } = live;
+            let terrain = |x: f64, z: f64| terrain(store, shown.as_ref(), x, z);
             camera.input(&input, now, hit, &terrain);
-            if let Some(e) = lost.into_inner() {
-                live.lost = Some(e);
-            }
             live.changed = true;
         }
         Job::Overlays(overlays) => {
@@ -1507,37 +1565,24 @@ fn dispatch(
         Job::Pick(seq, at, answer) => {
             let t = crate::now_ms();
             let pick = live.pick(r, access.store(), seq, at);
-            live.pane
-                .stats
-                .lock()
-                .unwrap()
-                .pick_ms
-                .push(crate::now_ms() - t);
+            push_stat(
+                &mut live.pane.stats.lock().unwrap().pick_ms,
+                crate::now_ms() - t,
+            );
             answer(pick);
         }
-        Job::Taken => {}
+        Job::Taken => {
+            live.last_taken_ms = crate::now_ms();
+            live.draws_since_take = live.drawing.len();
+        }
+        Job::GpuDone => {}
         Job::Patched(generation, returned) => {
             live.patching = false;
             live.held.push((generation, returned));
-            if let Access::Write(store) = access {
-                live.install_held(r, store);
-            }
         }
         Job::LoseDevice => r.gpu.device.destroy(),
         Job::Terrain(x, z, reply) => {
-            let lost = std::cell::RefCell::new(None);
-            let _ = reply.send(terrain(
-                &live.view,
-                r,
-                access.store(),
-                live.shown.as_ref(),
-                &lost,
-                x,
-                z,
-            ));
-            if let Some(e) = lost.into_inner() {
-                live.lost = Some(e);
-            }
+            let _ = reply.send(terrain(access.store(), live.shown.as_ref(), x, z));
         }
         Job::Account(reply) => {
             let _ = reply.send(account(live, r, access.store()));
@@ -1559,15 +1604,28 @@ fn turn(
     while let Ok(job) = rx.try_recv() {
         dispatch(live, r, queue, quit, access, job);
     }
+    if let Err(e) = live.finish_drawing(r) {
+        live.lost = Some(e.0);
+        return;
+    }
     if let Access::Write(store) = access {
-        live.install_held(r, store);
-        if !live.patching && !live.patches.is_empty() {
+        if !live.held.is_empty() {
+            live.install_held(r, store);
+        }
+        if !live.patching && !live.patches.is_empty() && live.held.is_empty() {
             live.send_batch(r, store);
         }
+        if live.time == TimeOfDay::Night {
+            if let Some(shown) = &live.shown {
+                if let Some(scene) = store.scenes.get_mut(&(shown.name.clone(), None)) {
+                    if let Some(upload) = scene.flush_dirty_lights(&r.gpu) {
+                        live.pending_uploads.push(upload);
+                    }
+                }
+            }
+        }
     }
-    if let Err(e) = live.pump(r, access.store()) {
-        live.lost = Some(e.0);
-    }
+    live.maybe_draw(r, access.store());
 }
 
 fn account(live: &Live, r: &Ready, store: &Store) -> Accounting {
@@ -1607,19 +1665,11 @@ fn account(live: &Live, r: &Ready, store: &Store) -> Accounting {
     }
 }
 
-// BlueMap's map.terrainHeightAt over the shown world (View::height: a ray
-// down against the drawn tile under x, z), with the bridge's floor within
-// the build's footprint: at least its middle height less 3
-// (web/bluemap-view.mjs:127-136). Minecraft's coordinates.
-fn terrain(
-    view: &View,
-    r: &Ready,
-    store: &Store,
-    shown: Option<&LiveWorld>,
-    lost: &std::cell::RefCell<Option<String>>,
-    x: f64,
-    z: f64,
-) -> Option<f64> {
+// BlueMap's map.terrainHeightAt over the shown world (exact CPU vertical ray
+// against the drawn tile's front-facing opaque and translucent quads under
+// x, z), with the bridge's floor within the build's footprint: at least its
+// middle height less 3 (web/bluemap-view.mjs:127-136). Minecraft's coordinates.
+fn terrain(store: &Store, shown: Option<&LiveWorld>, x: f64, z: f64) -> Option<f64> {
     let shown = shown?;
     let scene = store.scenes.get(&(shown.name.clone(), None))?;
     let y = store.worlds[&shown.name].y_offset;
@@ -1627,24 +1677,10 @@ fn terrain(
         mcbench_renderer::mesh::cell(x.floor() as i32),
         mcbench_renderer::mesh::cell(z.floor() as i32),
     );
-    let mut ranges: Vec<(&wgpu::Buffer, u32, u32)> = Vec::new();
-    if let Some(&(b, first, n)) = scene.arena.ranges.get(&at) {
-        ranges.push((&scene.arena.batches.buffers[b].0, first, n));
-    }
-    if let Some(t) = &scene.translucent {
-        ranges.extend(t.tile_runs(at));
-    }
-    let height = if ranges.is_empty() {
-        None
-    } else {
-        match view.height(&r.gpu, &r.renderer, &ranges, y, x, z) {
-            Ok(h) => h,
-            Err(e) => {
-                *lost.borrow_mut() = Some(e.0);
-                None
-            }
-        }
-    };
+    let height = scene
+        .geometry
+        .get(&at)
+        .and_then(|g| g.heights.height_at(at.0, at.1, y, x, z));
     let b = shown.bounds;
     if x < b.min[0] as f64
         || x > b.max[0] as f64 + 1.0
@@ -1661,12 +1697,13 @@ fn terrain(
 }
 
 impl Live {
-    // A frame on the GPU given up: its ring slot's mapping cancelled, so the
-    // slot can be drawn into again.
+    // Every frame on the GPU given up: its ring/surface slots released so they
+    // can be drawn into again.
     fn drop_drawing(&mut self) {
-        if let Some(d) = self.drawing.take() {
+        while let Some(d) = self.drawing.pop_front() {
             self.view.release(&d.gpu);
         }
+        self.draws_since_take = usize::from(self.pane.slot.lock().unwrap().is_some());
     }
 
     fn fail(&mut self, sentence: &str) {
@@ -1692,6 +1729,7 @@ impl Live {
     fn unshow(&mut self, store: &mut Store) {
         self.drop_drawing();
         self.patches.clear();
+        self.pending_uploads.clear();
         self.gliding = None;
         if self.shown.take().is_some() {
             store.pinned = None;
@@ -1717,6 +1755,7 @@ impl Live {
             let key = (name.clone(), None);
             // Its whole scene with its lit world (one whose lit world went to
             // a newer scene is made again).
+            let mut inserted_scene = false;
             if !store.scenes.get(&key).is_some_and(|s| s.lit.is_some()) {
                 let (scene, _) = store::make_scene(&r.assets, &r.gpu, kept, None, &mut |_| {})
                     .map_err(|e| match e {
@@ -1724,6 +1763,7 @@ impl Live {
                         Failure::Cancelled => unreachable!("nothing cancels a scene"),
                     })?;
                 store.put_scene(key.clone(), scene);
+                inserted_scene = true;
             }
             let scene = &store.scenes[&key];
             // The renderer's answers, 2: a world that does not fit beside the
@@ -1736,13 +1776,15 @@ impl Live {
             let needs = scene.cpu_bytes() + gpu + self.view.bytes_at(&r.gpu, size);
             let limit = store.limits.bytes;
             if needs > limit {
+                if inserted_scene {
+                    store.scenes.remove(&key);
+                }
                 let mb = |b: u64| (b as f64 / 1e6).round() as u64;
                 return Err(format!("This world needs about {} MB to draw and the renderer's limit on this computer is {} MB", mb(needs), mb(limit)));
             }
             if !scene.entities.is_empty() {
                 r.renderer.entity_atlas(&r.gpu, &r.assets.entity()?.atlas);
             }
-            let current = Current::read(&store.worlds[name].blueprint)?;
             store.pinned = Some(name.clone());
             Ok(LiveWorld {
                 name: name.clone(),
@@ -1750,7 +1792,7 @@ impl Live {
                 revision: shown.revision,
                 tick: 0,
                 bounds: shown.bounds,
-                current: Some(current),
+                current: None,
                 stale: false,
             })
         })();
@@ -1816,11 +1858,17 @@ impl Live {
         let Some(scene) = store.scenes.get_mut(&(shown.name.clone(), None)) else {
             return;
         };
-        let (Some(mut lit), Some(mut current)) = (scene.lit.take(), shown.current.take()) else {
-            unreachable!("the shown world's lit world and blueprint are home between batches")
+        let Some(mut lit) = scene.lit.take() else {
+            unreachable!("the shown world's lit world is home between batches")
+        };
+        let current = shown.current.take();
+        let blueprint = if current.is_none() {
+            Some(store.worlds[&shown.name].blueprint.clone())
+        } else {
+            None
         };
         let batch = std::mem::take(&mut self.patches);
-        self.pane.stats.lock().unwrap().batches.push(batch.len());
+        push_stat(&mut self.pane.stats.lock().unwrap().batches, batch.len());
         self.patching = true;
         shown.stale = true;
         let (assets, tx, generation, y) = (
@@ -1830,7 +1878,35 @@ impl Live {
             store.worlds[&shown.name].y_offset,
         );
         rayon::spawn(move || {
-            let result = world::apply(&mut lit, &mut current, &assets, y, &batch);
+            let mut current = match current {
+                Some(c) => Some(c),
+                None => match Current::read(blueprint.as_ref().expect("blueprint present")) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        let _ = tx.send(Job::Patched(
+                            generation,
+                            Box::new(Returned {
+                                lit,
+                                current: None,
+                                result: Err(e),
+                            }),
+                        ));
+                        return;
+                    }
+                },
+            };
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                world::apply(
+                    &mut lit,
+                    current.as_mut().expect("current present"),
+                    &assets,
+                    y,
+                    &batch,
+                )
+            })) {
+                Ok(res) => res,
+                Err(_) => Err("The live world patch worker panicked".into()),
+            };
             let _ = tx.send(Job::Patched(
                 generation,
                 Box::new(Returned {
@@ -1845,6 +1921,7 @@ impl Live {
     // The batches back from rayon's threads written into the shown world's
     // scene, with the lit world and blueprint they took, in order.
     fn install_held(&mut self, r: &Ready, store: &mut Store) {
+        let night = self.time == TimeOfDay::Night;
         for (generation, returned) in std::mem::take(&mut self.held) {
             assert_eq!(
                 generation, self.generation,
@@ -1861,25 +1938,35 @@ impl Live {
                 .scenes
                 .get_mut(&(shown.name.clone(), None))
                 .expect("the shown world's scene is kept");
-            shown.current = Some(current);
+            shown.current = current;
             match result {
                 Ok(patched) if !self.failed => {
-                    let meshed: Vec<(i32, i32)> =
-                        patched.meshed.iter().map(|(at, _)| *at).collect();
+                    let meshed = patched.touched.clone();
                     let (apply_ms, mesh_ms) = (patched.apply_ms, patched.mesh_ms);
                     let (revision, tick) = (patched.revision, patched.tick);
                     let entities = patched.entities.clone();
                     let t = crate::now_ms();
-                    if let Err(e) = world::install(scene, &r.gpu, &r.assets, y, patched) {
-                        scene.lit = Some(lit);
-                        self.lost = Some(e.0);
-                        continue;
+                    match world::install(scene, &r.gpu, &r.assets, y, patched, night) {
+                        Ok(upload) => {
+                            if let Some(u) = upload {
+                                self.pending_uploads.push(u);
+                            }
+                        }
+                        Err(e) => {
+                            scene.lit = Some(lit);
+                            self.lost = Some(e.0);
+                            continue;
+                        }
                     }
                     shown.revision = revision;
                     shown.tick = tick;
                     let install_ms = crate::now_ms() - t;
-                    // The tick's entities, lit by the world after it.
-                    if !entities.is_empty() {
+                    // The tick's entities, lit by the world after it. Skip JSON
+                    // parsing and lazy entity-atlas loading when no entities exist
+                    // and no entities were previously gliding.
+                    if !entities.is_empty()
+                        && (self.gliding.is_some() || entities.trim_ascii() != b"[]")
+                    {
                         if let Err(e) = self.glide(r, &lit, y, &entities) {
                             scene.lit = Some(lit);
                             self.fail(&format!(
@@ -1890,10 +1977,10 @@ impl Live {
                     }
                     scene.lit = Some(lit);
                     let mut stats = self.pane.stats.lock().unwrap();
-                    stats.meshed.push(meshed);
-                    stats.apply_ms.push(apply_ms);
-                    stats.mesh_ms.push(mesh_ms);
-                    stats.install_ms.push(install_ms);
+                    push_stat(&mut stats.meshed, meshed);
+                    push_stat(&mut stats.apply_ms, apply_ms);
+                    push_stat(&mut stats.mesh_ms, mesh_ms);
+                    push_stat(&mut stats.install_ms, install_ms);
                     drop(stats);
                     self.changed = true;
                 }
@@ -1911,6 +1998,9 @@ impl Live {
     fn glide(&mut self, r: &Ready, lit: &Lit, y: i32, bytes: &[u8]) -> Result<(), String> {
         let list: Vec<Value> = serde_json::from_slice(bytes)
             .map_err(|e| format!("The entities are not a JSON list: {e}"))?;
+        if list.is_empty() && self.gliding.is_none() {
+            return Ok(());
+        }
         // At the page's heights, as the kept world's (server/shot-world.js:199).
         let list: Vec<Value> = list
             .into_iter()
@@ -1937,81 +2027,127 @@ impl Live {
         Ok(())
     }
 
-    // A frame delivered when its rows are mapped; a frame drawn when one is
-    // due.
-    fn pump(&mut self, r: &Ready, store: &Store) -> Result<(), crate::gpu::DeviceError> {
-        let _ = r.gpu.device.poll(wgpu::PollType::Poll);
-        if self
+    // Deliver in submission order. A shared texture is ready for sampling
+    // as soon as the draw is queued. A CPU frame needs a completed map.
+    // GPUI drives the shared device. Poll private devices for map callbacks.
+    fn finish_drawing(&mut self, r: &Ready) -> Result<(), crate::gpu::DeviceError> {
+        if !r.gpu.shared() {
+            let _ = r.gpu.device.poll(wgpu::PollType::Poll);
+        }
+        if self.drawing.is_empty() {
+            return Ok(());
+        }
+        let mut delivered = false;
+        while self
             .drawing
-            .as_ref()
+            .front()
             .is_some_and(|d| d.gpu.mapped.load(Ordering::SeqCst))
         {
-            let d = self.drawing.take().unwrap();
+            let d = self.drawing.pop_front().unwrap();
             let mapped = crate::now_ms();
-            let bgra = self.view.read(&d.gpu)?;
+            let data = self.view.take_frame(&d.gpu)?;
             let read = crate::now_ms();
-            let frame = Frame::new(
-                d.kept.seq,
-                d.kept.view.clone(),
-                d.revision,
-                d.gpu.size,
-                d.anchors,
-                d.camera,
-                d.time,
-                bgra,
-            );
+            let frame = match data {
+                view::FrameData::Texture(texture) => Frame::from_texture(
+                    d.kept.seq,
+                    d.kept.view.clone(),
+                    d.revision,
+                    d.anchors,
+                    d.camera,
+                    d.time,
+                    texture,
+                ),
+                view::FrameData::Bgra(bgra) => Frame::new(
+                    d.kept.seq,
+                    d.kept.view.clone(),
+                    d.revision,
+                    d.gpu.size,
+                    d.anchors,
+                    d.camera,
+                    d.time,
+                    bgra,
+                ),
+                #[cfg(target_os = "macos")]
+                view::FrameData::Surface(surface) => Frame::from_surface(
+                    d.kept.seq,
+                    d.kept.view.clone(),
+                    d.revision,
+                    d.gpu.size,
+                    d.anchors,
+                    d.camera,
+                    d.time,
+                    surface,
+                ),
+            };
             self.pane.deliver(frame);
             *self.pane.camera.lock().unwrap() = d.camera;
             {
                 let mut stats = self.pane.stats.lock().unwrap();
                 stats.frames += 1;
-                stats.draw_ms.push(mapped - d.gpu.started);
-                stats.readback_ms.push(read - mapped);
+                push_stat(&mut stats.draw_ms, mapped - d.gpu.started);
+                push_stat(&mut stats.readback_ms, read - mapped);
                 stats.entities.push_back((d.kept.seq, d.entities));
                 while stats.entities.len() > 256 {
                     stats.entities.pop_front();
                 }
             }
             self.kept.push_back(d.kept);
-            while self.kept.len() > 3 {
+            while self.kept.len() > 4 {
                 self.kept.pop_front();
             }
+            delivered = true;
+        }
+        if delivered {
             self.pane.wake();
         }
-        let now = crate::now_ms();
-        let gliding = self.gliding.as_ref().is_some_and(|g| g.tracker.moving(now));
-        let due = (self.changed || gliding || self.camera.moving(now))
-            && self.visible
-            && !self.failed
-            && self.drawing.is_none()
-            && self.size.is_some()
-            && self
-                .shown
-                .as_ref()
-                .is_some_and(|s| store.scenes.contains_key(&(s.name.clone(), None)))
-            && self.pane.slot.lock().unwrap().is_none();
-        if due {
-            self.draw(r, store, now);
-        }
         Ok(())
+    }
+
+    // Starts up to 2 pipelined GPU frames per consumer `take()` when the
+    // consumer is actively taking frames, and falls back to 1 frame per `take()`
+    // when idle — zero GPU spinning while a frame waits untaken in `pane.slot`.
+    fn maybe_draw(&mut self, r: &Ready, store: &Store) {
+        const MAX_IN_FLIGHT: usize = 2;
+        loop {
+            let now = crate::now_ms();
+            let gliding = self.gliding.as_ref().is_some_and(|g| g.tracker.moving(now));
+            if !(self.changed || gliding || self.camera.moving(now))
+                || !self.visible
+                || self.failed
+                || self.drawing.len() >= MAX_IN_FLIGHT
+                || self.size.is_none()
+                || !self
+                    .shown
+                    .as_ref()
+                    .is_some_and(|s| store.scenes.contains_key(&(s.name.clone(), None)))
+            {
+                break;
+            }
+            let active_consumer = self.last_taken_ms > 0.0 && (now - self.last_taken_ms) < 50.0;
+            // Shared frames are ready as soon as the draw is submitted.
+            // A second draw here would overwrite a frame before the UI can take it.
+            let credit_limit = if active_consumer && !r.gpu.shared() {
+                MAX_IN_FLIGHT
+            } else {
+                1
+            };
+            if self.draws_since_take >= credit_limit {
+                break;
+            }
+            self.draw(r, store, now);
+            if self.failed {
+                break;
+            }
+        }
     }
 
     fn draw(&mut self, r: &Ready, store: &Store, now: f64) {
         let pane = self.size.expect("a size before a draw");
         let size = self.frame_size(pane);
         {
-            let lost = std::cell::RefCell::new(None);
-            let Live {
-                camera,
-                view,
-                shown,
-                ..
-            } = self;
-            let terrain = |x: f64, z: f64| terrain(view, r, store, shown.as_ref(), &lost, x, z);
+            let Live { camera, shown, .. } = self;
+            let terrain = |x: f64, z: f64| terrain(store, shown.as_ref(), x, z);
             camera.update(now, &terrain);
-            if let Some(e) = lost.into_inner() {
-                self.lost = Some(e);
-            }
         }
         let aspect = pane.width.max(1) as f64 / pane.height.max(1) as f64;
         let lens = self.camera.lens(aspect);
@@ -2082,9 +2218,38 @@ impl Live {
             }
         };
         let shown = self.shown.as_ref().expect("a shown world before a draw");
+        let view_mat = view::scene_view(&lens, y);
+        let frustum = crate::camera::Frustum::from_view_proj(&view_mat, &lens.proj, lens.linear);
+        let ortho_to_cam = lens
+            .linear
+            .then_some([view_mat[2], view_mat[6], view_mat[10]]);
+        let ps = store::proj_scale(&lens.proj, size);
+        let solid_hsr = r.gpu.info.transient_saves_memory == Some(true);
+        scene.cull_unit_into(
+            &frustum,
+            eye,
+            ortho_to_cam,
+            ps,
+            64.0,
+            solid_hsr,
+            &mut self.cull,
+        );
+        self.hiz
+            .from_cull(&self.cull, self.generation, scene.unit_layout_version);
+        scene.cull_opaque_into(&frustum, &mut self.cull);
+        let frame_slot = self.view.next_frame_slot();
+        let translucent = scene
+            .translucent
+            .as_ref()
+            .map(|t| t.ordered_in_frustum_slot(&r.gpu, eye, Some(&frustum), frame_slot));
+        let unit_draws = scene.unit_draws(&self.cull);
+        let block_runs = self.cull.opaque_runs.as_slice();
         let draws = Draws {
+            unit: Some(unit_draws),
+            hiz: Some(&self.hiz),
             blocks: scene.block_batches(),
-            translucent: scene.translucent.as_ref().map(|t| t.ordered(&r.gpu, eye)),
+            block_runs: Some(block_runs),
+            translucent,
             solid: if self.gliding.is_some() {
                 solid.as_ref()
             } else {
@@ -2113,8 +2278,10 @@ impl Live {
             size,
             &overlays,
             self.time,
+            &mut self.pending_uploads,
         );
-        self.drawing = Some(Drawing {
+        let sub = gpu.submission.clone();
+        self.drawing.push_back(Drawing {
             gpu,
             kept,
             revision: shown.revision,
@@ -2123,6 +2290,14 @@ impl Live {
             time: self.time,
             entities: positions,
         });
+        self.draws_since_take += 1;
+        if r.gpu.shared() {
+            if let Err(e) = self.finish_drawing(r) {
+                self.lost = Some(e.0);
+            }
+        } else {
+            let _ = self.wait_tx.send((r.gpu.device.clone(), sub));
+        }
         self.changed = false;
     }
 
@@ -2144,10 +2319,11 @@ impl Live {
             at[0] as f64 / k.pane[0] as f64 * 2.0 - 1.0,
             1.0 - at[1] as f64 / k.pane[1] as f64 * 2.0,
         ];
+        crate::gpu::flush_pending_uploads(&r.gpu, &mut self.pending_uploads);
         let hit = match self.view.pick(
             &r.gpu,
             &r.renderer,
-            &scene.arena.batches,
+            scene,
             &k.lens,
             y,
             scene.bounds,
@@ -2160,14 +2336,26 @@ impl Live {
                 return None;
             }
         };
-        let (buffer, quad, axis) = hit;
-        let (&tile, &(_, first, _)) = scene
-            .arena
-            .ranges
-            .iter()
-            .find(|(_, &(b, first, n))| b == buffer && quad >= first && quad < first + n)?;
-        let packed = scene.geometry[&tile].blocks[(quad - first) as usize];
-        let b = crate::scene::unpack_block(packed, tile);
+        let (b, axis) = match hit {
+            view::PickHit::Block(b, axis) => (b, axis),
+            view::PickHit::General(buffer, quad, axis) => {
+                let mut found = None;
+                'outer: for (&tile, geom) in &scene.geometry {
+                    if geom.opaque_count == 0 {
+                        continue;
+                    }
+                    for live in &geom.section_data {
+                        let s = live.opaque;
+                        if s.len > 0 && s.buf == buffer && quad >= s.off && quad < s.off + s.len {
+                            let packed = live.blocks[(quad - s.off) as usize];
+                            found = Some((crate::scene::unpack_block(packed, tile), axis));
+                            break 'outer;
+                        }
+                    }
+                }
+                found?
+            }
+        };
         let n: [i8; 3] = match axis {
             1 => [1, 0, 0],
             2 => [-1, 0, 0],

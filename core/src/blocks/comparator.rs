@@ -26,8 +26,9 @@ fn mode(l: &Level) -> u16 {
     property!(l, "mode", ["compare", "subtract"])
 }
 
+#[inline(always)]
 fn is_subtract(l: &Level, state: State) -> bool {
-    l.reg.value_name(state, mode(l)) == "subtract"
+    l.blocks.comparator_subtract[state as usize]
 }
 
 // ComparatorBlock.updateShape.

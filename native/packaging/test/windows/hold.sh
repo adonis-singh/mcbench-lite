@@ -1,14 +1,14 @@
 # hold.sh: the take, the boot, the stop and the release of the Windows VM's
 # hold slot for stage five's VM scripts (vm-test.sh, vm-build.sh), sourced by
-# them on adipc from a tree brought there by content (COMMON's rsync line).
+# them on linux-host from a tree brought there by content (COMMON's rsync line).
 #
 # The sequence, in the VM owner's lines (native/tools/winvm/env.sh, the two
 # slots of 2026-11-17):
 #   export WINVM_SLOT=hold                         first, before anything else
 #   line="<who>, overlay <path>, pid $$, started $(date '+%Y-%m-%d %H:%M:%S')"
-#   bash ~/mcbench-native-scratch/winvm/scripts/lock.sh take "$line" 3600
+#   bash ~/mcbench-scratch/winvm/scripts/lock.sh take "$line" 3600
 #   export WINVM_LOCK_LINE="$line"
-#   source ~/mcbench-native-scratch/winvm/scripts/env.sh     only after the take
+#   source ~/mcbench-scratch/winvm/scripts/env.sh     only after the take
 #   an overlay of our own on the never-written base win11-tools, with our own
 #     copies of its OVMF vars and TPM state
 #   vm_start <disk> <vars> <tpm> [qemu args]; wait_ssh 900
@@ -19,7 +19,7 @@
 # The hold slot's VM runs on host threads 20-23, pinned by vm_start in
 # systemd scopes under mcbench.slice (no taskset or scope here), with 12G unless WINVM_MEM says otherwise; those threads are
 # outside the shared pool, so a hold is the slot's LOCK only. vm_start
-# refuses with a sentence when adipc has less memory available than the
+# refuses with a sentence when linux-host has less memory available than the
 # slot's size plus 8 GB: the script then ends through the trap; run it again
 # later, never in a loop. QEMU is stopped only by stop.sh, through the slot's
 # pid file that vm_start wrote. The check slot's cache disk is never attached
@@ -30,8 +30,8 @@
 # interrupted.
 
 export WINVM_SLOT=hold
-WINVM="$HOME/mcbench-native-scratch/winvm"
-S5WIN="$HOME/mcbench-native-scratch/s5/win"
+WINVM="$HOME/mcbench-scratch/winvm"
+S5WIN="$HOME/mcbench-scratch/s5/win"
 OVERLAY="$S5WIN/run"
 # The base the overlay is made on: win11-tools (no WSL) unless the caller
 # names another in WINVM_HOLD_BASE, such as win11-tools-wsl (WSL installed
@@ -84,11 +84,11 @@ hold_take() {
 
 # hold_boot [qemu arguments]: starts the VM on the overlay and waits for ssh.
 hold_boot() {
-  # COMMON's rule for adipc: no VM start while MemAvailable is under 12 GB
+  # COMMON's rule for linux-host: no VM start while MemAvailable is under 12 GB
   # (vm_start itself refuses under the slot's size plus 8 GB).
   local avail_kib
   avail_kib=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
-  [ "$avail_kib" -ge $((12 * 1024 * 1024)) ] || { echo "hold.sh: adipc has $((avail_kib / 1048576)) GB available, under the 12 GB a VM start needs; run again later" >&2; exit 1; }
+  [ "$avail_kib" -ge $((12 * 1024 * 1024)) ] || { echo "hold.sh: linux-host has $((avail_kib / 1048576)) GB available, under the 12 GB a VM start needs; run again later" >&2; exit 1; }
   hold_started=1
   vm_start "$OVERLAY/disk.qcow2" "$OVERLAY/vars.fd" "$OVERLAY/tpm" "$@"
   wait_ssh 900

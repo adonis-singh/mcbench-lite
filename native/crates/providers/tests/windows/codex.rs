@@ -331,6 +331,7 @@ pub async fn windows_wsl_codex_applies_a_patch_in_its_box_from_its_execute_only_
         ]
         .map(String::from)
         .into(),
+        skills: Vec::new(),
     };
     let out = std::process::Command::new(&wsl.program)
         .args(mcbench_providers::harness::codex_cli::wsl_box_args(

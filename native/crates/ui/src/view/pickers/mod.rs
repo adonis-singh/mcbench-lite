@@ -36,14 +36,14 @@ pub mod resolution;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::controls::popover::PopoverState;
 use super::{Activate, theme};
 
 /// Where an element was last drawn (the resolution slider's track).
-pub type Bounds = Rc<Cell<gpui_kit::Bounds<Pixels>>>;
+pub type Bounds = Rc<Cell<gpui::Bounds<Pixels>>>;
 
 pub use super::controls::popover::Entry;
 
@@ -128,7 +128,7 @@ pub fn panel(
 
 /// A new, empty bounds (the resolution slider's track).
 pub fn bounds() -> Bounds {
-    Rc::new(Cell::new(gpui_kit::Bounds::default()))
+    Rc::new(Cell::new(gpui::Bounds::default()))
 }
 
 /// The word as `text-transform: capitalize` draws it (the effort's).

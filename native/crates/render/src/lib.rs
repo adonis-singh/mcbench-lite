@@ -64,7 +64,7 @@
 //! renderer can build with other patch versions than the helper's own lock
 //! holds; the drawing crate pins the ones that matter (`wgpu` and the
 //! encoders) with `=` versions, or `native/Cargo.lock` is updated to the same
-//! versions when it joins. Checked on adipc with `native-stage2` 0ca58bb's
+//! versions when it joins. Checked on linux-host with `native-stage2` 0ca58bb's
 //! `native/draw` and `renderer/` as a path dependency of `mcbench-tools`:
 //! `cargo check` passed, no file of `native/draw`, `renderer/` or `core/`
 //! changed (their `Cargo.lock` included), and the workspace resolved the

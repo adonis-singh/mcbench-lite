@@ -16,8 +16,6 @@ mcbench-store.workspace = true
 mcbench-tools.workspace = true
 mcbench-providers.workspace = true
 mcbench-json.workspace = true
-mcbench-sandbox.workspace = true
-mcbench-world.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -29,7 +27,3 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time
 
 [lints]
 workspace = true
-
-[[test]]
-name = "harness_diff"
-harness = false

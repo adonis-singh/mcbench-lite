@@ -6,7 +6,7 @@
 
 use crate::assets::Atlas;
 use crate::camera::{fog_range, to_f32, Camera, Frame, MAX_CAMERA_DISTANCE};
-use crate::scene::{Instance, INSTANCE_BYTES};
+use crate::scene::{Instance, INSTANCE_BYTES, UNIT_QUAD_BYTES};
 use std::sync::{Arc, Mutex};
 
 pub const SAMPLES: u32 = 4;
@@ -15,14 +15,17 @@ pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SURFACE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 // Bytes of quads per buffer: the downlevel limit of a storage buffer binding (128 MiB).
 pub const BATCH_BYTES: u64 = 128 << 20;
+// Quads per u32 index buffer chunk (262,144 * 6 * 4 B = 6 MiB).
+pub const INDEX_CHUNK_QUADS: u32 = 262_144;
 pub const FOG_COLOR: [f32; 4] = [0.74, 0.84, 0.94, 1.0];
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct Uniforms {
-    pub(crate) view: [f32; 16],
-    pub(crate) proj: [f32; 16],
+    pub(crate) vp: [f32; 16],
     pub(crate) sky_unproject: [f32; 16],
+    pub(crate) eye: [f32; 4],
+    pub(crate) view_z_row: [f32; 4],
     pub(crate) fog_color: [f32; 4],
     pub(crate) params: [f32; 4],
     pub(crate) fog: [f32; 4],
@@ -80,6 +83,9 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
     pub health: Arc<Mutex<Health>>,
+    // The device owner installs the callbacks only once. Never replace
+    // GPUI's lost-device or validation callbacks on a shared device.
+    window: Option<mcbench_render::live::WindowGpu>,
     // Buffers of quads written in place (mappable): on an adapter whose
     // memory is the CPU's (Apple's GPUs, SwiftShader), so no staging copy of
     // a world's quads is made beside them (on the M3 the staging was let go
@@ -173,18 +179,26 @@ impl Gpu {
 
     fn with(adapter: wgpu::Adapter) -> Result<Gpu, String> {
         let info = adapter.get_info();
-        // The quads are read from storage buffers in the vertex shader.
-        if !adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
-        {
+        // The quads are read from storage buffers in the vertex shader and drawn
+        // as 4-vertex indexed quads with base_vertex offsets.
+        let flags = adapter.get_downlevel_capabilities().flags;
+        if !flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) {
             return Err(format!(
                 "{} ({:?}) cannot read storage buffers in a vertex shader",
                 info.name, info.backend
             ));
         }
+        if !flags.contains(wgpu::DownlevelFlags::BASE_VERTEX) {
+            return Err(format!(
+                "{} ({:?}) does not support base-vertex indexed draws",
+                info.name, info.backend
+            ));
+        }
         let base = wgpu::Limits::downlevel_defaults();
+        let adapter_limits = adapter.limits();
+        let mut required_limits = base.using_resolution(adapter_limits.clone());
+        required_limits.max_storage_buffers_per_shader_stage =
+            8.min(adapter_limits.max_storage_buffers_per_shader_stage);
         let direct = matches!(
             info.device_type,
             wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
@@ -199,7 +213,7 @@ impl Gpu {
             } else {
                 wgpu::Features::empty()
             },
-            required_limits: base.using_resolution(adapter.limits()),
+            required_limits,
             // The allocator's blocks of 8 to 64 MB on the GPU and 4 to 32 MB
             // in host memory (wgpu-hal 30.0.2, AllocationSizes), not the
             // default's 128 to 256 and 64 to 128: on NVIDIA's Vulkan driver
@@ -227,8 +241,39 @@ impl Gpu {
             queue,
             info,
             health,
+            window: None,
             direct,
         })
+    }
+
+    pub(crate) fn from_window(window: mcbench_render::live::WindowGpu) -> Self {
+        Self {
+            adapter: window.adapter.clone(),
+            info: window.adapter.get_info(),
+            device: window.device.clone(),
+            queue: window.queue.clone(),
+            health: Default::default(),
+            direct: false,
+            window: Some(window),
+        }
+    }
+
+    pub(crate) fn shared(&self) -> bool {
+        self.window.is_some()
+    }
+
+    pub(crate) fn health(&self) -> std::sync::MutexGuard<'_, Health> {
+        let mut h = self.health.lock().unwrap();
+        if let Some(window) = &self.window {
+            let (lost, error) = (window.status)();
+            if lost {
+                h.lost = Some("window GPU device lost".into());
+            }
+            if h.error.is_none() {
+                h.error = error;
+            }
+        }
+        h
     }
 
     pub fn report(&self) -> AdapterReport {
@@ -286,7 +331,7 @@ impl Gpu {
     }
 
     pub fn check(&self) -> Result<(), DeviceError> {
-        let h = self.health.lock().unwrap();
+        let h = self.health();
         if let Some(lost) = &h.lost {
             return Err(DeviceError(lost.clone()));
         }
@@ -328,10 +373,12 @@ impl From<DeviceError> for Failure {
     }
 }
 
-// Instances in buffers of at most `per_buffer` each.
+// Instances in buffers of at most `per_buffer` each, with lazily cached
+// bind groups (invalidated whenever `buffers` is mutated in place).
 pub struct Batches {
     pub buffers: Vec<(wgpu::Buffer, u32)>,
     pub bytes: u64,
+    pub(crate) groups: Mutex<Vec<Option<wgpu::BindGroup>>>,
 }
 
 // A storage buffer of quads of `size` bytes, written by `fill` (given a
@@ -340,16 +387,20 @@ pub struct Batches {
 // memory instead (warp.rs: wgpu's upload memory is write-combined, which
 // WARP reads at a few MB a second, so the copy of a 2 million block world's
 // quads took 16 s before its first picture).
+pub fn quads_usage(gpu: &Gpu) -> wgpu::BufferUsages {
+    if gpu.direct {
+        QUADS | wgpu::BufferUsages::MAP_WRITE
+    } else {
+        QUADS
+    }
+}
+
 pub fn quads_buffer(gpu: &Gpu, size: u64, label: &str, fill: crate::gpu::Fill) -> wgpu::Buffer {
     #[cfg(windows)]
     if gpu.info.backend == wgpu::Backend::Dx12 && gpu.info.device_type == wgpu::DeviceType::Cpu {
         return crate::warp::quads_buffer(gpu, size, label, fill);
     }
-    let usage = if gpu.direct {
-        QUADS | wgpu::BufferUsages::MAP_WRITE
-    } else {
-        QUADS
-    };
+    let usage = quads_usage(gpu);
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
@@ -367,6 +418,94 @@ pub fn quads_buffer(gpu: &Gpu, size: u64, label: &str, fill: crate::gpu::Fill) -
     buffer
 }
 
+// One coalesced staging buffer + its buffer-to-buffer copy descriptors, built
+// with zero `queue.submit()` so the next frame's `CommandEncoder` can prepend
+// the blits directly before compute culling and rendering.
+pub struct PendingUpload {
+    pub staging: wgpu::Buffer,
+    pub copies: Vec<(wgpu::Buffer, u64, u64, u64)>,
+}
+
+impl PendingUpload {
+    pub fn record(&self, encoder: &mut wgpu::CommandEncoder) {
+        for (dst, src_off, dst_off, len) in &self.copies {
+            encoder.copy_buffer_to_buffer(&self.staging, *src_off, dst, *dst_off, *len);
+        }
+    }
+}
+
+pub fn build_pending_upload(
+    gpu: &Gpu,
+    writes: &[(&wgpu::Buffer, u64, &[u8])],
+) -> Option<PendingUpload> {
+    let mut total_bytes = 0u64;
+    for &(_, _, data) in writes {
+        if !data.is_empty() {
+            total_bytes += (data.len() as u64).div_ceil(4) * 4;
+        }
+    }
+    if total_bytes == 0 {
+        return None;
+    }
+    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("live patch staging"),
+        size: total_bytes,
+        usage: wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    let mut copies: Vec<(wgpu::Buffer, u64, u64, u64)> = Vec::with_capacity(writes.len());
+    {
+        let mut view = staging
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("staging mapped at creation");
+        let mut src_off = 0u64;
+        for &(buf, dst_off, data) in writes {
+            if data.is_empty() {
+                continue;
+            }
+            let len = data.len() as u64;
+            let start = src_off as usize;
+            view.slice(start..start + data.len()).copy_from_slice(data);
+            copies.push((buf.clone(), src_off, dst_off, len));
+            src_off += len.div_ceil(4) * 4;
+        }
+    }
+    staging.unmap();
+    Some(PendingUpload { staging, copies })
+}
+
+pub fn record_pending_uploads(
+    encoder: &mut wgpu::CommandEncoder,
+    pending: &mut Vec<PendingUpload>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    for u in pending.drain(..) {
+        u.record(encoder);
+    }
+}
+
+pub fn flush_pending_uploads(gpu: &Gpu, pending: &mut Vec<PendingUpload>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    record_pending_uploads(&mut encoder, pending);
+    gpu.queue.submit([encoder.finish()]);
+}
+
+// Immediate single-allocation coalesced staging upload (used when no frame
+// command encoder will follow immediately).
+pub fn flush_staged_writes(gpu: &Gpu, writes: &[(&wgpu::Buffer, u64, &[u8])]) {
+    if let Some(upload) = build_pending_upload(gpu, writes) {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        upload.record(&mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+    }
+}
+
 // A function writing a buffer's bytes through a writer of bytes at an offset.
 pub type Fill<'a> = &'a mut dyn FnMut(&mut dyn FnMut(usize, &[u8]));
 
@@ -376,6 +515,18 @@ pub const QUADS: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_DST);
 
 impl Batches {
+    pub fn new(buffers: Vec<(wgpu::Buffer, u32)>, bytes: u64) -> Batches {
+        Batches {
+            buffers,
+            bytes,
+            groups: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn invalidate_groups(&self) {
+        self.groups.lock().unwrap().clear();
+    }
+
     pub fn per_buffer(gpu: &Gpu) -> usize {
         (gpu.device
             .limits()
@@ -418,7 +569,7 @@ impl Batches {
             buffers.push((buffer, n as u32));
             left -= n;
         }
-        Batches { buffers, bytes }
+        Batches::new(buffers, bytes)
     }
 
     pub fn upload(gpu: &Gpu, instances: &[Instance], label: &str) -> Batches {
@@ -426,14 +577,86 @@ impl Batches {
     }
 }
 
+// Compact 16-byte UnitQuads + matching 8-byte NightLights in bounded buffers,
+// with lazily cached bind groups invalidated whenever buffers change or the
+// scene's section table buffer reallocates.
+pub struct UnitBatches {
+    pub buffers: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    pub bytes: u64,
+    pub(crate) groups: Mutex<(u64, Vec<Option<wgpu::BindGroup>>)>,
+}
+
+impl UnitBatches {
+    pub fn new(buffers: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>, bytes: u64) -> UnitBatches {
+        UnitBatches {
+            buffers,
+            bytes,
+            groups: Mutex::new((0, Vec::new())),
+        }
+    }
+
+    pub fn invalidate_groups(&self) {
+        self.groups.lock().unwrap().1.clear();
+    }
+
+    pub fn per_buffer(gpu: &Gpu) -> usize {
+        (gpu.device
+            .limits()
+            .max_storage_buffer_binding_size
+            .min(BATCH_BYTES) as usize
+            / UNIT_QUAD_BYTES)
+            .max(1)
+    }
+}
+
+pub(crate) fn draw_indexed_quads(
+    pass: &mut wgpu::RenderPass,
+    first_quad: u32,
+    count: u32,
+    instance: u32,
+) {
+    let mut at = first_quad;
+    let mut rem = count;
+    while rem > 0 {
+        let chunk = rem.min(INDEX_CHUNK_QUADS);
+        pass.draw_indexed(0..chunk * 6, (at * 4) as i32, instance..instance + 1);
+        at += chunk;
+        rem -= chunk;
+    }
+}
+
+fn make_quad_index_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    let mut indices = Vec::with_capacity(INDEX_CHUNK_QUADS as usize * 6);
+    for q in 0..INDEX_CHUNK_QUADS {
+        let b = q * 4;
+        indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+    }
+    let data: &[u8] = bytemuck::cast_slice(&indices);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("quad indices"),
+        size: data.len() as u64,
+        usage: wgpu::BufferUsages::INDEX,
+        mapped_at_creation: true,
+    });
+    buffer
+        .slice(..)
+        .get_mapped_range_mut()
+        .expect("mapped at creation")
+        .copy_from_slice(data);
+    buffer.unmap();
+    buffer
+}
+
 pub(crate) struct AtlasBinding {
     pub(crate) group: wgpu::BindGroup,
+    pub(crate) unit_group: Option<wgpu::BindGroup>,
     bytes: u64,
 }
 
 fn bind_atlas(
     gpu: &Gpu,
     atlas_layout: &wgpu::BindGroupLayout,
+    unit_atlas_layout: Option<&wgpu::BindGroupLayout>,
     atlas: &Atlas,
     label: &str,
 ) -> AtlasBinding {
@@ -495,6 +718,7 @@ fn bind_atlas(
         address_mode_v: address,
         ..Default::default()
     });
+    let tint_offset = atlas.material_rects.len().max(1);
     let info = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("atlas info"),
         size: 16,
@@ -504,17 +728,16 @@ fn bind_atlas(
     gpu.queue.write_buffer(
         &info,
         0,
-        bytemuck::cast_slice(&[atlas.pixel[0], atlas.pixel[1], 0.0, 0.0]),
+        bytemuck::cast_slice(&[atlas.pixel[0], atlas.pixel[1], tint_offset as f32, 0.0]),
     );
+    let view = texture.create_view(&Default::default());
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
         layout: atlas_layout,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(
-                    &texture.create_view(&Default::default()),
-                ),
+                resource: wgpu::BindingResource::TextureView(&view),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
@@ -526,11 +749,67 @@ fn bind_atlas(
             },
         ],
     });
-    AtlasBinding { group, bytes }
+    let unit_group = unit_atlas_layout.map(|ul| {
+        let mut table: Vec<[f32; 4]> =
+            Vec::with_capacity(tint_offset + atlas.tints.len().max(1));
+        if atlas.material_rects.is_empty() {
+            table.push([0.0; 4]);
+        } else {
+            table.extend_from_slice(&atlas.material_rects);
+        }
+        if atlas.tints.is_empty() {
+            table.push([1.0; 4]);
+        } else {
+            table.extend_from_slice(&atlas.tints);
+        }
+        let data: &[u8] = bytemuck::cast_slice(&table);
+        bytes += data.len() as u64;
+        let table_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("atlas table"),
+            size: data.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: true,
+        });
+        table_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("mapped at creation")
+            .copy_from_slice(data);
+        table_buf.unmap();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("unit atlas"),
+            layout: ul,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: info.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: table_buf.as_entire_binding(),
+                },
+            ],
+        })
+    });
+    AtlasBinding {
+        group,
+        unit_group,
+        bytes,
+    }
 }
 
 pub struct Renderer {
     sky: wgpu::RenderPipeline,
+    unit_solid: wgpu::RenderPipeline,
+    unit_cutout: wgpu::RenderPipeline,
     blocks: wgpu::RenderPipeline,
     ordered: wgpu::RenderPipeline,
     pub(crate) ordered_layout: wgpu::BindGroupLayout,
@@ -538,6 +817,8 @@ pub struct Renderer {
     surface: std::sync::OnceLock<wgpu::RenderPipeline>,
     pub(crate) module: wgpu::ShaderModule,
     pub(crate) layout: wgpu::PipelineLayout,
+    pub(crate) unit_layout: wgpu::PipelineLayout,
+    ordered_pipeline_layout: wgpu::PipelineLayout,
     sky_layout: wgpu::PipelineLayout,
     pub(crate) scene_layout: wgpu::BindGroupLayout,
     down: wgpu::RenderPipeline,
@@ -547,7 +828,10 @@ pub struct Renderer {
     pub(crate) block_atlas: AtlasBinding,
     pub(crate) entity_atlas: std::sync::OnceLock<AtlasBinding>,
     atlas_layout: wgpu::BindGroupLayout,
+    pub(crate) unit_atlas_layout: wgpu::BindGroupLayout,
     pub(crate) quads_layout: wgpu::BindGroupLayout,
+    pub(crate) unit_quads_layout: wgpu::BindGroupLayout,
+    pub(crate) quad_indices: wgpu::Buffer,
     device: wgpu::Device,
     targets: Mutex<Vec<Targets>>,
 }
@@ -557,6 +841,8 @@ pub struct Renderer {
 // software adapter).
 pub struct ScenePipelines {
     pub sky: wgpu::RenderPipeline,
+    pub unit_solid: wgpu::RenderPipeline,
+    pub unit_cutout: wgpu::RenderPipeline,
     pub blocks: wgpu::RenderPipeline,
     pub ordered: wgpu::RenderPipeline,
     pub solid: wgpu::RenderPipeline,
@@ -610,11 +896,13 @@ fn scene_pipelines(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
     sky_layout: &wgpu::PipelineLayout,
+    unit_layout: &wgpu::PipelineLayout,
     layout: &wgpu::PipelineLayout,
     ordered_layout: &wgpu::PipelineLayout,
     target: wgpu::TextureFormat,
     samples: u32,
-    [quad, ordered]: [&str; 2],
+    [unit_vs, unit_solid_fs, unit_cutout_fs, quad, ordered]: [&str; 5],
+    opaque_alpha: bool,
 ) -> ScenePipelines {
     let blend = wgpu::BlendState {
         color: wgpu::BlendComponent {
@@ -623,7 +911,11 @@ fn scene_pipelines(
             operation: wgpu::BlendOperation::Add,
         },
         alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::SrcAlpha,
+            src_factor: if opaque_alpha {
+                wgpu::BlendFactor::One
+            } else {
+                wgpu::BlendFactor::SrcAlpha
+            },
             dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
             operation: wgpu::BlendOperation::Add,
         },
@@ -683,9 +975,27 @@ fn scene_pipelines(
             "sky",
             "vs_sky",
             "fs_sky",
-            Some(blend),
-            depth(false, wgpu::CompareFunction::Always),
+            None,
+            depth(false, wgpu::CompareFunction::Equal),
             false,
+        ),
+        unit_solid: pipeline(
+            unit_layout,
+            "unit solid quads",
+            unit_vs,
+            unit_solid_fs,
+            None,
+            depth(true, wgpu::CompareFunction::GreaterEqual),
+            true,
+        ),
+        unit_cutout: pipeline(
+            unit_layout,
+            "unit cutout quads",
+            unit_vs,
+            unit_cutout_fs,
+            None,
+            depth(true, wgpu::CompareFunction::GreaterEqual),
+            true,
         ),
         blocks: pipeline(
             layout,
@@ -693,7 +1003,7 @@ fn scene_pipelines(
             quad,
             "fs_quad",
             Some(blend),
-            depth(true, wgpu::CompareFunction::LessEqual),
+            depth(true, wgpu::CompareFunction::GreaterEqual),
             true,
         ),
         ordered: pipeline(
@@ -702,7 +1012,7 @@ fn scene_pipelines(
             ordered,
             "fs_quad",
             Some(blend),
-            depth(true, wgpu::CompareFunction::LessEqual),
+            depth(true, wgpu::CompareFunction::GreaterEqual),
             true,
         ),
         solid: pipeline(
@@ -711,7 +1021,7 @@ fn scene_pipelines(
             quad,
             "fs_quad",
             None,
-            depth(true, wgpu::CompareFunction::LessEqual),
+            depth(true, wgpu::CompareFunction::GreaterEqual),
             true,
         ),
     }
@@ -742,6 +1052,16 @@ impl Renderer {
             label: Some("scene"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
+        let storage_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("atlas"),
             entries: &[
@@ -761,35 +1081,58 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
+                uniform_entry(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
             ],
         });
-        // The quads, read by the vertex shader from a storage buffer (six
-        // vertices a quad, no instancing: software rasterisers draw
-        // instances one at a time).
+        let unit_atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unit atlas"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                uniform_entry(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
         let quads_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("quads"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+            entries: &[storage_entry(0)],
+        });
+        let unit_quads_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unit quads"),
+            entries: &[2u32, 3, 4].map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
                 count: None,
-            }],
+            }),
         });
-        let storage_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
         // The translucent quads and their order for the shot's camera.
         let ordered_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ordered quads"),
@@ -820,6 +1163,15 @@ impl Renderer {
             ],
             immediate_size: 0,
         });
+        let unit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[
+                Some(&scene_layout),
+                Some(&unit_atlas_layout),
+                Some(&unit_quads_layout),
+            ],
+            immediate_size: 0,
+        });
         let ordered_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
@@ -842,6 +1194,8 @@ impl Renderer {
         });
         let ScenePipelines {
             sky,
+            unit_solid,
+            unit_cutout,
             blocks,
             ordered,
             solid,
@@ -849,11 +1203,13 @@ impl Renderer {
             device,
             &module,
             &sky_layout,
+            &unit_layout,
             &layout,
             &ordered_pipeline_layout,
             target,
             SAMPLES,
-            ["vs_quad", "vs_ordered"],
+            ["vs_unit_quad", "fs_solid_day", "fs_cutout_day", "vs_quad", "vs_ordered"],
+            false,
         );
         let down = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("down"),
@@ -894,9 +1250,18 @@ impl Renderer {
                 resource: uniforms.as_entire_binding(),
             }],
         });
-        let block_atlas = bind_atlas(gpu, &atlas_layout, block_atlas, "block atlas");
+        let block_atlas = bind_atlas(
+            gpu,
+            &atlas_layout,
+            Some(&unit_atlas_layout),
+            block_atlas,
+            "block atlas",
+        );
+        let quad_indices = make_quad_index_buffer(device);
         Renderer {
             sky,
+            unit_solid,
+            unit_cutout,
             blocks,
             ordered,
             ordered_layout,
@@ -904,6 +1269,8 @@ impl Renderer {
             surface: std::sync::OnceLock::new(),
             module,
             layout,
+            unit_layout,
+            ordered_pipeline_layout,
             sky_layout,
             scene_layout,
             down,
@@ -913,16 +1280,18 @@ impl Renderer {
             block_atlas,
             entity_atlas: std::sync::OnceLock::new(),
             atlas_layout,
+            unit_atlas_layout,
             quads_layout,
+            unit_quads_layout,
+            quad_indices,
             device: gpu.device.clone(),
             targets: Mutex::new(Vec::new()),
         }
     }
 
-    // The live view's scene pipelines: `module` (shader.wgsl and
-    // live.wgsl) drawn into `format` with `samples`, its quads' vertex entry
-    // points taking the night's lightmaps as group 3 (`night`), over this
-    // renderer's layouts and atlases.
+    // The live view's scene pipelines: dedicated day (zero night overhead, no
+    // group 3) and night (binding the lightmap textures at group 3) pipelines
+    // for `format` and `samples`.
     pub fn live_pipelines(
         &self,
         gpu: &Gpu,
@@ -930,55 +1299,264 @@ impl Renderer {
         night: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
         samples: u32,
-    ) -> ScenePipelines {
-        let layout = |quads: &wgpu::BindGroupLayout| {
+    ) -> (ScenePipelines, ScenePipelines) {
+        let day = scene_pipelines(
+            &gpu.device,
+            module,
+            &self.sky_layout,
+            &self.unit_layout,
+            &self.layout,
+            &self.ordered_pipeline_layout,
+            format,
+            samples,
+            ["vs_unit_quad", "fs_solid_day", "fs_cutout_day", "vs_quad", "vs_ordered"],
+            true,
+        );
+        let layout = |atlas: &wgpu::BindGroupLayout, quads: &wgpu::BindGroupLayout| {
             gpu.device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: None,
                     bind_group_layouts: &[
                         Some(&self.scene_layout),
-                        Some(&self.atlas_layout),
+                        Some(atlas),
                         Some(quads),
                         Some(night),
                     ],
                     immediate_size: 0,
                 })
         };
-        scene_pipelines(
+        let night_pipes = scene_pipelines(
             &gpu.device,
             module,
             &self.sky_layout,
-            &layout(&self.quads_layout),
-            &layout(&self.ordered_layout),
+            &layout(&self.unit_atlas_layout, &self.unit_quads_layout),
+            &layout(&self.atlas_layout, &self.quads_layout),
+            &layout(&self.atlas_layout, &self.ordered_layout),
             format,
             samples,
-            ["vs_quad_live", "vs_ordered_live"],
-        )
+            ["vs_unit_quad_night", "fs_solid", "fs_cutout", "vs_quad_night", "vs_ordered_night"],
+            true,
+        );
+        (day, night_pipes)
     }
 
     // The entity atlas on the GPU, uploaded the first time a picture draws
     // an entity.
     pub fn entity_atlas(&self, gpu: &Gpu, atlas: &Atlas) {
         if self.entity_atlas.get().is_none() {
-            let _ =
-                self.entity_atlas
-                    .set(bind_atlas(gpu, &self.atlas_layout, atlas, "entity atlas"));
+            let _ = self.entity_atlas.set(bind_atlas(
+                gpu,
+                &self.atlas_layout,
+                None,
+                atlas,
+                "entity atlas",
+            ));
         }
     }
 
-    // Each buffer of quads bound and drawn as six vertices a quad.
+    // Each buffer of quads bound (via cached bind group) and drawn as four
+    // indexed vertices a quad.
     pub(crate) fn draw_batches(&self, pass: &mut wgpu::RenderPass, batches: &Batches) {
-        for (buffer, count) in &batches.buffers {
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("quads"),
-                layout: &self.quads_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
+        let mut groups = batches.groups.lock().unwrap();
+        if groups.len() < batches.buffers.len() {
+            groups.resize_with(batches.buffers.len(), || None);
+        }
+        for (i, (buffer, count)) in batches.buffers.iter().enumerate() {
+            if *count == 0 {
+                continue;
+            }
+            let group = groups[i].get_or_insert_with(|| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("quads"),
+                    layout: &self.quads_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    }],
+                })
             });
-            pass.set_bind_group(2, &group, &[]);
-            pass.draw(0..6 * *count, 0..1);
+            pass.set_bind_group(2, &*group, &[]);
+            draw_indexed_quads(pass, 0, *count, 0);
+        }
+    }
+
+    // Specific (buffer, first_quad, count) runs drawn using cached bind groups,
+    // rebinding only when the buffer index changes.
+    pub(crate) fn draw_runs(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        batches: &Batches,
+        runs: &[(usize, u32, u32)],
+    ) {
+        if runs.is_empty() {
+            return;
+        }
+        let mut groups = batches.groups.lock().unwrap();
+        if groups.len() < batches.buffers.len() {
+            groups.resize_with(batches.buffers.len(), || None);
+        }
+        let mut bound: Option<usize> = None;
+        for &(buffer, first, count) in runs {
+            if count == 0 {
+                continue;
+            }
+            if bound != Some(buffer) {
+                let group = groups[buffer].get_or_insert_with(|| {
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("quads"),
+                        layout: &self.quads_layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: batches.buffers[buffer].0.as_entire_binding(),
+                        }],
+                    })
+                });
+                pass.set_bind_group(2, &*group, &[]);
+                bound = Some(buffer);
+            }
+            draw_indexed_quads(pass, first, count, 0);
+        }
+    }
+
+    pub(crate) fn bind_unit_buffer(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        batches: &UnitBatches,
+        buffer: usize,
+        sections: &wgpu::Buffer,
+        sections_version: u64,
+    ) {
+        let mut guard = batches.groups.lock().unwrap();
+        if guard.0 != sections_version {
+            guard.1.clear();
+            guard.0 = sections_version;
+        }
+        if guard.1.len() < batches.buffers.len() {
+            guard.1.resize_with(batches.buffers.len(), || None);
+        }
+        let (qbuf, lbuf, _) = &batches.buffers[buffer];
+        let group = guard.1[buffer].get_or_insert_with(|| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("unit quads"),
+                layout: &self.unit_quads_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: qbuf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: lbuf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: sections.as_entire_binding(),
+                    },
+                ],
+            })
+        });
+        pass.set_bind_group(2, &*group, &[]);
+    }
+
+    pub(crate) fn bind_unit_buffer_compute(
+        &self,
+        pass: &mut wgpu::ComputePass,
+        slot: u32,
+        batches: &UnitBatches,
+        buffer: usize,
+        sections: &wgpu::Buffer,
+        sections_version: u64,
+    ) {
+        let mut guard = batches.groups.lock().unwrap();
+        if guard.0 != sections_version {
+            guard.1.clear();
+            guard.0 = sections_version;
+        }
+        if guard.1.len() < batches.buffers.len() {
+            guard.1.resize_with(batches.buffers.len(), || None);
+        }
+        let (qbuf, lbuf, _) = &batches.buffers[buffer];
+        let group = guard.1[buffer].get_or_insert_with(|| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("unit quads"),
+                layout: &self.unit_quads_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: qbuf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: lbuf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: sections.as_entire_binding(),
+                    },
+                ],
+            })
+        });
+        pass.set_bind_group(slot, &*group, &[]);
+    }
+
+    pub(crate) fn draw_unit_runs(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        batches: &UnitBatches,
+        sections: &wgpu::Buffer,
+        sections_version: u64,
+        runs: &[(usize, u32, u32)],
+    ) {
+        if runs.is_empty() {
+            return;
+        }
+        let mut bound: Option<usize> = None;
+        for &(buffer, first, count) in runs {
+            if count == 0 {
+                continue;
+            }
+            if bound != Some(buffer) {
+                self.bind_unit_buffer(pass, batches, buffer, sections, sections_version);
+                bound = Some(buffer);
+            }
+            draw_indexed_quads(pass, first, count, 0);
+        }
+    }
+
+    pub(crate) fn draw_ordered(&self, pass: &mut wgpu::RenderPass, translucent: &Ordered) {
+        if translucent.runs.is_empty() {
+            return;
+        }
+        let mut groups = translucent.groups.lock().unwrap();
+        if groups.len() < translucent.batches.buffers.len() {
+            groups.resize_with(translucent.batches.buffers.len(), || None);
+        }
+        let mut bound: Option<usize> = None;
+        for &(buffer, first, count) in &translucent.runs {
+            if count == 0 {
+                continue;
+            }
+            if bound != Some(buffer) {
+                let group = groups[buffer].get_or_insert_with(|| {
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ordered quads"),
+                        layout: &self.ordered_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: translucent.batches.buffers[buffer].0.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: translucent.order.as_entire_binding(),
+                            },
+                        ],
+                    })
+                });
+                pass.set_bind_group(2, &*group, &[]);
+                bound = Some(buffer);
+            }
+            draw_indexed_quads(pass, first, count, 0);
         }
     }
 
@@ -1050,10 +1628,22 @@ impl Renderer {
 
     fn write_uniforms(&self, gpu: &Gpu, frame: &Frame, fog: [f32; 2]) {
         let log_depth = 2.0 / (MAX_CAMERA_DISTANCE + 1.0).log2();
+        let vp = crate::camera::multiply(&crate::camera::reverse_z(&frame.proj), &frame.view);
         let u = Uniforms {
-            view: to_f32(&frame.view),
-            proj: to_f32(&frame.proj),
+            vp: to_f32(&vp),
             sky_unproject: to_f32(&frame.sky_unproject),
+            eye: [
+                frame.eye[0] as f32,
+                frame.eye[1] as f32,
+                frame.eye[2] as f32,
+                0.0,
+            ],
+            view_z_row: [
+                -frame.view[2] as f32,
+                -frame.view[6] as f32,
+                -frame.view[10] as f32,
+                -frame.view[14] as f32,
+            ],
             fog_color: FOG_COLOR,
             params: [
                 log_depth as f32,
@@ -1179,7 +1769,7 @@ impl Renderer {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &t.depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: wgpu::LoadOp::Clear(0.0),
                     store: wgpu::StoreOp::Discard,
                 }),
                 stencil_ops: None,
@@ -1189,44 +1779,87 @@ impl Renderer {
         if upto == Upto::Clear {
             return;
         }
+        pass.set_index_buffer(self.quad_indices.slice(..), wgpu::IndexFormat::Uint32);
         pass.set_bind_group(0, &self.scene_group, &[]);
-        pass.set_bind_group(1, &self.block_atlas.group, &[]);
-        pass.set_pipeline(&self.sky);
-        pass.draw(0..3, 0..1);
         if upto == Upto::Sky {
+            pass.set_pipeline(&self.sky);
+            pass.draw(0..3, 0..1);
             return;
         }
+        let unit_atlas = self
+            .block_atlas
+            .unit_group
+            .as_ref()
+            .expect("block atlas has unit table");
+        if let Some(unit) = &draws.unit {
+            let has_solid = unit.solid_runs.iter().any(|r| !r.is_empty())
+                || unit.solid_from_cutout_runs.iter().any(|r| !r.is_empty());
+            if has_solid {
+                pass.set_bind_group(1, unit_atlas, &[]);
+                pass.set_pipeline(&self.unit_solid);
+                for d in 0..6 {
+                    self.draw_unit_runs(
+                        &mut pass,
+                        unit.solid[d],
+                        unit.sections,
+                        unit.sections_version,
+                        &unit.solid_runs[d],
+                    );
+                }
+                for d in 0..6 {
+                    self.draw_unit_runs(
+                        &mut pass,
+                        unit.cutout[d],
+                        unit.sections,
+                        unit.sections_version,
+                        &unit.solid_from_cutout_runs[d],
+                    );
+                }
+            }
+            let has_cutout = unit.cutout_runs.iter().any(|r| !r.is_empty())
+                || unit.cutout_inner_runs.iter().any(|r| !r.is_empty());
+            if has_cutout {
+                pass.set_bind_group(1, unit_atlas, &[]);
+                pass.set_pipeline(&self.unit_cutout);
+                for d in 0..6 {
+                    self.draw_unit_runs(
+                        &mut pass,
+                        unit.cutout[d],
+                        unit.sections,
+                        unit.sections_version,
+                        &unit.cutout_runs[d],
+                    );
+                }
+                for d in 0..6 {
+                    self.draw_unit_runs(
+                        &mut pass,
+                        unit.cutout_inner[d],
+                        unit.sections,
+                        unit.sections_version,
+                        &unit.cutout_inner_runs[d],
+                    );
+                }
+            }
+        }
+        pass.set_pipeline(&self.sky);
+        pass.draw(0..3, 0..1);
+        pass.set_bind_group(1, &self.block_atlas.group, &[]);
         pass.set_pipeline(&self.blocks);
-        for batches in &draws.blocks {
-            self.draw_batches(&mut pass, batches);
+        if let Some(runs) = &draws.block_runs {
+            if let Some((first, rest)) = draws.blocks.split_first() {
+                self.draw_runs(&mut pass, first, runs);
+                for batches in rest {
+                    self.draw_batches(&mut pass, batches);
+                }
+            }
+        } else {
+            for batches in &draws.blocks {
+                self.draw_batches(&mut pass, batches);
+            }
         }
         if let Some(translucent) = &draws.translucent {
             pass.set_pipeline(&self.ordered);
-            let groups: Vec<wgpu::BindGroup> = translucent
-                .batches
-                .buffers
-                .iter()
-                .map(|(buffer, _)| {
-                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("ordered quads"),
-                        layout: &self.ordered_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: buffer.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: translucent.order.as_entire_binding(),
-                            },
-                        ],
-                    })
-                })
-                .collect();
-            for &(buffer, first, count) in &translucent.runs {
-                pass.set_bind_group(2, &groups[buffer], &[]);
-                pass.draw(6 * first..6 * (first + count), 0..1);
-            }
+            self.draw_ordered(&mut pass, translucent);
         }
         if draws.solid.is_some() || draws.behind.is_some() {
             pass.set_bind_group(
@@ -1306,8 +1939,14 @@ impl Renderer {
             let data = slice
                 .get_mapped_range()
                 .map_err(|e| DeviceError(format!("{e:?}")))?;
-            for y in 0..height as usize {
-                out.extend_from_slice(&data[y * t.padded as usize..y * t.padded as usize + row]);
+            if t.padded as usize == row {
+                out.extend_from_slice(&data[..row * height as usize]);
+            } else {
+                for y in 0..height as usize {
+                    out.extend_from_slice(
+                        &data[y * t.padded as usize..y * t.padded as usize + row],
+                    );
+                }
             }
         }
         t.readback.unmap();
@@ -1458,7 +2097,7 @@ impl Renderer {
                     layout: Some(&self.layout),
                     vertex: wgpu::VertexState {
                         module: &self.module,
-                        entry_point: Some("vs_quad"),
+                        entry_point: Some("vs_surface"),
                         compilation_options: Default::default(),
                         buffers: &[],
                     },
@@ -1470,7 +2109,7 @@ impl Renderer {
                     depth_stencil: Some(wgpu::DepthStencilState {
                         format: DEPTH,
                         depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                         stencil: Default::default(),
                         bias: Default::default(),
                     }),
@@ -1507,13 +2146,14 @@ impl Renderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
                 ..Default::default()
             });
+            pass.set_index_buffer(self.quad_indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.set_bind_group(0, &self.scene_group, &[]);
             pass.set_bind_group(1, &self.block_atlas.group, &[]);
             pass.set_pipeline(pipeline);
@@ -1582,11 +2222,31 @@ enum Upto {
     All,
 }
 
-// What one picture draws, in order: the blocks (block atlas), the solid
-// entity quads and the shot's blended and facing ones back to front
+// Compact unit-grid draws across the 6 cardinal directions (-Y,+Y,-Z,+Z,-X,+X).
+pub struct UnitDraws<'a> {
+    pub sections: &'a wgpu::Buffer,
+    pub sections_version: u64,
+    pub solid: [&'a UnitBatches; 6],
+    pub solid_runs: [&'a [(usize, u32, u32)]; 6],
+    // Distant cutout sections whose textures are 100% opaque at mip >= 2,
+    // drawn from `cutout[d]` using the non-discard `unit_solid` pipeline.
+    pub solid_from_cutout_runs: [&'a [(usize, u32, u32)]; 6],
+    pub cutout: [&'a UnitBatches; 6],
+    pub cutout_runs: [&'a [(usize, u32, u32)]; 6],
+    pub cutout_inner: [&'a UnitBatches; 6],
+    pub cutout_inner_runs: [&'a [(usize, u32, u32)]; 6],
+}
+
+// What one picture draws, in order: compact unit-grid blocks (solid -> sky ->
+// cutout), remaining general blocks (block atlas), translucent blocks, the
+// solid entity quads and the shot's blended and facing ones back to front
 // (entity atlas).
 pub struct Draws<'a> {
+    pub unit: Option<UnitDraws<'a>>,
+    pub hiz: Option<&'a crate::live::hiz::HizInputs>,
     pub blocks: Vec<&'a Batches>,
+    // Optional frustum-culled (buffer, first_quad, count) runs for `blocks[0]`.
+    pub block_runs: Option<&'a [(usize, u32, u32)]>,
     // The translucent block quads in the order for the shot's camera.
     pub translucent: Option<Ordered<'a>>,
     pub solid: Option<&'a Batches>,
@@ -1599,6 +2259,7 @@ pub struct Draws<'a> {
 pub struct Ordered<'a> {
     pub batches: &'a Batches,
     pub order: &'a wgpu::Buffer,
+    pub groups: &'a Mutex<Vec<Option<wgpu::BindGroup>>>,
     pub runs: Vec<(usize, u32, u32)>,
 }
 

@@ -20,7 +20,6 @@ fn endpoint_and_protocol(id: &str) -> (Option<&'static str>, &'static str) {
     match id {
         "openrouter" => (Some("https://openrouter.ai/api/v1"), "Chat Completions"),
         "openai" => (Some("https://api.openai.com/v1"), "Chat Completions"),
-        "codex" => (None, "Responses"),
         "anthropic" => (Some("https://api.anthropic.com/v1"), "Messages"),
         "groq" => (Some("https://api.groq.com/openai/v1"), "Chat Completions"),
         "google" => (
@@ -34,6 +33,7 @@ fn endpoint_and_protocol(id: &str) -> (Option<&'static str>, &'static str) {
         "cursor" => (None, "Cursor SDK agent"),
         "claude-code" => (None, "Claude Code CLI over MCP"),
         "codex-cli" => (None, "Codex CLI over MCP"),
+        "antigravity" => (None, "Antigravity CLI over ACP"),
         other => panic!("no protocol for {other}"),
     }
 }
@@ -97,6 +97,11 @@ impl Versions {
         let read = match name {
             "claude" => providers.claude().ok()?.version().await.ok(),
             "codex" => providers.codex().version().await.ok(),
+            // Never run on the host: the pinned install's version, when it
+            // is there.
+            "agy" => providers
+                .cli_installed("agy")
+                .then(|| mcbench_providers::harness::install::AGY_VERSION.to_owned()),
             _ => None,
         };
         // `/(\d+\.\d+\.\d+)/`'s first match.
@@ -123,13 +128,10 @@ fn summary(id: &str, entry: &Object) -> String {
     if get("auth") == "cli-login" && truthy("signedIn") && !truthy("connected") {
         return "CLI not installed".into();
     }
-    if truthy("account") {
+    if truthy("account") || (get("auth") == "cli-login" && truthy("signedIn")) {
         return match get("plan") {
             Json::String(plan) if !plan.is_empty() => format!("Signed in · {plan}"),
-            _ => format!(
-                "Signed in as {}",
-                mcbench_store::json::to_js_string(entry.get("account"))
-            ),
+            _ => "Signed in".into(),
         };
     }
     match get("keySource").as_str() {
@@ -166,6 +168,7 @@ fn describe(id: &str, sign_ins: &SignIns) -> Result<Option<Json>, String> {
     let program = match login {
         Login::Claude => "claude",
         Login::Codex => "codex",
+        Login::Antigravity => "agy",
     };
     let pin = mcbench_providers::harness::install::pins()
         .into_iter()
@@ -202,7 +205,7 @@ pub async fn details(
 ) -> Result<Json, String> {
     if refresh {
         versions.clear();
-        providers.api().catalog.codex.forget();
+        providers.forget_models();
     }
     let settings = providers.settings();
     let Json::Object(mut public) = public_settings(providers, &settings)? else {
@@ -210,6 +213,7 @@ pub async fn details(
     };
     let codex = providers.codex_config().account()?;
     let claude = providers.claude_config().account()?;
+    let antigravity = providers.antigravity_config().account()?;
     let field = |account: &Option<Json>, key: &str| {
         account
             .as_ref()
@@ -254,7 +258,7 @@ pub async fn details(
             entry.insert("signedIn".into(), providers.stored_login(id)?.into());
         }
         match id {
-            "codex" | "codex-cli" => {
+            "codex-cli" => {
                 entry.insert("account".into(), field(&codex, "email"));
                 entry.insert("plan".into(), field(&codex, "plan"));
                 entry.insert(
@@ -268,6 +272,14 @@ pub async fn details(
                 entry.insert(
                     "version".into(),
                     versions.get("claude", providers).await.into(),
+                );
+            }
+            "antigravity" => {
+                entry.insert("account".into(), field(&antigravity, "email"));
+                entry.insert("plan".into(), field(&antigravity, "plan"));
+                entry.insert(
+                    "version".into(),
+                    versions.get("agy", providers).await.into(),
                 );
             }
             "cursor" => {

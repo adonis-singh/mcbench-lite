@@ -55,8 +55,6 @@ pub(crate) const NO_TOOL_USE_ID: &str =
 pub(crate) const NO_TURN: &str = "No mcbench turn is running in this Claude Code process";
 /// `claude-code.js` 267.
 pub(crate) const STOPPED_WHILE_STARTING: &str = "Claude Code was stopped while starting";
-/// `claude-code.js` 130.
-pub(crate) const OUTSIDE_MCBENCH: &str = "Claude Code exposed tools outside mcbench: ";
 /// `claude-code.js` 132.
 pub(crate) const SERVER_STATUS: &str = "mcbench MCP server status: ";
 /// `claude-code.js` 151.
@@ -67,8 +65,6 @@ pub(crate) const COMPACTING: &str = "Compacting context";
 /// `claude-code.js` 150: `Retrying[ after HTTP <status>] (attempt <n> of <max>)`.
 pub(crate) const RETRYING: (&str, &str, &str, &str, &str) =
     ("Retrying", " after HTTP ", " (attempt ", " of ", ")");
-/// `codex-cli.js` 227: `Codex used a tool outside mcbench: <type>[ <server>]`.
-pub(crate) const CODEX_OUTSIDE: &str = "Codex used a tool outside mcbench: ";
 /// `codex-cli.js` 420.
 pub(crate) const CODEX_FAILED: &str = "Codex turn failed: ";
 
@@ -123,7 +119,6 @@ mod tests {
             NO_TOOL_USE_ID,
             NO_TURN,
             STOPPED_WHILE_STARTING,
-            OUTSIDE_MCBENCH,
             SERVER_STATUS,
             COMPACTED,
             COMPACTING,
@@ -134,7 +129,6 @@ mod tests {
         ] {
             found(claude, piece);
         }
-        found(codex, CODEX_OUTSIDE);
         found(codex, CODEX_FAILED);
     }
 }

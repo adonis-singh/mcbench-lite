@@ -14,8 +14,13 @@
 #
 # Shares (virtiofs): "sandbox" (the data folder's sandbox folder, read and
 # write) at /mnt/sandbox, "rootfs" (the root filesystem's folder, read only)
-# at /mnt/rootfs. Disk /dev/vda: the agent's own folder (the unpacked root
-# filesystem), ext4 driver over a busybox ext2 file system made when blank.
+# at /mnt/rootfs; for the Antigravity CLI's box (src/vm_cli.rs) "harness"
+# (the data folder's harness folder) at /mnt/harness and "agy-profile" (the
+# person's Antigravity profile) at /mnt/agy-profile, read and write, and
+# "tools" (the app's tools folder, read only) at /mnt/tools. Disk /dev/vda:
+# the agent's own folder (the unpacked root filesystem, the execute-only
+# copies of CLI installs), ext4 driver over a busybox ext2 file system made
+# when blank.
 PATH=/usr/bin
 export PATH
 # bubblewrap's pivot_root cannot leave the kernel's initramfs (it is not a
@@ -50,12 +55,13 @@ done
 UID_=${USER_IDS%:*}
 GID_=${USER_IDS#*:}
 
-mkdir -p /dev/pts /dev/shm /sys/fs/cgroup /mnt/sandbox /mnt/rootfs /var/mcbench /tmp /run
+mkdir -p /dev/pts /dev/shm /sys/fs/cgroup /mnt/sandbox /mnt/rootfs /mnt/harness /mnt/agy-profile /mnt/tools /var/mcbench /tmp /run
 mount -t devpts devpts /dev/pts
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 mount -t tmpfs -o mode=1777 tmpfs /tmp
 mount -t tmpfs -o mode=0755 tmpfs /run
 mount -t cgroup2 cgroup2 /sys/fs/cgroup || fail "mounting cgroup2"
+[ -w /proc/sys/kernel/yama/ptrace_scope ] && echo 1 > /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || true
 
 while read -r module; do
   insmod "/usr/lib/mcbench/modules/$module.ko" || fail "loading $module"
@@ -65,6 +71,9 @@ chmod 0666 /dev/net/tun || fail "the tun device"
 
 mount -t virtiofs sandbox /mnt/sandbox || fail "mounting the share sandbox"
 mount -t virtiofs -o ro rootfs /mnt/rootfs || fail "mounting the share rootfs"
+mount -t virtiofs harness /mnt/harness || fail "mounting the share harness"
+mount -t virtiofs agy-profile /mnt/agy-profile || fail "mounting the share agy-profile"
+mount -t virtiofs -o ro tools /mnt/tools || fail "mounting the share tools"
 # The VM has no clock of its own: the agent's clock keeps it on the host's
 # through a file of the share (mcbench-sandbox-agent clock says how).
 mkdir -p /mnt/sandbox/.vm

@@ -108,19 +108,9 @@ package = "gpui-pre-util"
 version = "0.25.1"
 features = [
     "bmp",
-    "dds",
-    "exr",
-    "ff",
     "gif",
-    "hdr",
-    "ico",
     "jpeg",
     "png",
-    "pnm",
-    "qoi",
-    "rayon",
-    "tga",
-    "tiff",
     "webp",
 ]
 default-features = false
@@ -176,10 +166,12 @@ features = [
     "CVBuffer",
     "CVImageBuffer",
     "CVPixelBuffer",
+    "CVPixelBufferIOSurface",
     "CVMetalTexture",
     "CVMetalTextureCache",
     "CVReturn",
     "objc2",
+    "objc2-io-surface",
     "objc2-metal",
 ]
 default-features = false
@@ -217,6 +209,16 @@ features = [
 ]
 default-features = false
 
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-io-surface]
+version = "0.3.2"
+features = [
+    "std",
+    "IOSurfaceRef",
+    "IOSurfaceTypes",
+    "objc2-core-foundation",
+]
+default-features = false
+
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-metal]
 version = "0.3.2"
 features = [
@@ -239,6 +241,7 @@ features = [
     "MTLResource",
     "MTLTexture",
     "MTLTypes",
+    "objc2-io-surface",
 ]
 default-features = false
 
@@ -246,6 +249,7 @@ default-features = false
 version = "0.3.2"
 features = [
     "std",
+    "CAFrameRateRange",
     "CALayer",
     "CAMetalDisplayLink",
     "CAMetalLayer",

@@ -87,7 +87,9 @@ impl Core {
             .sign_ins
             .logout(provider(key)?)
             .await
-            .map_err(login_refusal)
+            .map_err(login_refusal)?;
+        self.0.providers.forget_models();
+        Ok(())
     }
 
     /// `POST /api/cli-installs` with `{ program }` (`claude` or `codex`).
@@ -180,6 +182,7 @@ impl Core {
         }
         let core = self.clone();
         self.0.handle.spawn(async move {
+            core.0.providers.forget_models();
             core.publish_providers().await;
             core.publish_fresh_settings().await;
         });

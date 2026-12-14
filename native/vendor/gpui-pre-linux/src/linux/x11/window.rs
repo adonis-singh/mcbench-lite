@@ -1574,10 +1574,26 @@ impl PlatformWindow for X11Window {
             xcb.flush()?;
             return Ok(());
         }
+        if state.pointer_lock.is_some() {
+            return Ok(());
+        }
         let pointer = xcb.query_pointer(window)?.reply()?;
-        // A blank cursor: a 1 by 1 pixmap as both its image and its mask.
+        // A blank cursor: a zeroed 1 by 1 pixmap as both its image and its mask.
         let pixmap = xcb.generate_id()?;
         xcb.create_pixmap(1, pixmap, window, 1, 1)?;
+        let gc = xcb.generate_id()?;
+        xcb.create_gc(gc, pixmap, &xproto::CreateGCAux::new().foreground(0))?;
+        xcb.poly_fill_rectangle(
+            pixmap,
+            gc,
+            &[xproto::Rectangle {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            }],
+        )?;
+        xcb.free_gc(gc)?;
         let cursor = xcb.generate_id()?;
         xcb.create_cursor(cursor, pixmap, pixmap, 0, 0, 0, 0, 0, 0, 0, 0)?;
         xcb.free_pixmap(pixmap)?;

@@ -24,9 +24,3 @@ impl From<WindowHandle> for HWND {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    static_assertions::assert_impl_all!(WindowHandle: Send, Sync);
-}

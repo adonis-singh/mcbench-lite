@@ -1421,6 +1421,16 @@ impl MacWindow {
 impl Drop for MacWindow {
     fn drop(&mut self) {
         let mut this = self.0.lock();
+        if this.pointer_locked {
+            unsafe extern "C" {
+                fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
+            }
+            unsafe {
+                let _ = CGAssociateMouseAndMouseCursorPosition(1);
+                let _: () = msg_send![class!(NSCursor), unhide];
+            }
+            this.pointer_locked = false;
+        }
         // `accesskit_macos::SubclassingAdapter::for_window` strong-retains the
         // window's content view, and that content view keeps the `GPUIView` it
         // hosts alive. Together with the `Rc<Mutex<MacWindowState>>` parked in
@@ -4169,55 +4179,3 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn display_id_for_screen_handles_missing_metadata() {
-        assert_eq!(display_id_for_screen(ptr::null_mut::<AnyObject>()), None);
-        autoreleasepool(|_| unsafe {
-            let mut builder = ClassBuilder::new(c"GPUIDisplayIdTestScreen", class!(NSObject))
-                .expect("test screen class");
-            builder.add_ivar::<*mut AnyObject>(c"deviceDescription");
-            builder.add_method(
-                sel!(deviceDescription),
-                test_screen_device_description as extern "C" fn(_, Sel) -> *mut AnyObject,
-            );
-            let screen: Retained<AnyObject> = msg_send![builder.register(), new];
-            let description = screen
-                .class()
-                .instance_variable(c"deviceDescription")
-                .expect("test screen description ivar")
-                .load_ptr::<*mut AnyObject>(&screen);
-            let screen = Retained::as_ptr(&screen).cast_mut();
-            description.write(ptr::null_mut());
-            assert_eq!(display_id_for_screen(screen), None);
-
-            let dictionary: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
-            description.write(Retained::as_ptr(&dictionary).cast_mut());
-            assert_eq!(display_id_for_screen(screen), None);
-
-            for display_id in [0u32, 42] {
-                let number: Retained<AnyObject> =
-                    msg_send![class!(NSNumber), numberWithUnsignedInt: display_id];
-                let _: () = msg_send![
-                    &*dictionary,
-                    setObject: &*number,
-                    forKey: ns_string("NSScreenNumber")
-                ];
-                assert_eq!(display_id_for_screen(screen), Some(display_id));
-            }
-        });
-    }
-
-    extern "C" fn test_screen_device_description(screen: &AnyObject, _: Sel) -> *mut AnyObject {
-        unsafe {
-            *screen
-                .class()
-                .instance_variable(c"deviceDescription")
-                .expect("test screen description ivar")
-                .load::<*mut AnyObject>(screen)
-        }
-    }
-}

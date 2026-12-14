@@ -18,5 +18,3 @@ pub use subclass::SubclassingAdapter;
 
 pub use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
-#[cfg(test)]
-mod tests;

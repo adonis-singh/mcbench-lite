@@ -345,7 +345,7 @@ async fn a_chat_over_its_storage_budget_can_only_delete_in_work_and_a_background
     // About 400 MiB in 10 MiB files, written in the background: the
     // watchdog sees the disk's free space drop and stops it. The disk's
     // reading is the files' size taken off a fixed free space (btrfs, as on
-    // adipc, updates statfs only when it commits, seconds later).
+    // linux-host, updates statfs only when it commits, seconds later).
     let count = || {
         std::fs::read_dir(&ws.host)
             .unwrap()
@@ -555,7 +555,7 @@ async fn without_a_user_systemd_session_the_scope_probe_fails() {
 // Today's container limits: --memory 512m --memory-swap 512m (the OOM
 // killer ends one process, the shell lives), --pids-limit 256, --cpus 2,
 // --tmpfs /tmp size=256m; and the box's own, the same on every host: 65536
-// open files (today's container on adipc), no core dumps (a crash prints no
+// open files (today's container on linux-host), no core dumps (a crash prints no
 // "(core dumped)", whatever the machine's core dump handler).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs MCBENCH_SANDBOX_ROOTFS and MCBENCH_SANDBOX_ROOTFS_SHA256"]

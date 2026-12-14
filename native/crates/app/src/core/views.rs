@@ -25,17 +25,15 @@ pub struct Transcript {
 
 /// The ONE function that makes a chat's transcript: blocking (the store).
 pub fn transcript(store: &Store, turns: &Turns, id: &str) -> Result<Transcript, Refusal> {
-    let live = store.conversation(id)?.ok_or_else(|| Refusal {
+    let (mut header, messages, tree) = store.transcript(id)?.ok_or_else(|| Refusal {
         status: 404,
         message: "Conversation not found".into(),
     })?;
-    let conversation = live.lock().expect("a chat's lock");
-    let mut header = conversation.header();
     header.running_since = turns.turn(id).map(|turn| turn.started_at());
     Ok(Transcript {
         chat: id.to_string(),
-        tree: store.message_tree(&conversation)?,
-        messages: conversation.messages.clone(),
+        tree,
+        messages,
         header,
     })
 }

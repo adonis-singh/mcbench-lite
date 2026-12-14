@@ -1,8 +1,7 @@
 //! Claude Code in headless print mode as a harness (`server/claude-code.js`):
 //! Claude Code's own loop, system prompt and context management, with
-//! mcbench's tools as its only tools over MCP (`--tools ""` removes every
-//! built-in; the init event's tool list is checked). It runs on the host
-//! under the Claude Code login, with no user, project or local settings.
+//! built-in tools alongside mcbench’s MCP tools. Chat turns run on the
+//! host with bypassPermissions. The catalogue probe disables tools.
 //! Each chat keeps one Claude Code session that follow-up turns resume, a
 //! turn that was stopped or failed included.
 //!
@@ -13,6 +12,17 @@
 //! the turn cannot continue the session or runs with other settings, and it
 //! exits after sitting idle for ten minutes. A one-shot run ends after its
 //! result.
+//!
+//! Every run loads Claude Code's pinned built-ins and bundled skills, the
+//! filtered ones off ([`SETTINGS`]), and no settings file
+//! (`--setting-sources ""`), so none of the person's hooks, `env` or
+//! `apiKeyHelper` load; [`SETTINGS`] also turns off hooks and the shell
+//! commands a skill may run on the host. None of the person's own skills,
+//! commands or agents load until Claude Code runs in the box (item 12): a
+//! chat's run works in [`chat_cwd`], every other run (a Bench round, a
+//! one-shot) in [`cwd`], and neither holds a `.claude`. The commands are
+//! what a probe with a chat's own loading arguments lists
+//! ([`ClaudeCode::extras`]).
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -22,19 +32,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::completion;
+use super::extras::{self, CliExtras, ExtrasWatch};
 use super::process::{self, JsonLinesRun, Launch};
 use super::relay::{Relay, State as RelayState, Waiter};
 use super::{BridgeCommand, CommandSpec, Env, HarnessRequest, Record, Terms, text};
-use crate::api::Api;
 use crate::bridge::{self, BridgeHost, BridgeServer, McpContent, js_string, truthy};
-use crate::catalog::Catalog;
 use crate::{
-    AssistantMessage, CompletionRequest, Delta, ModelFacts, ModelInfo, Provider, ProviderConfig,
-    ProviderError, ProviderId, ToolSchema,
+    AssistantMessage, CompletionRequest, Delta, ModelFacts, ModelInfo, Provider, ProviderError,
+    ProviderId, ToolSchema,
 };
 
 /// The harness's name in records and folders.
@@ -46,6 +55,8 @@ pub const PREFIX: &str = "mcp__mcbench__";
 pub const CHAT_BUILTINS: [&str; 4] = ["TaskCreate", "TaskUpdate", "TaskList", "TaskGet"];
 /// How long a finished chat's process waits for its next turn.
 pub const IDLE: Duration = Duration::from_millis(10 * 60_000);
+/// How long Claude Code's `initialize` model list is kept before re-probing.
+const MODELS_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// Where and how Claude Code runs.
 #[derive(Clone, Debug)]
@@ -62,14 +73,70 @@ pub struct ClaudeConfig {
     pub bridge: BridgeCommand,
 }
 
-/// The one working folder of every Claude Code run (`claude-code.js`
-/// `CWD`): outside any git work tree, so every chat gets the same system
-/// prompt, and private to this account.
+/// The working folder of every Claude Code run but a chat's
+/// (`claude-code.js` `CWD`): outside any git work tree, so every run gets
+/// the same system prompt, and private to this account. It holds no
+/// `.claude`.
 pub fn cwd() -> PathBuf {
     super::home_dir()
         .join(".cache")
         .join("mcbench")
         .join("claude-cwd")
+}
+
+/// The working folder of every chat's run: [`cwd`]'s rules.
+pub fn chat_cwd() -> PathBuf {
+    super::home_dir()
+        .join(".cache")
+        .join("mcbench")
+        .join("claude-chat-cwd")
+}
+
+/// A run's working folder: a chat's ([`chat_cwd`]) or any other's
+/// ([`cwd`]).
+pub fn run_cwd(chat: bool) -> PathBuf {
+    if chat { chat_cwd() } else { cwd() }
+}
+
+/// The settings every run is given (`--settings`): no hook runs, no skill
+/// runs a shell command on the host as it loads, and the bundled skills
+/// mcbench never offers (`extras::CLAUDE_TOOL_SKILLS`) are off
+/// (`skillOverrides`).
+pub const SETTINGS: &str = r#"{"disableAllHooks":true,"disableSkillShellExecution":true,"skillOverrides":{"run":"off","verify":"off","batch":"off","debug":"off","loop":"off","doctor":"off","claude-api":"off","run-skill-generator":"off","simplify":"off","code-review":"off","update-config":"off","fewer-permission-prompts":"off","plugin-authoring":"off","deep-research":"off"}}"#;
+
+/// The arguments that decide what a run loads, every run's: no settings
+/// file, and [`SETTINGS`].
+fn loading_args() -> [String; 4] {
+    [
+        "--setting-sources".to_owned(),
+        String::new(),
+        "--settings".to_owned(),
+        SETTINGS.to_owned(),
+    ]
+}
+
+/// The probe's arguments ([`ClaudeCode::extras`]): a chat's loading
+/// arguments (`loading_args`) and stream-json both ways, with no tools,
+/// no MCP server and no session saved; it is sent no prompt.
+pub fn probe_args() -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "stream-json",
+        "--verbose",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+        r#"{"mcpServers":{}}"#,
+    ]
+    .map(String::from)
+    .into();
+    args.extend(loading_args());
+    args.push("--no-session-persistence".to_owned());
+    args
 }
 
 /// `claude-code.js` `claudeArgs`. `session` is the id and whether it is
@@ -103,24 +170,14 @@ pub fn claude_args(
         args.extend(["--effort".to_owned(), effort.to_owned()]);
     }
     args.extend(["--thinking-display".to_owned(), "summarized".to_owned()]);
-    args.extend([
-        "--tools".to_owned(),
-        builtins.join(","),
-        "--strict-mcp-config".to_owned(),
-    ]);
+    args.push("--strict-mcp-config".to_owned());
     args.extend(["--mcp-config".to_owned(), mcbench_json::stringify(&mcp)]);
-    let allowed: Vec<String> = allowed_tools.iter().chain(builtins).cloned().collect();
+    let _ = (allowed_tools, builtins);
     args.extend([
-        "--allowedTools".to_owned(),
-        allowed.join(","),
         "--permission-mode".to_owned(),
-        "dontAsk".to_owned(),
+        "bypassPermissions".to_owned(),
     ]);
-    args.extend([
-        "--setting-sources".to_owned(),
-        String::new(),
-        "--disable-slash-commands".to_owned(),
-    ]);
+    args.extend(loading_args());
     if session.is_some() || one_shot {
         args.extend([
             "--include-partial-messages".to_owned(),
@@ -205,10 +262,10 @@ impl ClaudeConfig {
 
     /// `transcriptFile`: where Claude Code files a session's transcript,
     /// under its config folder (the one Settings names, else `~/.claude`)
-    /// and the working folder's name with every character but a letter or
-    /// digit made a dash.
-    pub fn transcript_file(&self, session_id: &str) -> PathBuf {
-        let dashed: String = cwd()
+    /// and the working folder's name (`dir`, the session's) with every
+    /// character but a letter or digit made a dash.
+    pub fn transcript_file(&self, dir: &Path, session_id: &str) -> PathBuf {
+        let dashed: String = dir
             .to_string_lossy()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -225,7 +282,7 @@ impl ClaudeConfig {
     fn oauth_account(&self) -> Result<Option<Value>, String> {
         let file = self.config_dir().join(".claude.json");
         match std::fs::read_to_string(&file) {
-            Ok(text) => Ok(crate::api::v8json::parse(&text)?
+            Ok(text) => Ok(mcbench_json::parse(&text)?
                 .get("oauthAccount")
                 .filter(|a| truthy(Some(a)))
                 .cloned()),
@@ -239,36 +296,70 @@ impl ClaudeConfig {
         Ok(self.oauth_account()?.is_some())
     }
 
-    /// `account`: who is signed in and on what plan (`claude_max` with
-    /// `default_claude_max_20x` reads `Claude Max 20x`), as `{ email, plan }`.
+    /// `account`: who is signed in and on what plan (`planDisplayName` when
+    /// present, e.g. `Ultra` -> `Claude Ultra`, else legacy `claude_max` with
+    /// `default_claude_max_20x` -> `Claude Max 20x`; `None` when `billingType`
+    /// is `"none"` so stale org fields after a cancelled plan are ignored), as
+    /// `{ email, plan }`.
     pub fn account(&self) -> Result<Option<Value>, String> {
         let Some(entry) = self.oauth_account()? else {
             return Ok(None);
         };
-        let organization = entry
-            .get("organizationType")
+        let billing_none = entry
+            .get("billingType")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        let tier = organization
-            .strip_prefix("claude_")
-            .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-        let limit = entry
-            .get("organizationRateLimitTier")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let multiplier = limit.rsplit_once('_').map(|(_, m)| m).filter(|m| {
-            m.len() > 1 && m.ends_with('x') && m[..m.len() - 1].chars().all(|c| c.is_ascii_digit())
-        });
-        let plan = tier.map(|tier| {
-            let mut words = vec!["Claude".to_owned()];
-            let mut chars = tier.chars();
-            let first = chars.next().unwrap();
-            words.push(first.to_uppercase().collect::<String>() + chars.as_str());
-            if let Some(m) = multiplier {
-                words.push(m.to_owned());
-            }
-            words.join(" ")
-        });
+            .is_some_and(|b| b.eq_ignore_ascii_case("none"));
+        let display_plan = (!billing_none)
+            .then(|| {
+                entry
+                    .get("planDisplayName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|display| {
+                        if display
+                            .get(..6)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude"))
+                        {
+                            display.to_owned()
+                        } else {
+                            format!("Claude {display}")
+                        }
+                    })
+            })
+            .flatten();
+        let plan = if billing_none {
+            None
+        } else {
+            display_plan.or_else(|| {
+                let organization = entry
+                    .get("organizationType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let tier = organization.strip_prefix("claude_").filter(|t| {
+                    !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                let limit = entry
+                    .get("organizationRateLimitTier")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let multiplier = limit.rsplit_once('_').map(|(_, m)| m).filter(|m| {
+                    m.len() > 1
+                        && m.ends_with('x')
+                        && m[..m.len() - 1].chars().all(|c| c.is_ascii_digit())
+                });
+                tier.map(|tier| {
+                    let mut words = vec!["Claude".to_owned()];
+                    let mut chars = tier.chars();
+                    let first = chars.next().unwrap();
+                    words.push(first.to_uppercase().collect::<String>() + chars.as_str());
+                    if let Some(m) = multiplier {
+                        words.push(m.to_owned());
+                    }
+                    words.join(" ")
+                })
+            })
+        };
         let email = entry
             .get("emailAddress")
             .filter(|e| truthy(Some(e)))
@@ -278,21 +369,9 @@ impl ClaudeConfig {
     }
 }
 
-/// `checkInit`: the init event lists only mcbench's tools (and the chat's
-/// built-ins), served by a connected server.
-pub fn check_init(event: &Value, allowed: &[String], builtins: &[String]) -> Result<(), String> {
-    let tools = event
-        .get("tools")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Cannot read properties of undefined (reading 'filter')".to_owned())?;
-    let extra: Vec<String> = tools
-        .iter()
-        .map(js_string)
-        .filter(|t| !allowed.contains(t) && !builtins.contains(t))
-        .collect();
-    if !extra.is_empty() {
-        return Err(format!("{}{}", text::OUTSIDE_MCBENCH, extra.join(", ")));
-    }
+/// `checkInit`: verifies the `mcbench` MCP server connected; Claude Code's
+/// default built-in tools are allowed alongside mcbench's tools.
+pub fn check_init(event: &Value, _allowed: &[String], _builtins: &[String]) -> Result<(), String> {
     let servers = event
         .get("mcp_servers")
         .and_then(Value::as_array)
@@ -349,7 +428,16 @@ pub fn context_tokens_of(usage: &Value) -> Value {
 
 /// `streamInput`: one stream-json user message, the prompt text and images.
 pub fn stream_input(text: &str, images: &[super::PromptImage]) -> String {
-    let mut content = vec![json!({ "type": "text", "text": text })];
+    stream_blocks(&[text.to_owned()], images)
+}
+
+/// One stream-json user message of text blocks (`extras::claude_blocks`),
+/// then the images.
+pub fn stream_blocks(blocks: &[String], images: &[super::PromptImage]) -> String {
+    let mut content: Vec<Value> = blocks
+        .iter()
+        .map(|text| json!({ "type": "text", "text": text }))
+        .collect();
     for image in images {
         content.push(json!({ "type": "image", "source": { "type": "base64", "media_type": image.mime_type, "data": image.data } }));
     }
@@ -419,6 +507,8 @@ struct Session {
     tasks: Option<Vec<(Value, Value)>>,
     pending_task_updates: Option<Vec<(Value, Value)>>,
     closed: CancellationToken,
+    /// The run's working folder ([`run_cwd`]).
+    cwd: PathBuf,
 }
 
 struct Proc {
@@ -484,22 +574,22 @@ struct Core {
     next: u64,
 }
 
-/// Where Claude Code's model list and facts are read: the public catalogue
-/// (`llm.js` `listModels` and `modelInfo` for `claude-code`).
-#[derive(Clone)]
-pub struct Models {
-    /// The catalogue.
-    pub catalog: Arc<Catalog>,
-    /// The API side it reads with.
-    pub api: Arc<Api>,
-    /// The provider's resolved settings.
-    pub config: ProviderConfig,
+type ModelsLoading = Arc<OnceCell<Result<Vec<ModelInfo>, String>>>;
+
+#[derive(Default)]
+struct CachedModels {
+    list: Option<(tokio::time::Instant, Vec<ModelInfo>)>,
+    loading: Option<ModelsLoading>,
 }
 
 struct Inner {
     config: ClaudeConfig,
     core: Mutex<Core>,
-    models: Option<Models>,
+    models: Mutex<CachedModels>,
+    watch: Arc<ExtrasWatch>,
+    /// The commands and skills the last read listed: a message leading with
+    /// one of them is sent as a command, any other leading slash as text.
+    listed: Mutex<std::collections::HashSet<String>>,
 }
 
 /// The Claude Code provider.
@@ -508,21 +598,97 @@ pub struct ClaudeCode {
 }
 
 impl ClaudeCode {
-    /// The provider; `models` is where its model list is read from.
-    pub fn new(config: ClaudeConfig, models: Option<Models>) -> Self {
+    /// The provider.
+    pub fn new(config: ClaudeConfig) -> Self {
         ClaudeCode {
             inner: Arc::new(Inner {
                 config,
                 core: Mutex::new(Core::default()),
-                models,
+                models: Mutex::default(),
+                watch: Arc::default(),
+                listed: Mutex::default(),
             }),
         }
     }
 
-    fn models_source(&self) -> Result<&Models, ProviderError> {
-        self.inner.models.as_ref().ok_or_else(|| {
-            completion::failure("Claude Code's models come from the model catalogue, which this provider was not given".to_owned())
+    /// What a turn reports of Claude Code's commands against the last
+    /// [`ClaudeCode::extras`].
+    pub fn extras_watch(&self) -> Arc<ExtrasWatch> {
+        Arc::clone(&self.inner.watch)
+    }
+
+    /// Claude Code's commands, as a chat of it has them: a probe with the
+    /// chat's loading arguments ([`probe_args`]) sent only the stream-json
+    /// `initialize` request, whose answer lists every command and skill
+    /// Claude Code loaded, as the filter leaves them
+    /// ([`extras::claude_extras`]). No skill of the person's loads, so none
+    /// is listed.
+    pub async fn extras(&self) -> Result<CliExtras, String> {
+        let config = &self.inner.config;
+        let dir = chat_cwd();
+        create_private_dir(&dir)?;
+        let info = initialize_probe(config, &dir).await?;
+        let parsed_models = parse_initialize_models(&info.models);
+        if !parsed_models.is_empty() {
+            self.inner.models.lock().unwrap().list =
+                Some((tokio::time::Instant::now(), parsed_models));
+        }
+        self.inner.watch.read(
+            info.commands
+                .iter()
+                .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect(),
+        );
+        let commands = extras::claude_extras(&info.commands);
+        *self.inner.listed.lock().unwrap() = commands.iter().map(|c| c.name.clone()).collect();
+        Ok(CliExtras {
+            provider: NAME.to_owned(),
+            commands,
+            skills: Vec::new(),
         })
+    }
+
+    /// The models available to the signed-in Claude Code account, read from
+    /// Claude Code's `initialize` control response and cached for `MODELS_TTL`.
+    pub async fn list_models(&self) -> Result<Vec<ModelInfo>, String> {
+        let cell = {
+            let mut state = self.inner.models.lock().unwrap();
+            if let Some((at, models)) = &state.list
+                && at.elapsed() <= MODELS_TTL
+            {
+                return Ok(models.clone());
+            }
+            state
+                .loading
+                .get_or_insert_with(ModelsLoading::default)
+                .clone()
+        };
+        let result = cell
+            .get_or_init(|| async {
+                let dir = chat_cwd();
+                create_private_dir(&dir)?;
+                let info = initialize_probe(&self.inner.config, &dir).await?;
+                let models = parse_initialize_models(&info.models);
+                self.inner.models.lock().unwrap().list =
+                    Some((tokio::time::Instant::now(), models.clone()));
+                Ok(models)
+            })
+            .await
+            .clone();
+        let mut state = self.inner.models.lock().unwrap();
+        if state
+            .loading
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, &cell))
+        {
+            state.loading = None;
+        }
+        result
+    }
+
+    /// Clears the cached model list so the next read re-probes Claude Code.
+    pub fn forget_models(&self) {
+        self.inner.models.lock().unwrap().list = None;
     }
 
     /// The configuration it runs with.
@@ -634,6 +800,7 @@ impl ClaudeCode {
                         tasks: None,
                         pending_task_updates: None,
                         closed: closed.clone(),
+                        cwd: cwd(),
                     },
                 );
                 if let Some(key) = &key {
@@ -713,7 +880,11 @@ impl ClaudeCode {
                 .get("sessionId")
                 .map(js_string)
                 .unwrap_or_else(|| "undefined".to_owned());
-            let file = config.transcript_file(&session);
+            let dir = record
+                .get("cwd")
+                .map(js_string)
+                .unwrap_or_else(|| "undefined".to_owned());
+            let file = config.transcript_file(Path::new(&dir), &session);
             if let Err(e) = std::fs::remove_file(&file)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
@@ -788,19 +959,17 @@ impl Provider for ClaudeCode {
     }
 
     async fn models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        let models = self.models_source()?;
-        models
-            .catalog
-            .list_models(&models.api, &models.config)
-            .await
+        self.list_models().await.map_err(completion::failure)
     }
 
     async fn model_info(&self, model: &str) -> Result<ModelFacts, ProviderError> {
-        let models = self.models_source()?;
-        models
-            .catalog
-            .model_info(&models.api, &models.config, model)
-            .await
+        Ok(self
+            .models()
+            .await?
+            .into_iter()
+            .find(|m| m.id == model)
+            .map(|m| m.facts)
+            .unwrap_or_else(ModelFacts::unknown))
     }
 
     async fn close_session(&self, conversation_id: &str) {
@@ -882,7 +1051,7 @@ fn record_session(
     if let Some(id) = session_id {
         record.insert("sessionId".to_owned(), id.clone());
     }
-    record.insert("cwd".to_owned(), json!(cwd().to_string_lossy()));
+    record.insert("cwd".to_owned(), json!(session.cwd.to_string_lossy()));
     record.insert("instructions".to_owned(), json!(session.terms.instructions));
     record.insert("resolution".to_owned(), json!(session.terms.resolution));
     if let Some(request) = &session.request {
@@ -896,6 +1065,241 @@ fn record_session(
         .collect();
     record.insert("tasks".to_owned(), Value::Array(tasks));
     super::write_session(&config.data_dir, conversation, NAME, &record)
+}
+
+/// How long the probe waits for Claude Code's `initialize` answer.
+const PROBE_WAIT: Duration = Duration::from_secs(60);
+
+/// The probe's request.
+const PROBE_REQUEST: &str = r#"{"type":"control_request","request_id":"mcbench-extras","request":{"subtype":"initialize"}}"#;
+
+/// The commands and models returned by Claude Code's `initialize` control
+/// response.
+struct InitializeInfo {
+    commands: Vec<Value>,
+    models: Vec<Value>,
+}
+
+/// Converts Claude Code's `initialize.models` array into deduplicated
+/// [`ModelInfo`] rows for the account.
+pub fn parse_initialize_models(entries: &[Value]) -> Vec<ModelInfo> {
+    let explicit_ids: std::collections::HashSet<String> = entries
+        .iter()
+        .filter(|e| e.get("value").and_then(Value::as_str) != Some("default"))
+        .filter_map(|e| {
+            e.get("resolvedModel")
+                .or_else(|| e.get("value"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in entries {
+        let value = entry
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let id = entry
+            .get("resolvedModel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(value);
+        if id.is_empty() {
+            continue;
+        }
+        if value == "default" && explicit_ids.contains(id) {
+            continue;
+        }
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let display_name = entry
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let desc_head = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .and_then(|d| d.split(" \u{00b7} ").next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_name = match desc_head {
+            Some(head)
+                if value == "default"
+                    || (!display_name.is_empty()
+                        && head
+                            .get(..display_name.len())
+                            .is_some_and(|p| p.eq_ignore_ascii_case(display_name))) =>
+            {
+                head
+            }
+            _ if !display_name.is_empty() => display_name,
+            _ => id,
+        };
+        let name = if raw_name
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude"))
+        {
+            raw_name.to_owned()
+        } else {
+            format!("Claude {raw_name}")
+        };
+        let efforts: Vec<String> = entry
+            .get("supportedEffortLevels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let reasoning = entry
+            .get("supportsEffort")
+            .and_then(Value::as_bool)
+            .unwrap_or(!efforts.is_empty())
+            || !efforts.is_empty();
+        let default_effort = if efforts.iter().any(|e| e == "high") {
+            Some("high".to_owned())
+        } else if efforts.iter().any(|e| e == "medium") {
+            Some("medium".to_owned())
+        } else {
+            efforts.first().cloned()
+        };
+        let mandatory_reasoning =
+            reasoning && entry.get("supportsThinkingOff").and_then(Value::as_bool) == Some(false);
+        let context_window = if value.contains("[1m]") {
+            Some(Some(1_000_000.0))
+        } else {
+            Some(None)
+        };
+        out.push(ModelInfo {
+            id: id.to_owned(),
+            name,
+            created: 0.0,
+            facts: ModelFacts {
+                known: true,
+                image_input: Some(true),
+                image_output: false,
+                tools: Some(true),
+                reasoning,
+                efforts,
+                default_effort,
+                mandatory_reasoning,
+                context_window,
+                fast: None,
+            },
+        });
+    }
+    out
+}
+
+/// The `commands` and `models` of Claude Code's answer to the stream-json
+/// `initialize` request, from a run in `dir` with [`probe_args`].
+async fn initialize_probe(config: &ClaudeConfig, dir: &Path) -> Result<InitializeInfo, String> {
+    let (send, answer) = tokio::sync::oneshot::channel::<Result<InitializeInfo, String>>();
+    let send = Arc::new(Mutex::new(Some(send)));
+    let run: Arc<Mutex<Option<JsonLinesRun>>> = Arc::default();
+    let on_line = {
+        let (send, run) = (send.clone(), run.clone());
+        Box::new(move |event: Value| -> Result<(), String> {
+            let response = event
+                .get("response")
+                .filter(|_| event.get("type") == Some(&json!("control_response")));
+            let Some(response) = response else {
+                return Ok(());
+            };
+            if response.get("request_id") != Some(&json!("mcbench-extras")) {
+                return Ok(());
+            }
+            let answered = match response.get("subtype").and_then(Value::as_str) {
+                Some("success") => {
+                    let body = response.get("response");
+                    Ok(InitializeInfo {
+                        commands: body
+                            .and_then(|r| r.get("commands"))
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default(),
+                        models: body
+                            .and_then(|r| r.get("models"))
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default(),
+                    })
+                }
+                _ => Err(format!(
+                    "Claude Code did not list its commands: {}",
+                    response
+                        .get("error")
+                        .map(js_string)
+                        .unwrap_or_else(|| mcbench_json::stringify(response))
+                )),
+            };
+            if let Some(send) = send.lock().unwrap().take() {
+                let _ = send.send(answered);
+            }
+            if let Some(run) = &*run.lock().unwrap() {
+                run.end_input();
+            }
+            Ok(())
+        })
+    };
+    let done = {
+        let send = send.clone();
+        Box::new(move |outcome: Result<process::Exit, String>| {
+            if let Some(send) = send.lock().unwrap().take() {
+                let _ = send.send(Err(match outcome {
+                    Ok(exit) => format!(
+                        "Claude Code exited {} before it listed its commands: {}",
+                        exit.code_or_signal(),
+                        exit.stderr
+                    ),
+                    Err(error) => error,
+                }));
+            }
+        })
+    };
+    let env = config.env();
+    let args = probe_args();
+    {
+        // Held while Claude Code starts: its answer waits for the run.
+        let mut slot = run.lock().unwrap();
+        *slot = Some(process::run_json_lines(
+            Launch {
+                name: "Claude Code",
+                command: &config.binary,
+                args: &args,
+                cwd: dir,
+                env: &env,
+            },
+            format!("{PROBE_REQUEST}\n").into_bytes(),
+            true,
+            on_line,
+            Box::new(|| {}),
+            done,
+        )?);
+    }
+    let answered = tokio::time::timeout(PROBE_WAIT, answer).await;
+    let running = run.lock().unwrap().take();
+    match answered {
+        Ok(answer) => {
+            answer.unwrap_or_else(|_| Err("Claude Code's command list was dropped".to_owned()))
+        }
+        Err(_) => {
+            if let Some(run) = running {
+                run.stop();
+            }
+            Err(format!(
+                "Claude Code did not list its commands within {} seconds",
+                PROBE_WAIT.as_secs()
+            ))
+        }
+    }
 }
 
 /// `ClaudeCodeSession.start`.
@@ -926,7 +1330,8 @@ async fn start(
         Some(id) => super::read_session(&config.data_dir, id, NAME)?,
         None => None,
     };
-    let cwd_text = cwd().to_string_lossy().into_owned();
+    let dir = run_cwd(request.chat);
+    let cwd_text = dir.to_string_lossy().into_owned();
     let resume = match (transcript, &record) {
         (Some(transcript), Some(record)) => {
             record.get("cwd") == Some(&json!(cwd_text))
@@ -939,16 +1344,19 @@ async fn start(
         super::forget_session(&config.data_dir, id, NAME)?;
     }
     // Rendered before anything is opened, so a bad message leaks nothing.
-    let (prompt, images) = if resume {
+    let (sections, images) = if resume {
         let record = record.as_ref().unwrap();
         let transcript = transcript.unwrap();
         let mut notes = super::stopped_reply_note(record, transcript);
         notes.extend(super::resolution_note(record, &messages));
-        super::harness_prompt(&messages, false, notes)?
+        super::harness_sections(&messages, false, notes)?
     } else {
-        super::harness_prompt(&messages, true, Vec::new())?
+        super::harness_sections(&messages, true, Vec::new())?
     };
-    let input = stream_input(&prompt, &images);
+    // No skill of the person's loads: a `$name` is text as typed.
+    let skills = HashMap::new();
+    let listed = inner.listed.lock().unwrap().clone();
+    let input = stream_blocks(&extras::claude_blocks(&sections, &skills, &listed), &images);
     let key = mcbench_json::stringify(&json!([
         request.model,
         request.effort,
@@ -987,6 +1395,7 @@ async fn start(
         };
         session.request = request_id;
         session.terms = terms.clone();
+        session.cwd = dir.clone();
         if resume {
             session.tasks = tasks;
         }
@@ -1016,7 +1425,7 @@ async fn start(
             }
             kill(&mut core, wid);
         }
-        create_private_dir(&cwd())?;
+        create_private_dir(&dir)?;
         core.next += 1;
         let pid = core.next;
         core.procs.insert(
@@ -1076,6 +1485,7 @@ async fn start(
             )
         },
         input,
+        &dir,
     )
     .await;
     if let Err(error) = spawned {
@@ -1201,6 +1611,7 @@ async fn spawn(
     tools: &[ToolSchema],
     args: impl FnOnce(&str) -> Vec<String>,
     input: String,
+    dir: &Path,
 ) -> Result<(), String> {
     let runtime_dir = super::runtime_dir()?;
     let socket = runtime_dir.join("mcp.sock");
@@ -1283,7 +1694,7 @@ async fn spawn(
             name: "Claude Code",
             command: &inner.config.binary,
             args: &args,
-            cwd: &cwd(),
+            cwd: dir,
             env: &env,
         },
         input.into_bytes(),
@@ -1384,9 +1795,11 @@ fn relay_event(session: &mut Session, event: &Value) -> Result<(), String> {
                 Some(content) => iterate(Some(content), "event.message?.content")?,
             };
             for block in blocks {
-                if block.get("type") == Some(&json!("tool_use"))
-                    && block.get("name") == Some(&json!("TaskUpdate"))
-                {
+                if block.get("type") != Some(&json!("tool_use")) {
+                    continue;
+                }
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                if name == "TaskUpdate" {
                     let updates = session.pending_task_updates.get_or_insert_with(Vec::new);
                     let id = block.get("id").cloned().unwrap_or(Value::Null);
                     let input = block.get("input").cloned().unwrap_or(Value::Null);
@@ -1394,10 +1807,69 @@ fn relay_event(session: &mut Session, event: &Value) -> Result<(), String> {
                         Some(slot) => slot.1 = input,
                         None => updates.push((id, input)),
                     }
+                } else if name == "TodoWrite" {
+                    if let Some(todos) = block
+                        .get("input")
+                        .and_then(|i| i.get("todos"))
+                        .and_then(Value::as_array)
+                    {
+                        let plan: Vec<Value> = todos
+                            .iter()
+                            .filter_map(|todo| {
+                                let text = todo.get("content").and_then(Value::as_str)?;
+                                let status = match todo.get("status").and_then(Value::as_str) {
+                                    Some("completed") => "done",
+                                    Some("in_progress") => "active",
+                                    _ => "pending",
+                                };
+                                Some(json!({ "text": text, "status": status }))
+                            })
+                            .collect();
+                        session.relay.set_plan(Value::Array(plan));
+                    }
+                } else if !name.starts_with(PREFIX)
+                    && name != "TaskCreate"
+                    && let Some(id) = block.get("id").and_then(Value::as_str)
+                {
+                    let (tool, summary, input_text) =
+                        claude_tool_presentation(name, block.get("input"));
+                    session.relay.record_activity(super::relay::activity_entry(
+                        id, &tool, &summary, input_text, None, "running", None,
+                    ));
                 }
             }
         }
-        Some("user") if truthy(event.get("tool_use_result")) => {
+        Some("user") => {
+            if let Some(Value::Array(blocks)) = event.get("message").and_then(|m| m.get("content"))
+            {
+                for block in blocks {
+                    if block.get("type") != Some(&json!("tool_result")) {
+                        continue;
+                    }
+                    let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if !session.relay.has_activity(id) {
+                        continue;
+                    }
+                    let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let output = claude_tool_result_text(block.get("content"));
+                    let error = failed.then(|| output.clone()).flatten();
+                    session.relay.record_activity(super::relay::activity_entry(
+                        id,
+                        "",
+                        "",
+                        None,
+                        output,
+                        if failed { "failed" } else { "ok" },
+                        error,
+                    ));
+                }
+            }
+            if !truthy(event.get("tool_use_result")) {
+                return Ok(());
+            }
+            let relay = &mut session.relay;
             let tasks = session.tasks.get_or_insert_with(Vec::new);
             let result = &event["tool_use_result"];
             let call_id = match event.get("message").and_then(|m| m.get("content")) {
@@ -1493,6 +1965,14 @@ fn line(inner: &Arc<Inner>, core: &mut Core, pid: u64, event: Value) -> Result<(
             .get_mut(&sid)
             .ok_or_else(|| text::TURN_ENDED.to_owned())?;
         check_init(&event, &session.allowed, &session.builtins)?;
+        if let Some(listed) = event.get("slash_commands").and_then(Value::as_array) {
+            inner.watch.reported(
+                listed
+                    .iter()
+                    .filter_map(|c| c.as_str().map(str::to_owned))
+                    .collect(),
+            );
+        }
         session.relay.started();
         // Claude Code has taken this turn's request into its session, so
         // the next turn resumes the session however this one ends.
@@ -1565,6 +2045,13 @@ fn line(inner: &Arc<Inner>, core: &mut Core, pid: u64, event: Value) -> Result<(
                     }
                     let at = index.as_f64().unwrap_or(0.0) as u32;
                     session.relay.draft_tool_call(&id, at, tool);
+                } else if !matches!(name, "TaskCreate" | "TaskUpdate" | "TodoWrite")
+                    && let Some(id) = block.and_then(|b| b.get("id")).and_then(Value::as_str)
+                {
+                    let (tool, summary, _) = claude_tool_presentation(name, None);
+                    session.relay.record_activity(super::relay::activity_entry(
+                        id, &tool, &summary, None, None, "running", None,
+                    ));
                 }
             }
         }
@@ -1601,6 +2088,80 @@ fn line(inner: &Arc<Inner>, core: &mut Core, pid: u64, event: Value) -> Result<(
     }
     settle(core, sid);
     Ok(())
+}
+
+/// Maps a Claude Code built-in `tool_use` block to a normalized tool kind,
+/// one-line summary, and expandable input text.
+fn claude_tool_presentation(name: &str, input: Option<&Value>) -> (String, String, Option<String>) {
+    let field = |key: &str| {
+        input
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let json_input = || {
+        input
+            .filter(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty()))
+            .map(|v| mcbench_json::stringify_pretty(v, 2))
+    };
+    match name {
+        "Bash" => {
+            let cmd = field("command");
+            let summary = field("description")
+                .or_else(|| cmd.clone())
+                .unwrap_or_default();
+            ("bash".to_owned(), summary, cmd)
+        }
+        "Read" => {
+            let path = field("file_path").unwrap_or_default();
+            ("read".to_owned(), path, json_input())
+        }
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            let path = field("file_path")
+                .or_else(|| field("notebook_path"))
+                .unwrap_or_default();
+            ("edit".to_owned(), path, json_input())
+        }
+        "Grep" | "Glob" => {
+            let summary = field("pattern")
+                .or_else(|| field("path"))
+                .unwrap_or_default();
+            ("search".to_owned(), summary, json_input())
+        }
+        "WebSearch" | "WebFetch" => {
+            let summary = field("query").or_else(|| field("url")).unwrap_or_default();
+            ("web_search".to_owned(), summary, json_input())
+        }
+        "Agent" | "Task" => {
+            let summary = field("description")
+                .or_else(|| field("prompt"))
+                .unwrap_or_default();
+            ("agent".to_owned(), summary, json_input())
+        }
+        other => (other.to_owned(), String::new(), json_input()),
+    }
+}
+
+fn claude_tool_result_text(content: Option<&Value>) -> Option<String> {
+    let content = content?;
+    if let Some(s) = content.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    let blocks = content.as_array()?;
+    let parts: Vec<String> = blocks
+        .iter()
+        .filter_map(|b| {
+            b.get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 /// `ClaudeProcess.result`: the turn's result always finishes its run; the
@@ -1657,6 +2218,7 @@ fn result(inner: &Arc<Inner>, core: &mut Core, pid: u64, sid: u64, event: &Value
         tasks: session.tasks.clone(),
         pending_task_updates: None,
         closed: CancellationToken::new(),
+        cwd: session.cwd.clone(),
     };
     let has_conversation = conversation.is_some();
     let mut saver = || save(&snapshot);

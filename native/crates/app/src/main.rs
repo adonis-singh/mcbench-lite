@@ -195,6 +195,14 @@ fn app(restarted: bool, args: &[String]) -> ! {
     .unwrap_or_else(|message| fatal(message));
     let program = std::env::current_exe().unwrap_or_else(|e| fatal(format!("this program: {e}")));
     let client = mcbench_setup::fetch::client();
+    #[cfg(target_os = "linux")]
+    let (options, live) = {
+        let mut options = mcbench_ui::Options::app();
+        let live = mcbench_lite::core::live::LiveParts::for_window(&mut options);
+        (options, live)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (options, live) = (mcbench_ui::Options::app(), Default::default());
     let core = Core::start(Parts {
         shipped: shipped(data.clone()),
         data,
@@ -204,11 +212,11 @@ fn app(restarted: bool, args: &[String]) -> ! {
         backend: None,
         installer: None,
         share: None,
-        live: Default::default(),
+        live,
     })
     .unwrap_or_else(|message| fatal(message));
     updater.check_in_background(client);
-    mcbench_ui::run(Arc::new(core), mcbench_ui::Options::app())
+    mcbench_ui::run(Arc::new(core), options)
 }
 
 /// Windows: the standard handles a window program writes with. Each handle

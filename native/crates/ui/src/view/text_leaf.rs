@@ -6,12 +6,12 @@
 //! links as `Link` nodes holding their own run), so a screen reader reads
 //! it by character, word and line and draws its cursor at the right place.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui_kit::*;
+use gpui::*;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::state::selection::Point as TextPoint;
@@ -22,11 +22,46 @@ pub struct HitMap {
     leaves: HashMap<(usize, usize), HitLeaf>,
 }
 
+/// Lazily computed visual line segments for a leaf, built in O(L + G) only when
+/// needed (selection, links, pointer hit-test, or accessibility tree).
+struct LazySegments {
+    text: SharedString,
+    layout: TextLayout,
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+    align: TextAlign,
+    cached: OnceCell<Rc<Vec<Segment>>>,
+}
+
+impl LazySegments {
+    fn get(&self) -> &Rc<Vec<Segment>> {
+        self.cached.get_or_init(|| {
+            let mut lines = segments(
+                &self.text,
+                &self.layout,
+                self.bounds.origin,
+                self.line_height,
+            );
+            // GPUI draws a right or centred line shifted within the element's
+            // width; the selection, the hit boxes and the accessibility boxes
+            // follow it.
+            for segment in &mut lines {
+                segment.origin.x += match self.align {
+                    TextAlign::Left => px(0.),
+                    TextAlign::Center => (self.bounds.size.width - segment.width) / 2.,
+                    TextAlign::Right => self.bounds.size.width - segment.width,
+                };
+            }
+            Rc::new(lines)
+        })
+    }
+}
+
 /// A leaf's box, text and visual lines.
 struct HitLeaf {
     bounds: Bounds<Pixels>,
     text: SharedString,
-    lines: Rc<Vec<Segment>>,
+    lines: Rc<LazySegments>,
     line_height: Pixels,
 }
 
@@ -61,7 +96,8 @@ impl HitMap {
         }
         let ((row, leaf), _) = best?;
         let hit = &self.leaves[&(row, leaf)];
-        let line = hit.lines.iter().min_by_key(|line| {
+        let lines = hit.lines.get();
+        let line = lines.iter().min_by_key(|line| {
             let top = line.origin.y;
             let bottom = top + hit.line_height;
             let away = if position.y < top {
@@ -175,7 +211,7 @@ struct Segment {
 
 /// What prepaint learned and paint and the accessibility tree use.
 pub struct LeafPrepaint {
-    lines: Rc<Vec<Segment>>,
+    lines: Rc<LazySegments>,
     line_height: Pixels,
     overlays: Vec<AnyElement>,
     link_nodes: Vec<accesskit::NodeId>,
@@ -242,19 +278,15 @@ impl Element for TextLeaf {
             .prepaint(None, inspector_id, bounds, state, window, cx);
         let layout = self.styled.layout().clone();
         let line_height = layout.line_height();
-        let mut lines = segments(&self.text, &layout, bounds.origin, line_height);
-        // GPUI draws a right or centred line shifted within the element's
-        // width; the selection, the hit boxes and the accessibility boxes
-        // follow it.
         let align = window.text_style().text_align;
-        for segment in &mut lines {
-            segment.origin.x += match align {
-                TextAlign::Left => px(0.),
-                TextAlign::Center => (bounds.size.width - segment.width) / 2.,
-                TextAlign::Right => bounds.size.width - segment.width,
-            };
-        }
-        let lines = Rc::new(lines);
+        let lines = Rc::new(LazySegments {
+            text: self.text.clone(),
+            layout,
+            bounds,
+            line_height,
+            align,
+            cached: OnceCell::new(),
+        });
         self.hits.borrow_mut().leaves.insert(
             self.key,
             HitLeaf {
@@ -269,27 +301,30 @@ impl Element for TextLeaf {
         // link's accessibility node is a synthetic child (below), so the box
         // itself has no role.
         let mut overlays = Vec::new();
-        for (index, link) in self.links.iter().enumerate() {
-            let Some((origin, width)) = first_box(&lines, &link.range) else {
-                continue;
-            };
-            let on_activate = link.on_activate.clone();
-            let on_key = link.on_activate.clone();
-            let overlay = (self.link_style)(
-                div()
-                    .id(("link", index))
-                    .w(width)
-                    .h(line_height)
-                    .cursor_pointer(),
-            )
-            .track_focus(&link.focus.clone().tab_stop(link.tab_stop))
-            .key_context("Part")
-            .on_action(move |_: &crate::view::Activate, window, cx| on_key(window, cx))
-            .on_click(move |_, window, cx| on_activate(window, cx));
-            let mut element = overlay.into_any_element();
-            element.layout_as_root(size(width, line_height).into(), window, cx);
-            element.prepaint_at(origin, window, cx);
-            overlays.push(element);
+        if !self.links.is_empty() {
+            let computed = lines.get();
+            for (index, link) in self.links.iter().enumerate() {
+                let Some((origin, width)) = first_box(computed, &link.range) else {
+                    continue;
+                };
+                let on_activate = link.on_activate.clone();
+                let on_key = link.on_activate.clone();
+                let overlay = (self.link_style)(
+                    div()
+                        .id(("link", index))
+                        .w(width)
+                        .h(line_height)
+                        .cursor_pointer(),
+                )
+                .track_focus(&link.focus.clone().tab_stop(link.tab_stop))
+                .key_context("Part")
+                .on_action(move |_: &crate::view::Activate, window, cx| on_key(window, cx))
+                .on_click(move |_, window, cx| on_activate(window, cx));
+                let mut element = overlay.into_any_element();
+                element.layout_as_root(size(width, line_height).into(), window, cx);
+                element.prepaint_at(origin, window, cx);
+                overlays.push(element);
+            }
         }
         LeafPrepaint {
             lines,
@@ -307,6 +342,7 @@ impl Element for TextLeaf {
         builder: &mut A11ySubtreeBuilder,
     ) {
         let text = self.text.as_ref();
+        let computed_lines = prepaint.lines.get();
         // Each segment is split at link edges; a piece outside links is a
         // run of the leaf, one inside a link a run of the link's node.
         struct Piece {
@@ -316,7 +352,7 @@ impl Element for TextLeaf {
             rtl: bool,
         }
         let mut pieces: Vec<Piece> = Vec::new();
-        for (segment_index, segment) in prepaint.lines.iter().enumerate() {
+        for (segment_index, segment) in computed_lines.iter().enumerate() {
             let mut cuts = vec![segment.range.start, segment.range.end];
             for link in &self.links {
                 for edge in [link.range.start, link.range.end] {
@@ -363,7 +399,7 @@ impl Element for TextLeaf {
             }
         }
         // A line break belongs to the run that ends its line.
-        for (segment_index, segment) in prepaint.lines.iter().enumerate() {
+        for (segment_index, segment) in computed_lines.iter().enumerate() {
             if segment.breaks {
                 match pieces.iter_mut().rev().find(|p| p.segment == segment_index) {
                     Some(last) => last.range.end += 1,
@@ -400,11 +436,32 @@ impl Element for TextLeaf {
             let mut node = accesskit::Node::new(Role::TextRun);
             let slice = &text[piece.range.clone()];
             node.set_value(slice.to_string());
-            let graphemes: Vec<(usize, &str)> = slice.grapheme_indices(true).collect();
+            let mut graphemes: Vec<(usize, &str)> = Vec::new();
+            for (byte, g) in slice.grapheme_indices(true) {
+                if g.len() <= u8::MAX as usize {
+                    graphemes.push((byte, g));
+                } else {
+                    let mut start = 0;
+                    while start < g.len() {
+                        let mut end = (start + u8::MAX as usize).min(g.len());
+                        while end > start && !g.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        if end == start {
+                            end = g[start..]
+                                .chars()
+                                .next()
+                                .map_or(g.len(), |c| start + c.len_utf8());
+                        }
+                        graphemes.push((byte + start, &g[start..end]));
+                        start = end;
+                    }
+                }
+            }
             node.set_character_lengths(
                 graphemes
                     .iter()
-                    .map(|(_, g)| u8::try_from(g.len()).expect("a grapheme of at most 255 bytes"))
+                    .map(|(_, g)| g.len() as u8)
                     .collect::<Vec<u8>>(),
             );
             let word_starts: Vec<u8> = {
@@ -415,14 +472,16 @@ impl Element for TextLeaf {
                     .map(|(i, _)| i)
                     .collect();
                 for (char_index, (byte, _)) in graphemes.iter().enumerate() {
-                    if words.contains(byte) {
-                        starts.push(char_index as u8);
+                    if words.binary_search(byte).is_ok()
+                        && let Ok(idx) = u8::try_from(char_index)
+                    {
+                        starts.push(idx);
                     }
                 }
                 starts
             };
             node.set_word_starts(word_starts);
-            if let Some(segment) = prepaint.lines.get(piece.segment) {
+            if let Some(segment) = computed_lines.get(piece.segment) {
                 // Each character's box on its line, then the run's box
                 // around them; positions count from the run's left edge
                 // (from its right edge in a right-to-left run).
@@ -544,7 +603,7 @@ impl Element for TextLeaf {
         cx: &mut App,
     ) {
         if let Some(selected) = &self.selection {
-            for segment in prepaint.lines.iter() {
+            for segment in prepaint.lines.get().iter() {
                 let from = selected.start.max(segment.range.start);
                 let to = selected.end.min(segment.range.end);
                 if from >= to
@@ -613,19 +672,37 @@ fn segments(
     let mut y = origin.y;
     let mut line_start = 0;
     for (hard, wrapped) in text.split('\n').zip(layout.line_layouts()) {
-        let mut cuts: Vec<usize> = wrapped
-            .wrap_boundaries()
-            .iter()
-            .map(|b| wrapped.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix].index)
-            .collect();
-        cuts.insert(0, 0);
+        // Compute x_for_index(i) for every byte offset 0..=hard.len() in one
+        // O(L + G) pass over runs/glyphs, matching LineLayout::x_for_index
+        // exactly (first glyph in run/glyph order with glyph.index >= i).
+        let unwrapped = &wrapped.unwrapped_layout;
+        let mut all_x = vec![unwrapped.width; hard.len() + 1];
+        let mut filled_to = 0usize;
+        for run in &unwrapped.runs {
+            for glyph in &run.glyphs {
+                let g_idx = glyph.index.min(hard.len());
+                if g_idx >= filled_to {
+                    all_x[filled_to..=g_idx].fill(glyph.position.x);
+                    filled_to = g_idx + 1;
+                    if filled_to > hard.len() {
+                        break;
+                    }
+                }
+            }
+            if filled_to > hard.len() {
+                break;
+            }
+        }
+        let mut cuts: Vec<usize> = Vec::with_capacity(wrapped.wrap_boundaries().len() + 2);
+        cuts.push(0);
+        for b in wrapped.wrap_boundaries() {
+            cuts.push(unwrapped.runs[b.run_ix].glyphs[b.glyph_ix].index);
+        }
         cuts.push(hard.len());
         for pair in cuts.windows(2) {
             let (start, end) = (pair[0], pair[1]);
-            let base = wrapped.unwrapped_layout.x_for_index(start);
-            let xs: Vec<Pixels> = (start..=end)
-                .map(|i| wrapped.unwrapped_layout.x_for_index(i) - base)
-                .collect();
+            let base = all_x[start];
+            let xs: Vec<Pixels> = all_x[start..=end].iter().map(|&x| x - base).collect();
             let width = *xs.last().expect("a segment has an end");
             out.push(Segment {
                 range: line_start + start..line_start + end,

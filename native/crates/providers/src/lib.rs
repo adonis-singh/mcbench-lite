@@ -115,7 +115,7 @@
 //! (through `Provider::complete`; `complete_turn` gives today's module's
 //! message before it), [`catalog::CodexModels`] for the Codex CLI's
 //! catalogue, [`catalog::Catalog`] for Claude Code's list and facts,
-//! [`api::v8json`] for the CLIs' stdout lines (a line that is not JSON fails
+//! `mcbench_json::parse` for the CLIs' stdout lines (a line that is not JSON fails
 //! with V8's message), and implement [`login::LoginPrograms`]
 //! ([`harness::Logins`]): one codepath with the API side. They are held by a
 //! differential of their own (`tests/diff/`, 55 cases, 83 turns, through
@@ -167,7 +167,7 @@ pub enum ProviderId {
     /// `openai`.
     #[serde(rename = "openai")]
     OpenAi,
-    /// `codex`: the ChatGPT sign-in's Responses API.
+    /// `codex`: legacy name for the removed direct ChatGPT API; kept only for stored chats.
     #[serde(rename = "codex")]
     Codex,
     /// `anthropic`.
@@ -191,6 +191,9 @@ pub enum ProviderId {
     /// `codex-cli`: the Codex CLI.
     #[serde(rename = "codex-cli")]
     CodexCli,
+    /// `antigravity`: Google's Antigravity CLI (`agy`).
+    #[serde(rename = "antigravity")]
+    Antigravity,
 }
 
 impl ProviderId {
@@ -200,7 +203,10 @@ impl ProviderId {
     pub fn is_harness(self) -> bool {
         matches!(
             self,
-            ProviderId::Cursor | ProviderId::ClaudeCode | ProviderId::CodexCli
+            ProviderId::Cursor
+                | ProviderId::ClaudeCode
+                | ProviderId::CodexCli
+                | ProviderId::Antigravity
         )
     }
 
@@ -217,6 +223,7 @@ impl ProviderId {
             ProviderId::Cursor => "cursor",
             ProviderId::ClaudeCode => "claude-code",
             ProviderId::CodexCli => "codex-cli",
+            ProviderId::Antigravity => "antigravity",
         }
     }
 
@@ -234,6 +241,7 @@ impl ProviderId {
             ProviderId::Cursor => "Cursor",
             ProviderId::ClaudeCode => "Claude Code",
             ProviderId::CodexCli => "Codex CLI",
+            ProviderId::Antigravity => "Antigravity CLI",
         }
     }
 
@@ -242,7 +250,7 @@ impl ProviderId {
     pub fn cli_login(self) -> bool {
         matches!(
             self,
-            ProviderId::Codex | ProviderId::ClaudeCode | ProviderId::CodexCli
+            ProviderId::ClaudeCode | ProviderId::CodexCli | ProviderId::Antigravity
         )
     }
 }
@@ -363,6 +371,8 @@ pub enum Delta {
     },
     /// A harness's task list.
     Plan(Value),
+    /// A harness-executed built-in tool call update (`{ id, tool, summary, input?, output?, status, error? }`).
+    Activity(Value),
 }
 
 impl Delta {
@@ -406,6 +416,9 @@ impl Delta {
             }
             Delta::Plan(plan) => {
                 out.insert("plan".into(), plan.clone());
+            }
+            Delta::Activity(activity) => {
+                out.insert("activity".into(), activity.clone());
             }
         }
         Some(Value::Object(out))
@@ -564,6 +577,8 @@ pub struct AssistantMessage {
     pub notices: Option<Vec<Value>>,
     /// A harness's task list.
     pub plan: Option<Value>,
+    /// Harness-executed built-in tool calls.
+    pub activities: Option<Vec<Value>>,
     /// Claude Code's `rate_limit_info`, verbatim.
     pub rate_limit: Option<Value>,
     /// The calls the model made.
@@ -592,6 +607,9 @@ impl AssistantMessage {
         }
         if let Some(plan) = &self.plan {
             out.insert("plan".into(), plan.clone());
+        }
+        if let Some(activities) = self.activities.as_ref().filter(|a| !a.is_empty()) {
+            out.insert("activities".into(), Value::Array(activities.clone()));
         }
         if let Some(rate_limit) = &self.rate_limit {
             out.insert("rateLimit".into(), rate_limit.clone());

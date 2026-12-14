@@ -18,7 +18,7 @@ members = ["crates/*"]
 exclude = ["draw", "vendor", "build-child"]
 
 [workspace.package]
-version = "2.0.1"
+version = "2.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.99.1"
@@ -80,11 +80,6 @@ regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.12"
-# JavaScript's String.prototype.localeCompare (ICU's root collation), which
-# orders model lists whose release dates tie. At 2.4 with the icu_* crates
-# GPUI's text segmentation needs; V8, whose temporal_rs needs them at 2.1, is
-# in native/build-child's own lock.
-icu_collator = "~2.4.0"
 # The JWTs of the ChatGPT sign-in (openai-oauth reads their claims), and
 # see_build's JPEGs as the data URLs the store saves.
 base64 = "0.23.1"
@@ -143,6 +138,57 @@ codegen-units = 1
 panic = "unwind"
 debug = false
 
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.mcbench-core]
+opt-level = 3
+
+[profile.release.package.mcbench-renderer]
+opt-level = 3
+
+[profile.release.package.mcbench-draw]
+opt-level = 3
+
+[profile.release.package.mcbench-agent]
+opt-level = "s"
+
+[profile.release.package.mcbench-build]
+opt-level = "s"
+
+[profile.release.package.mcbench-headless]
+opt-level = "s"
+
+[profile.release.package.mcbench-json]
+opt-level = "s"
+
+[profile.release.package.mcbench-providers]
+opt-level = "s"
+
+[profile.release.package.mcbench-relay]
+opt-level = "s"
+
+[profile.release.package.mcbench-sandbox]
+opt-level = "s"
+
+[profile.release.package.mcbench-setup]
+opt-level = "s"
+
+[profile.release.package.mcbench-spawn]
+opt-level = "s"
+
+[profile.release.package.mcbench-store]
+opt-level = "s"
+
+[profile.release.package.mcbench-tools]
+opt-level = "s"
+
+[profile.release.package.mcbench-ui]
+opt-level = "s"
+
+[profile.release.package.mcbench-updater]
+opt-level = "s"
+
 [workspace.lints.rust]
 missing_docs = "warn"
 
@@ -156,28 +202,9 @@ accesskit_consumer = { path = "vendor/accesskit_consumer" }
 accesskit_macos = { path = "vendor/accesskit_macos" }
 accesskit_windows = { path = "vendor/accesskit_windows" }
 gpui-base = { path = "vendor/gpui-base" }
-gpui-component = { path = "vendor/gpui-component" }
-gpui-component-macros = { path = "vendor/gpui-component-macros" }
-gpui-kit = { path = "vendor/gpui-kit" }
-gpui-kit-assets = { path = "vendor/gpui-kit-assets" }
 gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
-gpui-pre-collections = { path = "vendor/gpui-pre-collections" }
-gpui-pre-derive-refineable = { path = "vendor/gpui-pre-derive-refineable" }
-gpui-pre-http-client = { path = "vendor/gpui-pre-http-client" }
-gpui-pre-ios = { path = "vendor/gpui-pre-ios" }
 gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
-gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
-gpui-pre-platform = { path = "vendor/gpui-pre-platform" }
-gpui-pre-refineable = { path = "vendor/gpui-pre-refineable" }
-gpui-pre-reqwest = { path = "vendor/gpui-pre-reqwest" }
-gpui-pre-scheduler = { path = "vendor/gpui-pre-scheduler" }
-gpui-pre-shared-string = { path = "vendor/gpui-pre-shared-string" }
-gpui-pre-sum-tree = { path = "vendor/gpui-pre-sum-tree" }
-gpui-pre-util = { path = "vendor/gpui-pre-util" }
-gpui-pre-web = { path = "vendor/gpui-pre-web" }
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
-gpui-pre-ztracing = { path = "vendor/gpui-pre-ztracing" }
-gpui-pre-ztracing-macro = { path = "vendor/gpui-pre-ztracing-macro" }

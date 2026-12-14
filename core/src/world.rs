@@ -49,10 +49,8 @@ pub struct World {
     air: Vec<bool>,
     // The chunk last asked for, which block code asks for again and again.
     last: Cell<(i64, usize)>,
-    // The chunks asked for lately, by a hash of the key (chunks are never
-    // removed, so an entry stays right): the next level of caching, for the
-    // updates that go back and forth over a chunk's edge.
-    recent: [Cell<(i64, usize)>; 8],
+    // 4x4 2D direct-mapped recent chunk cache (zero collisions on adjacent/diagonal chunks).
+    recent: [Cell<(i64, usize)>; 16],
 }
 
 impl World {
@@ -68,7 +66,8 @@ impl World {
         if last == key {
             return Some(at);
         }
-        let recent = &self.recent[((key ^ (key >> 32)) & 7) as usize];
+        let slot = ((key as usize) & 3) | ((((key >> 32) as usize) & 3) << 2);
+        let recent = &self.recent[slot];
         let (recent_key, at) = recent.get();
         if recent_key == key {
             self.last.set((key, at));
@@ -174,6 +173,48 @@ impl World {
         for map in chunk.heightmaps.iter_mut() {
             map.update(reg, &chunk.sections, pos.x() & 15, pos.y(), pos.z() & 15, state);
         }
+    }
+
+    // LevelChunkSection.setBlockState combined with empty-section and
+    // conditional heightmap update in a single chunk lookup.
+    // Returns None if nothing changed (air into empty section, or old == state);
+    // otherwise Some((old, was_only_air, is_only_air)).
+    #[inline]
+    pub fn set_with_heightmaps(&mut self, reg: &crate::registry::Registry, pos: Pos, state: State) -> Option<(State, bool, bool)> {
+        let chunk_idx = self.at(pos.chunk());
+        let chunk = &mut self.chunks[chunk_idx];
+        let sec_idx = ((pos.y() - MIN_Y) >> 4) as usize;
+        let only_air = chunk.sections[sec_idx].as_ref().map_or(true, |s| s.non_air == 0);
+        let new_air = self.air[state as usize];
+        if only_air && new_air {
+            return None;
+        }
+        let section = chunk.sections[sec_idx].get_or_insert_with(|| Section { blocks: Box::new([0; 4096]), non_air: 0 });
+        let at = index(pos);
+        let old = section.blocks[at];
+        if old == state {
+            return None;
+        }
+        section.blocks[at] = state;
+        if !self.air[old as usize] {
+            section.non_air -= 1;
+        }
+        if !new_air {
+            section.non_air += 1;
+        }
+        let has_only_air = section.non_air == 0;
+        let diff_hm = reg.heightmap_mask(old) ^ reg.heightmap_mask(state);
+        if diff_hm != 0 {
+            let lx = pos.x() & 15;
+            let ly = pos.y();
+            let lz = pos.z() & 15;
+            for (i, map) in chunk.heightmaps.iter_mut().enumerate() {
+                if diff_hm & (1 << i) != 0 {
+                    map.update(reg, &chunk.sections, lx, ly, lz, state);
+                }
+            }
+        }
+        Some((old, only_air, has_only_air))
     }
 
     // LevelChunkSection.setBlockState: the state before.

@@ -44,6 +44,8 @@ pub enum TurnEvent {
     },
     /// `plan`: a harness's task list.
     Plan(Value),
+    /// `activity`: a harness-executed built-in tool call update.
+    Activity(Value),
     /// `completion_retry`: an API request is retried.
     CompletionRetry {
         /// The attempt about to run.
@@ -158,6 +160,7 @@ impl TurnEvent {
                 event("notice", vec![("level", text(level)), ("text", text(t))])
             }
             TurnEvent::Plan(items) => event("plan", vec![("items", items.clone())]),
+            TurnEvent::Activity(item) => event("activity", vec![("item", item.clone())]),
             TurnEvent::CompletionRetry {
                 attempt,
                 delay_ms,

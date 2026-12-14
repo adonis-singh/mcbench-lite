@@ -3,7 +3,10 @@
 //! and calls, over any language.
 
 use regex::Regex;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 /// A token's kind: `c` comment, `s` string, `n` number, `k` keyword, `f`
@@ -43,24 +46,30 @@ fn js_space(c: char) -> bool {
     )
 }
 
-/// The call alternative at `at`: `[A-Za-z_$][\w$]*(?=\s*\()` with ASCII
-/// `\w` (only the whole run can be followed by `(`, so no shorter one).
-fn call_at(text: &str, at: usize) -> Option<Range<usize>> {
+/// Finds the first call token `[A-Za-z_$][\w$]*(?=\s*\()` starting in
+/// `at..limit`, in O(limit - at) by skipping past each non-call identifier run.
+fn find_call(text: &str, at: usize, limit: usize) -> Option<Range<usize>> {
     let bytes = text.as_bytes();
-    let first = *bytes.get(at)?;
-    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
-        return None;
+    let mut i = at;
+    while i < limit {
+        let first = bytes[i];
+        if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'$'))
+        {
+            end += 1;
+        }
+        if text[end..].trim_start_matches(js_space).starts_with('(') {
+            return Some(i..end);
+        }
+        // No suffix of this identifier can precede `(` since `end` is identical.
+        i = end;
     }
-    let mut end = at + 1;
-    while end < bytes.len()
-        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'$'))
-    {
-        end += 1;
-    }
-    text[end..]
-        .trim_start_matches(js_space)
-        .starts_with('(')
-        .then_some(at..end)
+    None
 }
 
 /// The coloured tokens of `text`, in order (`highlightCode`).
@@ -87,9 +96,7 @@ pub fn tokens(text: &str) -> Vec<(Range<usize>, Kind)> {
         let limit = next.as_ref().map_or(text.len(), |(range, _)| range.start);
         // A call that starts before the first four's match wins; at the
         // same place they come first.
-        let call = (at..limit)
-            .filter(|i| text.is_char_boundary(*i))
-            .find_map(|i| call_at(text, i));
+        let call = find_call(text, at, limit);
         let (range, kind) = match call {
             Some(range) => (range, 'f'),
             None => match next.take() {
@@ -102,6 +109,30 @@ pub fn tokens(text: &str) -> Vec<(Range<usize>, Kind)> {
         out.push((range, kind));
     }
     out
+}
+
+/// A cached slice of highlighted token ranges and kinds.
+pub type TokenList = Rc<[(Range<usize>, Kind)]>;
+
+/// Cached [`tokens`] for the UI thread so scrolling past code blocks does zero
+/// regex work.
+pub fn tokens_cached(text: &str) -> TokenList {
+    const MAX_ENTRIES: usize = 256;
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, TokenList>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().get(text) {
+            return Rc::clone(hit);
+        }
+        let computed: TokenList = tokens(text).into();
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(text.to_string(), Rc::clone(&computed));
+        computed
+    })
 }
 // end of par-chat's block
 

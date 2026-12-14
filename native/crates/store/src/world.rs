@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 
 use mcbench_world::{ChunkCache, World, WorldManifest};
 
-use crate::json::{self, Json};
-
 /// `chunkPath(id, hash)`.
 pub(crate) fn chunk_path(worlds: &Path, id: &str, hash: &str) -> PathBuf {
     worlds.join(id).join("chunks").join(format!("{hash}.json"))
@@ -26,11 +24,11 @@ pub(crate) fn load(
     label: &str,
     cache: &mut ChunkCache,
 ) -> Result<World, String> {
-    let mut read = |hash: &str| {
+    let read = |hash: &str| {
         let file = chunk_path(worlds, id, hash);
         std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))
     };
-    World::from_manifest_cached(&WorldManifest(text.to_string()), &mut read, cache)
+    World::from_manifest_parallel(&WorldManifest(text.to_string()), read, cache)
         .map_err(|error| format!("{label}: {error}"))
 }
 
@@ -54,19 +52,11 @@ pub(crate) fn forget_stored<'a>(
 
 /// The hashes of the chunks a stored manifest names (`manifest.chunks[i][1]`).
 pub(crate) fn chunk_hashes(text: &str) -> Result<Vec<String>, String> {
-    let value = json::parse(text)?;
-    let chunks = value
-        .get("chunks")
-        .and_then(Json::as_array)
-        .ok_or("a world manifest has no chunks")?;
-    chunks
-        .iter()
-        .map(|chunk| {
-            chunk
-                .get(1)
-                .and_then(Json::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| "a world manifest's chunk has no hash".to_string())
-        })
-        .collect()
+    #[derive(serde::Deserialize)]
+    struct ManifestChunks {
+        chunks: Vec<(serde::de::IgnoredAny, String)>,
+    }
+    let parsed: ManifestChunks = serde_json::from_str(text)
+        .map_err(|e| format!("a world manifest is not valid JSON: {e}"))?;
+    Ok(parsed.chunks.into_iter().map(|(_, hash)| hash).collect())
 }

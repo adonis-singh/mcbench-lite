@@ -13,7 +13,11 @@ static mut OUTPUT: Vec<u8> = Vec::new();
 static mut ERROR: Vec<u8> = Vec::new();
 
 unsafe fn take(ptr: *mut u8, len: usize) -> Vec<u8> {
-    Vec::from_raw_parts(ptr, len, len)
+    if len == 0 {
+        return Vec::new();
+    }
+    let slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
+    Box::from_raw(slice).into_vec()
 }
 
 unsafe fn fail(error: String) -> i32 {
@@ -42,9 +46,11 @@ unsafe fn output_lists(lists: [&[(i32, i32)]; 2]) {
 /// Returns memory the caller fills and hands back to one of the calls below.
 #[no_mangle]
 pub unsafe extern "C" fn alloc(len: usize) -> *mut u8 {
-    let mut bytes = Vec::<u8>::with_capacity(len);
-    bytes.set_len(len);
-    std::mem::ManuallyDrop::new(bytes).as_mut_ptr()
+    if len == 0 {
+        return std::ptr::NonNull::<u8>::dangling().as_ptr();
+    }
+    let bytes = vec![0u8; len].into_boxed_slice();
+    Box::into_raw(bytes) as *mut u8
 }
 
 /// # Safety

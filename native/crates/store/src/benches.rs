@@ -880,13 +880,30 @@ impl Store {
 
     /// `listBenches()`: every bench not archived, newest first.
     pub fn list_benches(&self) -> Result<Vec<ListedBench>, Error> {
+        #[derive(serde::Deserialize)]
+        struct PromptId {
+            id: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct RoundMeta {
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(rename = "parentId", default)]
+            parent_id: Option<String>,
+            #[serde(default)]
+            prompts: Option<Vec<PromptId>>,
+        }
         self.with(|inner| {
             let mut statement = inner.db.prepare_cached(
                 "
-    SELECT id, title, created_at AS createdAt, rounds_json, head_round_id AS head, blind, revealed_at, order_json,
-      -- A bench's resolution is its models' chats': all are made with the bench's.
-      (SELECT max(resolution) FROM conversations WHERE conversations.bench_id = benches.id) AS resolution
-    FROM benches WHERE archived_at IS NULL ORDER BY created_at DESC
+    SELECT b.id, b.title, b.created_at AS createdAt, b.rounds_json, b.head_round_id AS head,
+      b.blind, b.revealed_at, b.order_json, r.resolution
+    FROM benches b
+    LEFT JOIN (
+      SELECT bench_id, max(resolution) AS resolution
+      FROM conversations WHERE bench_id IS NOT NULL GROUP BY bench_id
+    ) r ON r.bench_id = b.id
+    WHERE b.archived_at IS NULL ORDER BY b.created_at DESC
   ",
             )?;
             let rows = statement
@@ -904,31 +921,49 @@ impl Store {
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut benches = Vec::new();
-            for (id, title, created_at, rounds_json, head, blind, revealed_at, order_json, resolution) in rows {
-                let nodes = json::parse(&rounds_json)?;
-                let nodes = nodes.as_array().ok_or("rounds_json is not an array")?;
-                let head_json = head.clone().map(Json::String);
+            let mut benches = Vec::with_capacity(rows.len());
+            for (
+                id,
+                title,
+                created_at,
+                rounds_json,
+                head,
+                blind,
+                revealed_at,
+                order_json,
+                resolution,
+            ) in rows
+            {
+                let nodes: Vec<RoundMeta> = serde_json::from_str(&rounds_json)
+                    .map_err(|e| Error::plain(format!("rounds_json is not valid JSON: {e}")))?;
                 let mut prompts: Vec<String> = Vec::new();
-                for node in nodes {
-                    if let Some(links) = node.get("prompts").filter(|links| links.truthy()) {
-                        for link in links.as_array().ok_or("a round's prompts are not an array")? {
-                            let id = link.get("id").and_then(Json::as_str).ok_or("a prompt link has no id")?.to_string();
-                            if !prompts.contains(&id) {
-                                prompts.push(id);
+                let mut seen_prompts: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+                for (i, node) in nodes.iter().enumerate() {
+                    if let Some(node_id) = node.id.as_deref() {
+                        by_id.insert(node_id, i);
+                    }
+                    if let Some(links) = &node.prompts {
+                        for link in links {
+                            if seen_prompts.insert(link.id.clone()) {
+                                prompts.push(link.id.clone());
                             }
                         }
                     }
                 }
-                let order = json::parse(&order_json)?;
-                let order = order
-                    .as_array()
-                    .ok_or("a bench's order_json is not an array")?
-                    .iter()
-                    .map(|member| member.as_str().map(str::to_string))
-                    .collect::<Option<Vec<String>>>()
-                    .ok_or("a bench's order_json holds a member that is not a chat id")?;
-                let rounds = round_chain(nodes, head_json.as_ref()).len();
+                let order: Vec<String> = serde_json::from_str(&order_json).map_err(|e| {
+                    Error::plain(format!("a bench's order_json is not a string array: {e}"))
+                })?;
+                let mut rounds = 0usize;
+                let mut at = head.as_deref().and_then(|h| by_id.get(h).copied());
+                while let Some(index) = at {
+                    rounds += 1;
+                    at = nodes[index]
+                        .parent_id
+                        .as_deref()
+                        .and_then(|p| by_id.get(p).copied());
+                }
                 benches.push(ListedBench {
                     id,
                     title,
@@ -946,9 +981,10 @@ impl Store {
         })
     }
 
-    /// `benchMembers(benchId)`: the models' chats not archived, by slot.
-    pub fn bench_members(&self, bench: &str) -> Result<Vec<LiveConversation>, Error> {
-        let ids: Vec<String> = self.with(|inner| {
+    /// The member chat ids of a bench (not archived), by slot, without loading
+    /// their worlds from disk.
+    pub fn bench_member_ids(&self, bench: &str) -> Result<Vec<String>, Error> {
+        self.with(|inner| {
             let mut statement = inner.db.prepare_cached(
                 "
     SELECT id FROM conversations WHERE bench_id = ? AND archived_at IS NULL ORDER BY bench_slot
@@ -957,9 +993,14 @@ impl Store {
             let rows = statement
                 .query_map([bench], |row| row.get(0))?
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok::<_, Error>(rows)
-        })?;
-        let mut members = Vec::new();
+            Ok(rows)
+        })
+    }
+
+    /// `benchMembers(benchId)`: the models' chats not archived, by slot.
+    pub fn bench_members(&self, bench: &str) -> Result<Vec<LiveConversation>, Error> {
+        let ids = self.bench_member_ids(bench)?;
+        let mut members = Vec::with_capacity(ids.len());
         for id in ids {
             members.push(
                 self.conversation(&id)?
@@ -1021,19 +1062,117 @@ impl Store {
             )?
             .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
         })?;
-        let end = match head {
-            Some(head) => payload::decode(&head, &format!("Conversation {id} head"))?.turn_end(),
-            None => Some("final"),
-        };
-        Ok(BenchProgress {
+        let (progress, _) = decode_progress(id, round, head)?;
+        Ok(progress)
+    }
+
+    /// Batched `benchProgress` for every non-archived bench member chat in one
+    /// SQL query.
+    pub fn bench_progress_all(&self) -> Result<HashMap<String, BenchProgress>, Error> {
+        let rows: Vec<(String, i64, Option<String>)> = self.with(|inner| {
+            let mut statement = inner.db.prepare_cached(
+                "
+    WITH RECURSIVE chain(chat_id, id, parent_id, payload_json, depth) AS (
+      SELECT c.id, m.id, m.parent_id, m.payload_json, 0
+      FROM conversations c
+      JOIN messages m ON m.id = c.current_message_id
+      WHERE c.bench_id IS NOT NULL AND c.archived_at IS NULL
+      UNION ALL
+      SELECT chain.chat_id, m.id, m.parent_id, m.payload_json, chain.depth + 1
+      FROM messages m JOIN chain ON m.id = chain.parent_id
+    )
+    SELECT
+      c.id,
+      COALESCE(SUM(json_extract(chain.payload_json, '$.role') = 'user' AND COALESCE(json_extract(chain.payload_json, '$.seeBuild'), 0) = 0), 0) AS round,
+      MAX(CASE WHEN chain.depth = 0 THEN chain.payload_json END) AS head
+    FROM conversations c
+    LEFT JOIN chain ON chain.chat_id = c.id
+    WHERE c.bench_id IS NOT NULL AND c.archived_at IS NULL
+    GROUP BY c.id
+  ",
+            )?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok::<_, Error>(rows)
+        })?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for (id, round, head) in rows {
+            let (progress, _) = decode_progress(&id, round, head)?;
+            out.insert(id, progress);
+        }
+        Ok(out)
+    }
+
+    /// Batched progress for one bench's members (in `bench_slot` order),
+    /// returning `(member_id, progress, has_unfinished_head)` without loading
+    /// any world or checkpoints from disk.
+    pub fn bench_members_progress(
+        &self,
+        bench: &str,
+    ) -> Result<Vec<(String, BenchProgress, bool)>, Error> {
+        let rows: Vec<(String, i64, Option<String>)> = self.with(|inner| {
+            let mut statement = inner.db.prepare_cached(
+                "
+    WITH RECURSIVE chain(chat_id, id, parent_id, payload_json, depth) AS (
+      SELECT c.id, m.id, m.parent_id, m.payload_json, 0
+      FROM conversations c
+      JOIN messages m ON m.id = c.current_message_id
+      WHERE c.bench_id = ? AND c.archived_at IS NULL
+      UNION ALL
+      SELECT chain.chat_id, m.id, m.parent_id, m.payload_json, chain.depth + 1
+      FROM messages m JOIN chain ON m.id = chain.parent_id
+    )
+    SELECT
+      c.id,
+      COALESCE(SUM(json_extract(chain.payload_json, '$.role') = 'user' AND COALESCE(json_extract(chain.payload_json, '$.seeBuild'), 0) = 0), 0) AS round,
+      MAX(CASE WHEN chain.depth = 0 THEN chain.payload_json END) AS head
+    FROM conversations c
+    LEFT JOIN chain ON chain.chat_id = c.id
+    WHERE c.bench_id = ? AND c.archived_at IS NULL
+    GROUP BY c.id
+    ORDER BY c.bench_slot
+  ",
+            )?;
+            let rows = statement
+                .query_map([bench, bench], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok::<_, Error>(rows)
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, round, head) in rows {
+            let (progress, unfinished) = decode_progress(&id, round, head)?;
+            out.push((id, progress, unfinished));
+        }
+        Ok(out)
+    }
+}
+
+fn decode_progress(
+    id: &str,
+    round: i64,
+    head: Option<String>,
+) -> Result<(BenchProgress, bool), Error> {
+    let (end, unfinished) = match head {
+        Some(head) => {
+            let end = payload::decode(&head, &format!("Conversation {id} head"))?.turn_end();
+            (end, end.is_none())
+        }
+        None => (Some("final"), false),
+    };
+    Ok((
+        BenchProgress {
             round,
             halted: match end {
                 Some("final") => None,
                 Some("stopped") => Some("stopped"),
                 _ => Some("failed"),
             },
-        })
-    }
+        },
+        unfinished,
+    ))
 }
 
 /// `messageText({ role: 'user', content })`.

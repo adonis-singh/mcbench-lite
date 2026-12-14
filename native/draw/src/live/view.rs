@@ -7,16 +7,25 @@
 
 use crate::camera::{fog_range, to_f32, Mat4, MAX_CAMERA_DISTANCE};
 use crate::gpu::{
-    Batches, DeviceError, Draws, Gpu, Renderer, ScenePipelines, Uniforms, DEPTH, FOG_COLOR,
+    draw_indexed_quads, DeviceError, Draws, Gpu, Renderer, ScenePipelines, Uniforms, DEPTH,
+    FOG_COLOR,
 };
 use crate::live::camera::Lens;
 use crate::live::night::{self, Night};
+use mcbench_render::live::FrameTexture;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+// What View::pick hit: a compact UnitQuad (page-coordinate block + axis 1..6)
+// or a general Instance (buffer index, quad index, axis 1..6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickHit {
+    Block([i32; 3], u8),
+    General(usize, u32, u8),
+}
+
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const PICK: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
-const HEIGHT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
 const RING: usize = 3;
 // The overlays' look (web/bluemap-bridge.js:388, 411-433): bone white
 // rgb(245, 245, 245), edges 2 pixels wide and opaque; the marked block's cube
@@ -29,32 +38,179 @@ const MARKED_OPACITY: f32 = 0.5;
 struct Targets {
     size: [u32; 2],
     ms: Option<wgpu::TextureView>,
-    color: wgpu::Texture,
+    color: Option<(wgpu::Texture, wgpu::TextureView)>,
     depth: wgpu::TextureView,
 }
 
+#[cfg(target_os = "macos")]
+struct SurfaceSlot {
+    size: [u32; 2],
+    pixel_buffer: mcbench_render::live::FrameSurfaceBuffer,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    in_flight: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl SurfaceSlot {
+    fn new(gpu: &Gpu, size: [u32; 2]) -> Self {
+        use objc2_core_foundation::{
+            kCFBooleanTrue, CFDictionary, CFRetained, CFString, CFType,
+        };
+        use objc2_core_video::{
+            kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
+            kCVPixelFormatType_32BGRA, kCVReturnSuccess, CVPixelBufferCreate,
+            CVPixelBufferGetIOSurface,
+        };
+        use objc2_metal::{
+            MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
+            MTLTextureUsage,
+        };
+        let empty = CFDictionary::<CFString, CFType>::empty();
+        let metal_true = unsafe { kCFBooleanTrue }.expect("kCFBooleanTrue");
+        let attrs = CFDictionary::<CFString, CFType>::from_slices(
+            &[
+                unsafe { kCVPixelBufferIOSurfacePropertiesKey },
+                unsafe { kCVPixelBufferMetalCompatibilityKey },
+            ],
+            &[empty.as_ref(), metal_true.as_ref()],
+        );
+        let mut pb_ptr = std::ptr::null_mut();
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                size[0] as usize,
+                size[1] as usize,
+                kCVPixelFormatType_32BGRA,
+                Some(attrs.as_opaque()),
+                std::ptr::NonNull::from(&mut pb_ptr),
+            )
+        };
+        assert_eq!(
+            status, kCVReturnSuccess,
+            "CVPixelBufferCreate({}x{}) failed: {status}",
+            size[0], size[1]
+        );
+        let pixel_buffer = unsafe {
+            CFRetained::from_raw(
+                std::ptr::NonNull::new(pb_ptr).expect("non-null CVPixelBuffer"),
+            )
+        };
+        let io_surface = CVPixelBufferGetIOSurface(Some(&pixel_buffer))
+            .expect("CVPixelBuffer must be backed by an IOSurface");
+        let raw_texture = unsafe {
+            let hal_device = gpu
+                .device
+                .as_hal::<wgpu::hal::api::Metal>()
+                .expect("Metal device for zero-copy IOSurface");
+            let mtl_device = hal_device.raw_device();
+            let desc = MTLTextureDescriptor::new();
+            desc.setTextureType(MTLTextureType::Type2D);
+            desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            desc.setWidth(size[0] as usize);
+            desc.setHeight(size[1] as usize);
+            desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            desc.setStorageMode(if mtl_device.hasUnifiedMemory() {
+                MTLStorageMode::Shared
+            } else {
+                MTLStorageMode::Managed
+            });
+            mtl_device
+                .newTextureWithDescriptor_iosurface_plane(&desc, &io_surface, 0)
+                .expect("creating Metal texture from IOSurface")
+        };
+        let hal_tex = unsafe {
+            wgpu::hal::metal::Device::texture_from_raw(
+                raw_texture,
+                FORMAT,
+                MTLTextureType::Type2D,
+                1,
+                1,
+                wgpu::hal::CopyExtent {
+                    width: size[0],
+                    height: size[1],
+                    depth: 1,
+                },
+                None,
+            )
+        };
+        let wgpu_desc = wgpu::TextureDescriptor {
+            label: Some("live iosurface"),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        };
+        let texture = unsafe {
+            gpu.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+                hal_tex,
+                &wgpu_desc,
+                wgpu::TextureUses::COLOR_TARGET,
+            )
+        };
+        let view = texture.create_view(&Default::default());
+        SurfaceSlot {
+            size,
+            pixel_buffer,
+            _texture: texture,
+            view,
+            in_flight: false,
+        }
+    }
+
+    fn is_free(&self) -> bool {
+        !self.in_flight && self.pixel_buffer.retain_count() == 1
+    }
+}
+
+pub enum FrameData {
+    Texture(Arc<FrameTexture>),
+    Bgra(Vec<u8>),
+    #[cfg(target_os = "macos")]
+    Surface(mcbench_render::live::FrameSurfaceBuffer),
+}
+
 pub struct View {
-    pipes: ScenePipelines,
+    day_pipes: ScenePipelines,
+    night_pipes: ScenePipelines,
     fill_both: wgpu::RenderPipeline,
     fill_front: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
     pick: wgpu::RenderPipeline,
-    height: wgpu::RenderPipeline,
-    uniforms: wgpu::Buffer,
-    scene_group: wgpu::BindGroup,
+    pick_unit_solid: wgpu::RenderPipeline,
+    pick_unit_cutout: wgpu::RenderPipeline,
+    uniforms: [wgpu::Buffer; RING],
+    scene_group: [wgpu::BindGroup; RING],
+    pick_uniforms: wgpu::Buffer,
+    pick_scene_group: wgpu::BindGroup,
+    frame_slot: usize,
     pub samples: u32,
+    zero_copy: bool,
     targets: Option<Targets>,
+    // The slot and the painted frame each pin one target. Only a texture
+    // exclusively owned by this pool may become a new resolve target.
+    textures: Vec<Arc<FrameTexture>>,
     ring: Vec<wgpu::Buffer>,
     ring_size: [u32; 2],
     next: usize,
+    #[cfg(target_os = "macos")]
+    surfaces: Vec<SurfaceSlot>,
     pick_color: wgpu::Texture,
-    height_color: wgpu::Texture,
+    pick_color_view: wgpu::TextureView,
     pick_depth: wgpu::TextureView,
     pick_read: wgpu::Buffer,
     // The night's lightmaps (group 3 of the quads' pipelines), and the
     // night sky's draws.
     lightmaps: wgpu::BindGroup,
     night_sky: NightSky,
+    hiz: crate::live::hiz::HizCuller,
 }
 
 // The sky pass Minecraft's client draws at 18000 (night.rs), drawn as its
@@ -76,19 +232,21 @@ struct NightDraw {
     count: u32,
     model_view: Mat4,
     color: [f32; 4],
-    uniforms: wgpu::Buffer,
-    group: wgpu::BindGroup,
+    uniforms: [wgpu::Buffer; RING],
+    group: [wgpu::BindGroup; RING],
     texture: wgpu::BindGroup,
 }
 
-// A frame on the GPU: its ring slot, its size, and whether its rows are mapped.
+// A frame on the GPU: its ring or surface slot, its size, and whether GPU
+// work (and any staging map) has completed.
 pub struct InFlight {
     pub slot: usize,
     pub size: [u32; 2],
     pub submission: wgpu::SubmissionIndex,
     pub mapped: Arc<AtomicBool>,
+    pub zero_copy: bool,
+    texture: Option<Arc<FrameTexture>>,
     pub started: f64,
-    pub submitted: f64,
 }
 
 // The overlays as the GPU draws them: triangles (both sides, then front
@@ -118,37 +276,111 @@ impl View {
             label: Some("live"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let uniform_entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
         let lightmaps_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lightmaps"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
-        let pipes = renderer.live_pipelines(gpu, &module, &lightmaps_layout, FORMAT, samples);
-        let mut maps: Vec<[f32; 4]> = night.day.clone();
-        maps.extend_from_slice(&night.night);
-        let lightmaps_buffer = buffer_of(
-            gpu,
-            bytemuck::cast_slice(&maps),
-            wgpu::BufferUsages::UNIFORM,
-        );
+        let (day_pipes, night_pipes) =
+            renderer.live_pipelines(gpu, &module, &lightmaps_layout, FORMAT, samples);
+        let make_lightmap = |label: &str, data: &[[f32; 4]]| {
+            let mut rgba = Vec::with_capacity(256 * 4);
+            for t in data {
+                for &c in t {
+                    rgba.push((c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                }
+            }
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 16,
+                    height: 16,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(16 * 4),
+                    rows_per_image: Some(16),
+                },
+                wgpu::Extent3d {
+                    width: 16,
+                    height: 16,
+                    depth_or_array_layers: 1,
+                },
+            );
+            tex.create_view(&Default::default())
+        };
+        let lm_day_view = make_lightmap("lightmap day", &night.day);
+        let lm_night_view = make_lightmap("lightmap night", &night.night);
+        let lm_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("lightmap sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
         let lightmaps = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lightmaps"),
             layout: &lightmaps_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: lightmaps_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&lm_day_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&lm_night_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&lm_sampler),
+                },
+            ],
         });
         let night_sky = NightSky::new(gpu, &module, night, samples);
+        let hiz = crate::live::hiz::HizCuller::new(gpu, renderer, &module, &lightmaps_layout, samples);
         let overlay_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&renderer.scene_layout)],
@@ -159,7 +391,7 @@ impl View {
             Some(wgpu::DepthStencilState {
                 format: DEPTH,
                 depth_write_enabled: Some(write),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             })
@@ -236,13 +468,17 @@ impl View {
             true,
         );
         let line = overlay("overlay lines", "vs_line", &line_attrs, 48, None, false);
-        let one_pixel = |label: &str, fs: &str, format: wgpu::TextureFormat| {
+        let one_pixel = |label: &str,
+                         layout: &wgpu::PipelineLayout,
+                         vs: &str,
+                         fs: &str,
+                         format: wgpu::TextureFormat| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&renderer.layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vs_pick"),
+                    entry_point: Some(vs),
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
@@ -267,22 +503,44 @@ impl View {
                 cache: None,
             })
         };
-        let pick = one_pixel("pick", "fs_pick", PICK);
-        let height = one_pixel("terrain height", "fs_height", HEIGHT);
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("live uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let scene_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &renderer.scene_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniforms.as_entire_binding(),
-            }],
-        });
+        let pick = one_pixel("pick", &renderer.layout, "vs_pick", "fs_pick", PICK);
+        let pick_unit_solid = one_pixel(
+            "pick unit solid",
+            &renderer.unit_layout,
+            "vs_pick_unit",
+            "fs_pick_unit_solid",
+            PICK,
+        );
+        let pick_unit_cutout = one_pixel(
+            "pick unit cutout",
+            &renderer.unit_layout,
+            "vs_pick_unit",
+            "fs_pick_unit_cutout",
+            PICK,
+        );
+        let make_uniforms = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<Uniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let make_scene_group = |buf: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &renderer.scene_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buf.as_entire_binding(),
+                }],
+            })
+        };
+        let uniforms: [wgpu::Buffer; RING] = std::array::from_fn(|_| make_uniforms("live uniforms"));
+        let scene_group: [wgpu::BindGroup; RING] =
+            std::array::from_fn(|i| make_scene_group(&uniforms[i]));
+        let pick_uniforms = make_uniforms("pick uniforms");
+        let pick_scene_group = make_scene_group(&pick_uniforms);
         let one = |format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("pick"),
@@ -303,10 +561,7 @@ impl View {
             PICK,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
-        let height_color = one(
-            HEIGHT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
+        let pick_color_view = pick_color.create_view(&Default::default());
         let pick_depth =
             one(DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
         let pick_read = device.create_buffer(&wgpu::BufferDescriptor {
@@ -315,30 +570,44 @@ impl View {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        #[cfg(target_os = "macos")]
+        let zero_copy = !software && gpu.adapter.get_info().backend == wgpu::Backend::Metal;
+        #[cfg(not(target_os = "macos"))]
+        let zero_copy = gpu.shared();
         View {
-            pipes,
+            day_pipes,
+            night_pipes,
             fill_both,
             fill_front,
             line,
             pick,
-            height,
+            pick_unit_solid,
+            pick_unit_cutout,
             uniforms,
             scene_group,
+            pick_uniforms,
+            pick_scene_group,
+            frame_slot: 0,
             samples,
+            zero_copy,
             targets: None,
+            textures: Vec::new(),
             ring: Vec::new(),
             ring_size: [0, 0],
             next: 0,
+            #[cfg(target_os = "macos")]
+            surfaces: Vec::new(),
             pick_color,
-            height_color,
+            pick_color_view,
             pick_depth,
             pick_read,
             lightmaps,
             night_sky,
+            hiz,
         }
     }
 
-    // The bytes the targets and ring take at `size`.
+    // The bytes the targets and ring/surfaces take at `size`.
     pub fn bytes_at(&self, gpu: &Gpu, size: [u32; 2]) -> u64 {
         let (w, h) = (size[0] as u64, size[1] as u64);
         let multisampled =
@@ -347,6 +616,10 @@ impl View {
             } else {
                 self.samples as u64 * 8
             };
+        if self.zero_copy {
+            let depth_single = if self.samples == 1 { 4 } else { 0 };
+            return w * h * (multisampled + depth_single) + RING as u64 * w * h * 4;
+        }
         let single = if self.samples == 1 { 8 } else { 4 };
         w * h * (multisampled + single) + RING as u64 * padded(size[0]) as u64 * h
     }
@@ -354,6 +627,42 @@ impl View {
     // The bytes the ring it holds takes (read back into the process's
     // memory), and with `all` its targets too (store.rs, Counting).
     pub fn held_bytes(&self, gpu: &Gpu, all: bool) -> u64 {
+        if self.zero_copy {
+            if !all {
+                return 0;
+            }
+            #[cfg(target_os = "macos")]
+            let surfaces: u64 = self
+                .surfaces
+                .iter()
+                .map(|s| s.size[0] as u64 * s.size[1] as u64 * 4)
+                .sum();
+            #[cfg(not(target_os = "macos"))]
+            let surfaces: u64 = self
+                .textures
+                .iter()
+                .map(|t| {
+                    let s = t.view.texture().size();
+                    u64::from(s.width) * u64::from(s.height) * 4
+                })
+                .sum();
+            let targets = match &self.targets {
+                Some(t) => {
+                    let [w, h] = t.size;
+                    let multisampled = if self.samples == 1
+                        || gpu.adapter.get_info().transient_saves_memory == Some(true)
+                    {
+                        0
+                    } else {
+                        self.samples as u64 * 8
+                    };
+                    let depth_single = if self.samples == 1 { 4 } else { 0 };
+                    w as u64 * h as u64 * (multisampled + depth_single)
+                }
+                None => 0,
+            };
+            return surfaces + targets + self.hiz.held_bytes();
+        }
         let ring = RING as u64 * padded(self.ring_size[0]) as u64 * self.ring_size[1] as u64;
         let targets = match &self.targets {
             Some(t) if all => {
@@ -362,14 +671,26 @@ impl View {
             }
             _ => 0,
         };
-        ring + targets
+        let hiz = if all { self.hiz.held_bytes() } else { 0 };
+        ring + targets + hiz
     }
 
-    // Targets and ring at least `size` (the largest seen each way).
+    // Targets and ring/surfaces for `size`. On zero-copy macOS Metal, ms/depth
+    // are memoryless transient attachments matched exactly to `size` so they
+    // resolve straight into the IOSurface CVPixelBuffer with zero copy.
     fn ensure(&mut self, gpu: &Gpu, size: [u32; 2]) {
         let have = self.targets.as_ref().map_or([0, 0], |t| t.size);
-        if size[0] > have[0] || size[1] > have[1] {
-            let s = [size[0].max(have[0]), size[1].max(have[1])];
+        let need_targets = if self.zero_copy {
+            have != size
+        } else {
+            size[0] > have[0] || size[1] > have[1]
+        };
+        if need_targets {
+            let s = if self.zero_copy {
+                size
+            } else {
+                [size[0].max(have[0]), size[1].max(have[1])]
+            };
             let texture = |label: &str, format, samples, usage| {
                 gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -403,12 +724,16 @@ impl View {
                     texture("live depth", DEPTH, 1, attachment).create_view(&Default::default()),
                 )
             };
-            let color = texture(
-                "live colour",
-                FORMAT,
-                1,
-                attachment | wgpu::TextureUsages::COPY_SRC,
-            );
+            let color = (!self.zero_copy).then(|| {
+                let tex = texture(
+                    "live colour",
+                    FORMAT,
+                    1,
+                    attachment | wgpu::TextureUsages::COPY_SRC,
+                );
+                let view = tex.create_view(&Default::default());
+                (tex, view)
+            });
             self.targets = Some(Targets {
                 size: s,
                 ms,
@@ -416,7 +741,7 @@ impl View {
                 depth,
             });
         }
-        if size[0] > self.ring_size[0] || size[1] > self.ring_size[1] {
+        if !self.zero_copy && (size[0] > self.ring_size[0] || size[1] > self.ring_size[1]) {
             let s = [
                 size[0].max(self.ring_size[0]),
                 size[1].max(self.ring_size[1]),
@@ -435,10 +760,52 @@ impl View {
         }
     }
 
+    #[inline]
+    fn acquire_texture(&mut self, gpu: &Gpu, size: [u32; 2]) -> Arc<FrameTexture> {
+        let extent = wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        };
+        self.textures
+            .retain(|t| t.view.texture().size() == extent || Arc::strong_count(t) > 1);
+        if let Some(free) = self
+            .textures
+            .iter()
+            .find(|t| Arc::strong_count(t) == 1 && t.view.texture().size() == extent)
+        {
+            return free.clone();
+        }
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("live window surface"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let frame = Arc::new(FrameTexture {
+            device: gpu.device.clone(),
+            queue: gpu.queue.clone(),
+            view: texture.create_view(&Default::default()),
+        });
+        self.textures.push(frame.clone());
+        frame
+    }
+
+    pub fn next_frame_slot(&self) -> usize {
+        self.frame_slot
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn write_uniforms(
+    fn write_uniforms_to(
         &self,
         gpu: &Gpu,
+        buf: &wgpu::Buffer,
         lens: &Lens,
         y_offset: i32,
         bounds: ([i32; 3], [i32; 3]),
@@ -447,11 +814,32 @@ impl View {
         night: bool,
     ) {
         let log_depth = 2.0 / (MAX_CAMERA_DISTANCE + 1.0).log2();
-        let fog = fog_range(bounds.0, bounds.1);
+        // Orthographic (Flat) mode places the camera >= 300 blocks above the
+        // build so tall builds clear the near plane; distance fog would turn
+        // every block into solid fog colour, so disable distance fog while the
+        // lens is orthographic.
+        let fog = if lens.linear {
+            [1e9, 2e9]
+        } else {
+            fog_range(bounds.0, bounds.1)
+        };
+        let view_mat = scene_view(lens, y_offset);
+        let vp = crate::camera::multiply(&crate::camera::reverse_z(proj), &view_mat);
         let u = Uniforms {
-            view: to_f32(&scene_view(lens, y_offset)),
-            proj: to_f32(proj),
+            vp: to_f32(&vp),
             sky_unproject: to_f32(&lens.sky_unproject),
+            eye: [
+                lens.eye[0] as f32,
+                (lens.eye[1] - y_offset as f64) as f32,
+                lens.eye[2] as f32,
+                0.0,
+            ],
+            view_z_row: [
+                -view_mat[2] as f32,
+                -view_mat[6] as f32,
+                -view_mat[10] as f32,
+                -view_mat[14] as f32,
+            ],
             // At night the fog is the client's fog colour at 18000.
             fog_color: if night {
                 self.night_sky.fog_color
@@ -464,10 +852,9 @@ impl View {
                 size[0] as f32,
                 size[1] as f32,
             ],
-            fog: [fog[0], fog[1], LINE_WIDTH, if night { 1.0 } else { 0.0 }],
+            fog: [fog[0], fog[1], LINE_WIDTH, 0.0],
         };
-        gpu.queue
-            .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
+        gpu.queue.write_buffer(buf, 0, bytemuck::bytes_of(&u));
     }
 
     // One frame of `size`: the scene's parts in see_build's order, then the
@@ -485,13 +872,25 @@ impl View {
         size: [u32; 2],
         overlays: &OverlayGeometry,
         time: mcbench_render::live::TimeOfDay,
+        pending_uploads: &mut Vec<crate::gpu::PendingUpload>,
     ) -> InFlight {
         let night = time == mcbench_render::live::TimeOfDay::Night;
         let started = crate::now_ms();
+        let frame_slot = self.frame_slot;
+        self.frame_slot = (self.frame_slot + 1) % RING;
         self.ensure(gpu, size);
-        self.write_uniforms(gpu, lens, y_offset, bounds, size, &lens.proj, night);
+        self.write_uniforms_to(
+            gpu,
+            &self.uniforms[frame_slot],
+            lens,
+            y_offset,
+            bounds,
+            size,
+            &lens.proj,
+            night,
+        );
         if night {
-            self.night_sky.write(gpu, lens);
+            self.night_sky.write(gpu, lens, frame_slot);
         }
         // At night the frame is cleared to the fog colour, as the client
         // clears it (its sky pass then draws over it).
@@ -511,13 +910,82 @@ impl View {
         let (both, front) = (fill(&overlays.both), fill(&overlays.front));
         let lines = (!overlays.lines.is_empty())
             .then(|| buffer(gpu, bytemuck::cast_slice(&overlays.lines)));
-        let t = self.targets.as_ref().expect("targets made");
-        let color_view = t.color.create_view(&Default::default());
+        #[cfg(target_os = "macos")]
+        let surface_slot = if self.zero_copy {
+            if self.surfaces.iter().all(|s| !s.in_flight) {
+                self.surfaces
+                    .retain(|s| s.size == size || !s.is_free());
+            }
+            let idx = match self
+                .surfaces
+                .iter()
+                .position(|s| s.size == size && s.is_free())
+            {
+                Some(i) => i,
+                None => {
+                    self.surfaces.push(SurfaceSlot::new(gpu, size));
+                    self.surfaces.len() - 1
+                }
+            };
+            self.surfaces[idx].in_flight = true;
+            Some(idx)
+        } else {
+            None
+        };
+        let texture = gpu.shared().then(|| self.acquire_texture(gpu, size));
+        let use_hiz = draws
+            .hiz
+            .is_some_and(|h| h.total_quads >= crate::live::hiz::HIZ_MIN_QUADS);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        crate::gpu::record_pending_uploads(&mut encoder, pending_uploads);
+        if use_hiz {
+            if let (Some(unit), Some(hiz)) = (&draws.unit, draws.hiz) {
+                let view_mat = scene_view(lens, y_offset);
+                let vp = crate::camera::multiply(&crate::camera::reverse_z(&lens.proj), &view_mat);
+                let eye_ortho = [
+                    lens.eye[0] as f32,
+                    (lens.eye[1] - y_offset as f64) as f32,
+                    lens.eye[2] as f32,
+                    if lens.linear { 1.0 } else { 0.0 },
+                ];
+                self.hiz.record_cull(
+                    gpu,
+                    renderer,
+                    &mut encoder,
+                    &self.uniforms,
+                    &self.scene_group[frame_slot],
+                    frame_slot,
+                    size,
+                    &vp,
+                    eye_ortho,
+                    unit.solid,
+                    unit.cutout,
+                    unit.sections,
+                    unit.sections_version,
+                    hiz,
+                );
+            }
+        } else {
+            self.hiz.invalidate();
+        }
+        let t = self.targets.as_ref().expect("targets made");
+        let target_view: &wgpu::TextureView = {
+            #[cfg(target_os = "macos")]
+            if let Some(idx) = surface_slot {
+                &self.surfaces[idx].view
+            } else {
+                &t.color.as_ref().expect("color target").1
+            }
+            #[cfg(not(target_os = "macos"))]
+            match &texture {
+                Some(t) => &t.view,
+                None => &t.color.as_ref().expect("color target").1,
+            }
+        };
         {
             let (view, resolve) = match &t.ms {
-                Some(ms) => (ms, Some(&color_view)),
-                None => (&color_view, None),
+                Some(ms) => (ms, Some(target_view)),
+                None => (target_view, None),
             };
             let store = if t.ms.is_some() {
                 wgpu::StoreOp::Discard
@@ -538,7 +1006,7 @@ impl View {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
@@ -547,47 +1015,113 @@ impl View {
             });
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, size[0], size[1]);
+            pass.set_index_buffer(renderer.quad_indices.slice(..), wgpu::IndexFormat::Uint32);
+            let pipes = if night {
+                &self.night_pipes
+            } else {
+                &self.day_pipes
+            };
+            pass.set_bind_group(0, &self.scene_group[frame_slot], &[]);
             if night {
-                self.night_sky.draw(&mut pass);
+                pass.set_bind_group(3, &self.lightmaps, &[]);
             }
-            pass.set_bind_group(0, &self.scene_group, &[]);
-            pass.set_bind_group(1, &renderer.block_atlas.group, &[]);
-            pass.set_bind_group(3, &self.lightmaps, &[]);
-            if !night {
-                pass.set_pipeline(&self.pipes.sky);
+            let unit_atlas = renderer
+                .block_atlas
+                .unit_group
+                .as_ref()
+                .expect("block atlas has unit table");
+            if let Some(unit) = &draws.unit {
+                if let Some(hiz) = draws.hiz.filter(|_| use_hiz) {
+                    self.hiz.draw_indirect(
+                        &mut pass,
+                        renderer,
+                        night,
+                        &self.lightmaps,
+                        unit.solid,
+                        unit.cutout,
+                        unit.sections,
+                        unit.sections_version,
+                        hiz,
+                    );
+                    pass.set_bind_group(0, &self.scene_group[frame_slot], &[]);
+                    if night {
+                        pass.set_bind_group(3, &self.lightmaps, &[]);
+                    }
+                } else {
+                    let has_solid = unit.solid_runs.iter().any(|r| !r.is_empty())
+                        || unit.solid_from_cutout_runs.iter().any(|r| !r.is_empty());
+                    if has_solid {
+                        pass.set_bind_group(1, unit_atlas, &[]);
+                        pass.set_pipeline(&pipes.unit_solid);
+                        for d in 0..6 {
+                            renderer.draw_unit_runs(
+                                &mut pass,
+                                unit.solid[d],
+                                unit.sections,
+                                unit.sections_version,
+                                unit.solid_runs[d],
+                            );
+                        }
+                        for d in 0..6 {
+                            renderer.draw_unit_runs(
+                                &mut pass,
+                                unit.cutout[d],
+                                unit.sections,
+                                unit.sections_version,
+                                unit.solid_from_cutout_runs[d],
+                            );
+                        }
+                    }
+                }
+                let has_cutout = unit.cutout_runs.iter().any(|r| !r.is_empty())
+                    || unit.cutout_inner_runs.iter().any(|r| !r.is_empty());
+                if has_cutout {
+                    pass.set_bind_group(1, unit_atlas, &[]);
+                    pass.set_pipeline(&pipes.unit_cutout);
+                    for d in 0..6 {
+                        renderer.draw_unit_runs(
+                            &mut pass,
+                            unit.cutout[d],
+                            unit.sections,
+                            unit.sections_version,
+                            unit.cutout_runs[d],
+                        );
+                    }
+                    for d in 0..6 {
+                        renderer.draw_unit_runs(
+                            &mut pass,
+                            unit.cutout_inner[d],
+                            unit.sections,
+                            unit.sections_version,
+                            unit.cutout_inner_runs[d],
+                        );
+                    }
+                }
+            }
+            if night {
+                self.night_sky.draw(&mut pass, frame_slot);
+                pass.set_bind_group(0, &self.scene_group[frame_slot], &[]);
+            } else {
+                pass.set_pipeline(&pipes.sky);
                 pass.draw(0..3, 0..1);
             }
-            pass.set_pipeline(&self.pipes.blocks);
-            for batches in &draws.blocks {
-                renderer.draw_batches(&mut pass, batches);
+            pass.set_bind_group(1, &renderer.block_atlas.group, &[]);
+            pass.set_pipeline(&pipes.blocks);
+            if let Some(runs) = draws.block_runs {
+                if let Some((first, rest)) = draws.blocks.split_first() {
+                    renderer.draw_runs(&mut pass, first, runs);
+                    for batches in rest {
+                        renderer.draw_batches(&mut pass, batches);
+                    }
+                }
+            } else {
+                for batches in &draws.blocks {
+                    renderer.draw_batches(&mut pass, batches);
+                }
             }
             if let Some(translucent) = &draws.translucent {
-                pass.set_pipeline(&self.pipes.ordered);
-                let groups: Vec<wgpu::BindGroup> = translucent
-                    .batches
-                    .buffers
-                    .iter()
-                    .map(|(buffer, _)| {
-                        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("ordered quads"),
-                            layout: &renderer.ordered_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: buffer.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: translucent.order.as_entire_binding(),
-                                },
-                            ],
-                        })
-                    })
-                    .collect();
-                for &(buffer, first, count) in &translucent.runs {
-                    pass.set_bind_group(2, &groups[buffer], &[]);
-                    pass.draw(6 * first..6 * (first + count), 0..1);
-                }
+                pass.set_pipeline(&pipes.ordered);
+                renderer.draw_ordered(&mut pass, translucent);
             }
             if draws.solid.is_some() || draws.behind.is_some() {
                 pass.set_bind_group(
@@ -601,11 +1135,11 @@ impl View {
                 );
             }
             if let Some(solid) = draws.solid {
-                pass.set_pipeline(&self.pipes.solid);
+                pass.set_pipeline(&pipes.solid);
                 renderer.draw_batches(&mut pass, solid);
             }
             if let Some(behind) = &draws.behind {
-                pass.set_pipeline(&self.pipes.blocks);
+                pass.set_pipeline(&pipes.blocks);
                 renderer.draw_batches(&mut pass, behind);
             }
             for (pipeline, data, count) in [
@@ -620,12 +1154,43 @@ impl View {
                 }
             }
         }
+        if let Some(texture) = texture {
+            // Queue submission orders the resolve before GPUI samples it.
+            // No CPU fence, staging buffer, or second texture upload.
+            return InFlight {
+                slot: frame_slot,
+                size,
+                submission: gpu.queue.submit([encoder.finish()]),
+                mapped: Arc::new(AtomicBool::new(true)),
+                zero_copy: true,
+                texture: Some(texture),
+                started,
+            };
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(slot) = surface_slot {
+            let submission = gpu.queue.submit([encoder.finish()]);
+            let mapped = Arc::new(AtomicBool::new(false));
+            let flag = mapped.clone();
+            gpu.queue.on_submitted_work_done(move || {
+                flag.store(true, Ordering::SeqCst);
+            });
+            return InFlight {
+                slot,
+                size,
+                submission,
+                mapped,
+                texture: None,
+                zero_copy: true,
+                started,
+            };
+        }
         let slot = self.next;
         self.next = (self.next + 1) % RING;
         let ring = &self.ring[slot];
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &t.color,
+                texture: &t.color.as_ref().expect("color target").0,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -660,19 +1225,86 @@ impl View {
             size,
             submission,
             mapped,
+            texture: None,
+            zero_copy: false,
             started,
-            submitted: crate::now_ms(),
         }
     }
 
-    // A frame given up before its rows are read: its slot unmapped (a
-    // mapping still on its way cancelled).
-    pub fn release(&self, frame: &InFlight) {
+    // A frame given up before it is delivered: its slot released so it can be
+    // drawn into again.
+    pub fn release(&mut self, frame: &InFlight) {
+        if frame.zero_copy {
+            #[cfg(target_os = "macos")]
+            if let Some(s) = self.surfaces.get_mut(frame.slot) {
+                s.in_flight = false;
+            }
+            return;
+        }
         self.ring[frame.slot].unmap();
     }
 
-    // A drawn frame's rows, unpadded, `Bgra8Unorm`; the slot unmapped.
-    pub fn read(&self, frame: &InFlight) -> Result<Vec<u8>, DeviceError> {
+    // Completed frame data: zero-copy IOSurface on macOS Metal hardware, or
+    // unpadded Bgra8Unorm rows copied out of the readback ring elsewhere.
+    pub fn take_frame(&mut self, frame: &InFlight) -> Result<FrameData, DeviceError> {
+        if let Some(texture) = &frame.texture {
+            return Ok(FrameData::Texture(texture.clone()));
+        }
+        if frame.zero_copy {
+            #[cfg(target_os = "macos")]
+            {
+                let slot = &mut self.surfaces[frame.slot];
+                slot.in_flight = false;
+                return Ok(FrameData::Surface(slot.pixel_buffer.clone()));
+            }
+        }
+        self.read(frame).map(FrameData::Bgra)
+    }
+
+    // A drawn frame's rows, unpadded, `Bgra8Unorm`; the slot released.
+    pub fn read(&mut self, frame: &InFlight) -> Result<Vec<u8>, DeviceError> {
+        if let Some(texture) = &frame.texture {
+            return Ok(texture.read());
+        }
+        if frame.zero_copy {
+            #[cfg(target_os = "macos")]
+            {
+                use objc2_core_video::{
+                    kCVReturnSuccess, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
+                    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+                    CVPixelBufferUnlockBaseAddress,
+                };
+                let slot = &mut self.surfaces[frame.slot];
+                slot.in_flight = false;
+                let pb = &slot.pixel_buffer;
+                let [w, h] = frame.size;
+                let row = (w * 4) as usize;
+                let mut out = Vec::with_capacity(row * h as usize);
+                let status =
+                    unsafe { CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) };
+                if status != kCVReturnSuccess {
+                    return Err(DeviceError(format!(
+                        "CVPixelBufferLockBaseAddress failed: {status}"
+                    )));
+                }
+                let base = CVPixelBufferGetBaseAddress(pb) as *const u8;
+                let stride = CVPixelBufferGetBytesPerRow(pb);
+                unsafe {
+                    if stride == row {
+                        out.extend_from_slice(std::slice::from_raw_parts(base, row * h as usize));
+                    } else {
+                        for y in 0..h as usize {
+                            out.extend_from_slice(std::slice::from_raw_parts(
+                                base.add(y * stride),
+                                row,
+                            ));
+                        }
+                    }
+                    let _ = CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly);
+                }
+                return Ok(out);
+            }
+        }
         let [w, h] = frame.size;
         let ring = &self.ring[frame.slot];
         let row = (w * 4) as usize;
@@ -683,32 +1315,33 @@ impl View {
                 .slice(..(pad * h as usize) as u64)
                 .get_mapped_range()
                 .map_err(|e| DeviceError(format!("{e:?}")))?;
-            for y in 0..h as usize {
-                out.extend_from_slice(&data[y * pad..y * pad + row]);
+            if pad == row {
+                out.extend_from_slice(&data[..row * h as usize]);
+            } else {
+                for y in 0..h as usize {
+                    out.extend_from_slice(&data[y * pad..y * pad + row]);
+                }
             }
         }
         ring.unmap();
         Ok(out)
     }
 
-    // The quad under `ndc` (the frame's normalized device coordinates) with
-    // a frame's lens: the opaque and cutout quads of `blocks` drawn again
-    // into one pixel (the projection scaled about the point by the frame's
-    // `pixel` size, so the pixel fills the target). Answers the hit quad's
-    // buffer (its index in `blocks`' buffers in order), its index there,
-    // and its normal's axis (1 to 6); none where the sky is.
+    // The block/quad under `ndc` (the frame's normalized device coordinates)
+    // with a frame's lens: frustum- and normal-cone-culled against a tight
+    // 1-pixel beam so only the few sections along the cursor ray are drawn.
     #[allow(clippy::too_many_arguments)]
     pub fn pick(
         &self,
         gpu: &Gpu,
         renderer: &Renderer,
-        blocks: &Batches,
+        scene: &crate::store::Scene,
         lens: &Lens,
         y_offset: i32,
         bounds: ([i32; 3], [i32; 3]),
         ndc: [f64; 2],
         pixel: [f64; 2],
-    ) -> Result<Option<(usize, u32, u8)>, DeviceError> {
+    ) -> Result<Option<PickHit>, DeviceError> {
         // Clip space scaled by the frame's pixels about the point: x' = s (x - c w).
         let mut m = crate::camera::identity();
         m[0] = pixel[0];
@@ -716,81 +1349,56 @@ impl View {
         m[12] = -pixel[0] * ndc[0];
         m[13] = -pixel[1] * ndc[1];
         let proj = crate::camera::multiply(&m, &lens.proj);
-        self.write_uniforms(gpu, lens, y_offset, bounds, [1, 1], &proj, false);
-        let ranges: Vec<(&wgpu::Buffer, u32, u32, u32)> = blocks
-            .buffers
-            .iter()
-            .enumerate()
-            .map(|(b, (buffer, n))| (buffer, 0, *n, b as u32))
-            .collect();
-        let texel = self.one_pixel(gpu, renderer, &self.pick, &self.pick_color, &ranges)?;
-        let t: [u32; 4] = bytemuck::cast(texel);
-        if t[0] == 0 {
+        // Slightly wider (4x4 pixel) frustum for conservative CPU culling so
+        // sub-pixel / f32-at-far-origin rounding never drops a boundary quad.
+        let mut m_cull = crate::camera::identity();
+        m_cull[0] = (pixel[0] * 0.25).max(1.0);
+        m_cull[5] = (pixel[1] * 0.25).max(1.0);
+        m_cull[12] = -m_cull[0] * ndc[0];
+        m_cull[13] = -m_cull[5] * ndc[1];
+        let cull_proj = crate::camera::multiply(&m_cull, &lens.proj);
+        let view_mat = scene_view(lens, y_offset);
+        let pick_frustum =
+            crate::camera::Frustum::from_view_proj(&view_mat, &cull_proj, lens.linear);
+        let eye = [lens.eye[0], lens.eye[1] - y_offset as f64, lens.eye[2]];
+        let ortho_to_cam = lens
+            .linear
+            .then_some([view_mat[2], view_mat[6], view_mat[10]]);
+        let solid_hsr = gpu.info.transient_saves_memory == Some(true);
+        let mut cull = crate::store::CullScratch::default();
+        scene.cull_opaque_into(&pick_frustum, &mut cull);
+        scene.cull_unit_into(
+            &pick_frustum,
+            eye,
+            ortho_to_cam,
+            f64::INFINITY,
+            16.0,
+            solid_hsr,
+            &mut cull,
+        );
+        let unit = scene.unit_draws(&cull);
+        let has_solid = unit.solid_runs.iter().any(|r| !r.is_empty());
+        let has_cutout = unit.cutout_runs.iter().any(|r| !r.is_empty())
+            || unit.cutout_inner_runs.iter().any(|r| !r.is_empty());
+        if !has_solid && !has_cutout && cull.opaque_runs.is_empty() {
             return Ok(None);
         }
-        Ok(Some(((t[0] - 1) as usize, t[1], t[2] as u8)))
-    }
-
-    // BlueMap's map.terrainHeightAt (BlueMap:src/js/map/Map.js:432-455): a
-    // ray from y 300 straight down, near 1 and far 300 (Map.js:435-440),
-    // against the triangles of the one tile under it (Map.js:443-450),
-    // front faces only, whatever their texture: the height of the first it
-    // meets (Minecraft's), none when it meets none (the app's map has no
-    // lowres levels, so Map.js:457-484 adds nothing: Map.js:486 answers
-    // false). `ranges` are the tile's quads (buffer, first, count). Drawn
-    // as one pixel of an orthographic camera looking down from (x, 300, z).
-    #[allow(clippy::too_many_arguments)]
-    pub fn height(
-        &self,
-        gpu: &Gpu,
-        renderer: &Renderer,
-        ranges: &[(&wgpu::Buffer, u32, u32)],
-        y_offset: i32,
-        x: f64,
-        z: f64,
-    ) -> Result<Option<f64>, DeviceError> {
-        // The eye at (x, 300, z), Minecraft's heights, looking down -y with
-        // -z up: the camera's world matrix's inverse.
-        let world: Mat4 = [
-            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, x, 300.0, z, 1.0,
-        ];
-        let view = crate::camera::invert(&world);
-        let proj = crate::camera::ortho(-0.001, 0.001, -0.001, 0.001, 1.0, 300.0);
-        let lens = Lens {
-            view,
-            proj,
-            sky_unproject: crate::camera::identity(),
-            linear: true,
-            eye: [x, 300.0, z],
-        };
-        self.write_uniforms(gpu, &lens, y_offset, ([0; 3], [0; 3]), [1, 1], &proj, false);
-        let ranges: Vec<(&wgpu::Buffer, u32, u32, u32)> = ranges
-            .iter()
-            .map(|&(b, first, n)| (b, first, n, 0))
-            .collect();
-        let texel = self.one_pixel(gpu, renderer, &self.height, &self.height_color, &ranges)?;
-        let t: [f32; 4] = bytemuck::cast(texel);
-        Ok((t[1] != 0.0).then(|| t[0] as f64 + y_offset as f64))
-    }
-
-    // One pixel drawn by `pipeline` into `color` (cleared to zeros) with the
-    // depth test, over each (buffer, first quad, count, instance) range of
-    // quads, and read back: its 16 bytes.
-    fn one_pixel(
-        &self,
-        gpu: &Gpu,
-        renderer: &Renderer,
-        pipeline: &wgpu::RenderPipeline,
-        color: &wgpu::Texture,
-        ranges: &[(&wgpu::Buffer, u32, u32, u32)],
-    ) -> Result<[u8; 16], DeviceError> {
-        let view = color.create_view(&Default::default());
+        self.write_uniforms_to(
+            gpu,
+            &self.pick_uniforms,
+            lens,
+            y_offset,
+            bounds,
+            [1, 1],
+            &proj,
+            false,
+        );
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("one pixel"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.pick_color_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -801,35 +1409,89 @@ impl View {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.pick_depth,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
                 ..Default::default()
             });
-            pass.set_bind_group(0, &self.scene_group, &[]);
-            pass.set_bind_group(1, &renderer.block_atlas.group, &[]);
-            pass.set_pipeline(pipeline);
-            for &(buffer, first, count, instance) in ranges {
-                if count == 0 {
-                    continue;
+            pass.set_index_buffer(renderer.quad_indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_bind_group(0, &self.pick_scene_group, &[]);
+            let unit_atlas = renderer
+                .block_atlas
+                .unit_group
+                .as_ref()
+                .expect("block atlas has unit table");
+            if has_solid {
+                pass.set_bind_group(1, unit_atlas, &[]);
+                pass.set_pipeline(&self.pick_unit_solid);
+                for d in 0..6 {
+                    renderer.draw_unit_runs(
+                        &mut pass,
+                        unit.solid[d],
+                        unit.sections,
+                        unit.sections_version,
+                        unit.solid_runs[d],
+                    );
                 }
-                let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("quads"),
-                    layout: &renderer.quads_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buffer.as_entire_binding(),
-                    }],
-                });
-                pass.set_bind_group(2, &group, &[]);
-                pass.draw(6 * first..6 * (first + count), instance..instance + 1);
+            }
+            if has_cutout {
+                pass.set_bind_group(1, unit_atlas, &[]);
+                pass.set_pipeline(&self.pick_unit_cutout);
+                for d in 0..6 {
+                    renderer.draw_unit_runs(
+                        &mut pass,
+                        unit.cutout[d],
+                        unit.sections,
+                        unit.sections_version,
+                        unit.cutout_runs[d],
+                    );
+                }
+                for d in 0..6 {
+                    renderer.draw_unit_runs(
+                        &mut pass,
+                        unit.cutout_inner[d],
+                        unit.sections,
+                        unit.sections_version,
+                        unit.cutout_inner_runs[d],
+                    );
+                }
+            }
+            if !cull.opaque_runs.is_empty() {
+                let blocks = &scene.arena.batches;
+                pass.set_bind_group(1, &renderer.block_atlas.group, &[]);
+                pass.set_pipeline(&self.pick);
+                let mut groups = blocks.groups.lock().unwrap();
+                if groups.len() < blocks.buffers.len() {
+                    groups.resize_with(blocks.buffers.len(), || None);
+                }
+                let mut bound: Option<usize> = None;
+                for &(b, first, count) in &cull.opaque_runs {
+                    if count == 0 {
+                        continue;
+                    }
+                    if bound != Some(b) {
+                        let group = groups[b].get_or_insert_with(|| {
+                            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("quads"),
+                                layout: &renderer.quads_layout,
+                                entries: &[wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: blocks.buffers[b].0.as_entire_binding(),
+                                }],
+                            })
+                        });
+                        pass.set_bind_group(2, &*group, &[]);
+                        bound = Some(b);
+                    }
+                    draw_indexed_quads(&mut pass, first, count, b as u32);
+                }
             }
         }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: color,
+                texture: &self.pick_color,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -860,13 +1522,23 @@ impl View {
             texel.copy_from_slice(&data[..16]);
         }
         self.pick_read.unmap();
-        Ok(texel)
+        let t: [u32; 4] = bytemuck::cast(texel);
+        if t[3] != 0 {
+            return Ok(Some(PickHit::Block(
+                [t[0] as i32, t[1] as i32, t[2] as i32],
+                t[3] as u8,
+            )));
+        }
+        if t[0] == 0 {
+            return Ok(None);
+        }
+        Ok(Some(PickHit::General((t[0] - 1) as usize, t[1], t[2] as u8)))
     }
 }
 
 // The camera's view of the scene, whose heights are the page's (Minecraft's
 // less the offset): the lens is Minecraft's.
-fn scene_view(lens: &Lens, y_offset: i32) -> Mat4 {
+pub(crate) fn scene_view(lens: &Lens, y_offset: i32) -> Mat4 {
     crate::camera::multiply(
         &lens.view,
         &crate::camera::translate([0.0, y_offset as f64, 0.0]),
@@ -1125,7 +1797,7 @@ impl NightSky {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH,
                     depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    depth_compare: Some(wgpu::CompareFunction::Equal),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -1211,19 +1883,23 @@ impl NightSky {
             .draws
             .iter()
             .map(|d| {
-                let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("sky draw"),
-                    size: std::mem::size_of::<SkyUniforms>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
+                let uniforms: [wgpu::Buffer; RING] = std::array::from_fn(|_| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("sky draw"),
+                        size: std::mem::size_of::<SkyUniforms>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
                 });
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("sky draw"),
-                    layout: &group0,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: uniforms.as_entire_binding(),
-                    }],
+                let group: [wgpu::BindGroup; RING] = std::array::from_fn(|i| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("sky draw"),
+                        layout: &group0,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: uniforms[i].as_entire_binding(),
+                        }],
+                    })
                 });
                 let texture = match &d.texture {
                     Some((_, w, h, rgba)) => texture_group(*w, *h, rgba),
@@ -1259,7 +1935,7 @@ impl NightSky {
     // Each draw's matrix for a frame: the client's sky is drawn about the
     // eye, with the camera's rotation alone (the projection the frame's, or
     // see_build's 70 degree one for an orthographic lens, as its day sky).
-    fn write(&self, gpu: &Gpu, lens: &Lens) {
+    fn write(&self, gpu: &Gpu, lens: &Lens, frame_slot: usize) {
         let mut rotation = lens.view;
         rotation[12] = 0.0;
         rotation[13] = 0.0;
@@ -1282,18 +1958,18 @@ impl NightSky {
                 fog: [self.sky_end, 0.0, 0.0, 0.0],
             };
             gpu.queue
-                .write_buffer(&d.uniforms, 0, bytemuck::bytes_of(&u));
+                .write_buffer(&d.uniforms[frame_slot], 0, bytemuck::bytes_of(&u));
         }
     }
 
-    fn draw(&self, pass: &mut wgpu::RenderPass) {
+    fn draw(&self, pass: &mut wgpu::RenderPass, frame_slot: usize) {
         for d in &self.draws {
             pass.set_pipeline(match d.shader {
                 night::Shader::Sky => &self.disc,
                 night::Shader::Stars => &self.stars,
                 night::Shader::Texture => &self.texture,
             });
-            pass.set_bind_group(0, &d.group, &[]);
+            pass.set_bind_group(0, &d.group[frame_slot], &[]);
             pass.set_bind_group(1, &d.texture, &[]);
             pass.set_vertex_buffer(0, d.vertices.slice(..));
             pass.draw(0..d.count, 0..1);

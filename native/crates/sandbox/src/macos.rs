@@ -14,9 +14,10 @@
 //! | CPUs, memory | [`CPUS`] and [`MEMORY`] |
 //! | virtiofs `sandbox` | the data folder's `sandbox` folder (the chats' `/work`), read and write, at `/mnt/sandbox` |
 //! | virtiofs `rootfs` | the root filesystem's folder, read only, at `/mnt/rootfs` |
+//! | virtiofs `harness`, `agy-profile`, `tools` | the data folder's `harness` and the person's Antigravity profile, read and write, and the tools folder, read only ([`CliFolders`]), at `crate::vm_cli`'s [`HARNESS`](crate::vm_cli::HARNESS), [`PROFILE`](crate::vm_cli::PROFILE) and [`TOOLS`](crate::vm_cli::TOOLS), for the Antigravity CLI's box |
 //! | virtio block | `<sandbox>/.vm/disk-<n>.img`, a sparse file of [`DISK_BYTES`]: the agent's own folder (the unpacked root filesystem); `n` is the first whose `disk-<n>.lock` this process can lock, so two VMs on one sandbox folder never share a disk |
 //! | virtio network | the NAT attachment (`VZNATNetworkDeviceAttachment`) |
-//! | virtio socket | the agent listens on [`PORT`]; the host connects once |
+//! | virtio socket | the agent listens on [`PORT`]; the host's first connection is the calls' stream, each later one a stream of `crate::vm_cli`'s, one for each connection to the app's [`gateway`] |
 //! | virtio console | the guest's console (kernel and init messages) written to `<sandbox>/.vm/console-<n>.log` |
 //! | virtio entropy | the host's random source |
 //!
@@ -77,11 +78,55 @@ pub const GUEST_SANDBOX: &str = "/mnt/sandbox";
 pub const VM_UNAVAILABLE: &str =
     "The model's bash shell runs in a Linux virtual machine, and it could not be started";
 
+/// The folders the VM shares for the Antigravity CLI's box
+/// (`crate::vm_cli`), each made at boot when it is not there.
+#[derive(Clone, Debug)]
+pub struct CliFolders {
+    /// The data folder's `harness` folder (the chats' CLI folders).
+    pub harness: PathBuf,
+    /// The person's Antigravity profile folder (`<data>/antigravity`),
+    /// private to the account.
+    pub profile: PathBuf,
+    /// The app's tools folder, shared read only.
+    pub tools: PathBuf,
+}
+
+/// The app's socket of this process's VM: each connection to it is joined
+/// to a new vsock connection to the guest agent, a stream of
+/// `crate::vm_cli`'s. `None` while no VM's agent has answered.
+pub fn gateway() -> Option<PathBuf> {
+    GATEWAY.lock().expect("the gateway").clone()
+}
+
+static GATEWAY: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 /// The macOS sandbox.
 pub struct VirtualMachine {
     /// The lifecycle over the guest.
     pub guest: Sandboxes<GuestClient>,
     machine: Arc<Mutex<Option<Machine>>>,
+    gateway: Arc<Mutex<Option<Gateway>>>,
+    cancel: Option<CancellationToken>,
+}
+
+/// A VM's [`gateway`]: its folder (in `mcbench_relay::socket_base`) and
+/// its accepting task's stop. Dropping it stops accepting, removes the
+/// folder and the registration.
+struct Gateway {
+    folder: PathBuf,
+    socket: PathBuf,
+    stop: CancellationToken,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        let mut registered = GATEWAY.lock().expect("the gateway");
+        if registered.as_ref() == Some(&self.socket) {
+            *registered = None;
+        }
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
 }
 
 impl VirtualMachine {
@@ -100,6 +145,8 @@ impl VirtualMachine {
         VirtualMachine {
             guest: Sandboxes::new(GuestClient::new(reader, writer, map), budget),
             machine: Arc::default(),
+            gateway: Arc::default(),
+            cancel: None,
         }
     }
 
@@ -109,18 +156,19 @@ impl VirtualMachine {
     /// VM cannot start every call answers [`SandboxError::Unavailable`] with
     /// [`VM_UNAVAILABLE`] and the reason. Then [`VirtualMachine::over`] its
     /// stream.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     pub fn start(config: crate::Config) -> Self {
         let guest = config.guest.clone();
-        Self::boot(config.root, config.rootfs, config.budget, guest)
+        Self::boot(config.root, config.rootfs, config.budget, guest, config.cli)
     }
 
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn boot(
         root: PathBuf,
         rootfs: (PathBuf, String),
         budget: Arc<dyn crate::Budget>,
         guest: GuestBase,
+        cli: CliFolders,
     ) -> Self {
         let (ours, theirs) = tokio::io::duplex(1 << 20);
         let (reader, writer) = tokio::io::split(ours);
@@ -135,25 +183,48 @@ impl VirtualMachine {
             })?;
             Ok(Path::new(GUEST_SANDBOX).join(inside))
         });
-        let sandbox = Self::over(reader, writer, map, budget);
+        let mut sandbox = Self::over(reader, writer, map, budget);
+        let cancel = CancellationToken::new();
+        sandbox.cancel = Some(cancel.clone());
         let slot = sandbox.machine.clone();
+        let gateway = sandbox.gateway.clone();
         tokio::spawn(async move {
-            let booted = tokio::task::spawn_blocking(move || Machine::boot(&root, &rootfs, &guest))
-                .await
-                .expect("the boot task");
+            let boot_cancel = cancel.clone();
+            let booted = tokio::task::spawn_blocking(move || {
+                Machine::boot(&root, &rootfs, &guest, &cli, &boot_cancel)
+            })
+            .await
+            .expect("the boot task");
             match booted {
                 Ok((machine, connection)) => {
+                    if cancel.is_cancelled() {
+                        let _ = tokio::task::spawn_blocking(move || machine.stop()).await;
+                        return;
+                    }
                     *slot.lock().expect("the machine") = Some(machine);
+                    match serve_gateway(slot.clone()) {
+                        Ok(served) => {
+                            *GATEWAY.lock().expect("the gateway") = Some(served.socket.clone());
+                            *gateway.lock().expect("the gateway") = Some(served);
+                        }
+                        Err(error) => eprintln!("[sandbox] the VM's gateway: {error}"),
+                    }
                     let mut stream = connection_stream(connection);
                     let mut theirs = theirs;
-                    let _ = tokio::io::copy_bidirectional(&mut theirs, &mut stream).await;
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut theirs, &mut stream) => {}
+                        _ = cancel.cancelled() => {}
+                    }
+                    gateway.lock().expect("the gateway").take();
                     let machine = slot.lock().expect("the machine").take();
                     if let Some(machine) = machine {
                         let _ = tokio::task::spawn_blocking(move || machine.stop()).await;
                     }
                 }
                 Err(reason) => {
-                    answer_unavailable(theirs, format!("{VM_UNAVAILABLE}: {reason}")).await
+                    if !cancel.is_cancelled() {
+                        answer_unavailable(theirs, format!("{VM_UNAVAILABLE}: {reason}")).await
+                    }
                 }
             }
         });
@@ -163,6 +234,10 @@ impl VirtualMachine {
     /// Stops the VM (the boxes' processes end with it) and returns when
     /// the framework has stopped it and let go of its disk.
     async fn stop(&self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
+        self.gateway.lock().expect("the gateway").take();
         let machine = self.machine.lock().expect("the machine").take();
         if let Some(machine) = machine {
             tokio::task::spawn_blocking(move || machine.stop())
@@ -176,11 +251,89 @@ impl Drop for VirtualMachine {
     /// Stops the VM and waits for it (blocking the dropping thread, up to
     /// the framework's stop and the image's release: tenths of a second).
     fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
+        self.gateway.lock().expect("the gateway").take();
         let machine = self.machine.lock().expect("the machine").take();
         if let Some(machine) = machine {
             machine.stop();
         }
     }
+}
+
+/// The VM's [`gateway`]: a Unix socket in a private folder of
+/// `mcbench_relay::socket_base`, each connection to it joined to a new
+/// vsock connection to the agent's [`PORT`].
+#[cfg(target_os = "macos")]
+fn serve_gateway(slot: Arc<Mutex<Option<Machine>>>) -> Result<Gateway, String> {
+    let base = mcbench_relay::socket_base().map_err(|e| e.to_string())?;
+    let folder = base.join(format!(
+        "mcb-vm-{}",
+        crate::backend::sentinel_token().trim_start_matches("__MCB_")
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&folder)
+        .map_err(|e| format!("{}: {e}", folder.display()))?;
+    let socket = folder.join("gateway.sock");
+    let listener = mcbench_relay::bind_unix(&socket)
+        .and_then(|listener| {
+            listener.set_nonblocking(true)?;
+            tokio::net::UnixListener::from_std(listener)
+        })
+        .map_err(|e| format!("{}: {e}", socket.display()))?;
+    let stop = CancellationToken::new();
+    let stopping = stop.clone();
+    tokio::spawn(async move {
+        loop {
+            let client = tokio::select! {
+                () = stopping.cancelled() => return,
+                accepted = listener.accept() => match accepted {
+                    Ok((client, _)) => client,
+                    Err(_) => continue,
+                },
+            };
+            let slot = slot.clone();
+            let conn_stop = stopping.clone();
+            tokio::spawn(async move {
+                let connected = tokio::task::spawn_blocking(move || {
+                    slot.lock()
+                        .expect("the machine")
+                        .as_ref()
+                        .map(|machine| machine.vm.connect(PORT, Duration::from_secs(5), &conn_stop))
+                })
+                .await;
+                let Ok(Some(Ok(connection))) = connected else {
+                    return;
+                };
+                let Ok(vsock) = crate::agent::FdStream::new(connection) else {
+                    return;
+                };
+                // A stream never half-closes (its stdin's end is a frame):
+                // either side's end closes both, and the agent ends the
+                // stream's process when its connection closes.
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_vm, mut to_vm) = tokio::io::split(vsock);
+                tokio::select! {
+                    _ = tokio::io::copy(&mut from_client, &mut to_vm) => {}
+                    _ = tokio::io::copy(&mut from_vm, &mut to_client) => {}
+                }
+            });
+        }
+    });
+    Ok(Gateway {
+        folder,
+        socket,
+        stop,
+    })
+}
+
+/// The Virtualization framework is macOS's.
+#[cfg(not(target_os = "macos"))]
+fn serve_gateway(_: Arc<Mutex<Option<Machine>>>) -> Result<Gateway, String> {
+    Err("the Virtualization framework is macOS's".to_string())
 }
 
 /// Answers every call read from `stream` with `{"unavailable": message}`,
@@ -237,6 +390,13 @@ impl Sandbox for VirtualMachine {
     /// The boxes removed by the agent, then the VM stopped; it returns when
     /// the VM has stopped and let go of its disk.
     async fn shutdown(&self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+            // A real VM is force-stopped right below, ending every guest process
+            // immediately; never stall waiting on a booting VM or idle guest RPC.
+            self.stop().await;
+            return;
+        }
         Sandbox::shutdown(&self.guest).await;
         self.stop().await;
     }
@@ -286,6 +446,7 @@ mod vz {
         pub command_line: String,
         pub sandbox: &'a Path,
         pub rootfs_folder: &'a Path,
+        pub cli: &'a super::CliFolders,
         pub disk: &'a Path,
         pub console: &'a Path,
         pub cpus: usize,
@@ -317,6 +478,7 @@ mod vz {
             parts.command_line.clone(),
             parts.sandbox.to_path_buf(),
             parts.rootfs_folder.to_path_buf(),
+            parts.cli.clone(),
             parts.disk.to_path_buf(),
             console,
             parts.cpus,
@@ -332,6 +494,7 @@ mod vz {
                 command_line,
                 sandbox,
                 rootfs,
+                cli,
                 disk,
                 console,
                 cpus,
@@ -347,6 +510,7 @@ mod vz {
                     &command_line,
                     &sandbox,
                     &rootfs,
+                    &cli,
                     &disk,
                     console,
                     cpus,
@@ -391,6 +555,7 @@ mod vz {
         command_line: &str,
         sandbox: &Path,
         rootfs: &Path,
+        cli: &super::CliFolders,
         disk: &Path,
         console: std::fs::File,
         cpus: usize,
@@ -427,9 +592,13 @@ mod vz {
                 device.setShare(Some(&single));
                 Retained::into_super(device)
             };
+            let [harness, profile, tools] = crate::vm_cli::SHARES.map(|(tag, _)| tag);
             config.setDirectorySharingDevices(&NSArray::from_retained_slice(&[
                 share("sandbox", sandbox, false),
                 share("rootfs", rootfs, true),
+                share(harness, &cli.harness, false),
+                share(profile, &cli.profile, false),
+                share(tools, &cli.tools, true),
             ]));
 
             let attachment = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_error(
@@ -494,10 +663,19 @@ mod vz {
         }
 
         /// Connects to the guest's `port`, trying until it listens or
-        /// `within` has passed; answers the connection's own descriptor.
-        pub fn connect(&self, port: u32, within: Duration) -> Result<OwnedFd, String> {
+        /// `within` has passed (or `cancel` is triggered); answers the
+        /// connection's own descriptor.
+        pub fn connect(
+            &self,
+            port: u32,
+            within: Duration,
+            cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<OwnedFd, String> {
             let deadline = Instant::now() + within;
             loop {
+                if cancel.is_cancelled() {
+                    return Err("VM boot cancelled".into());
+                }
                 let (tx, rx) = mpsc::channel::<Result<OwnedFd, String>>();
                 self.on_queue(move |vm| {
                     // SAFETY: socketDevices on the VM's queue; the configuration
@@ -613,8 +791,29 @@ impl Machine {
         root: &Path,
         rootfs: &(PathBuf, String),
         guest: &GuestBase,
+        cli: &CliFolders,
+        cancel: &CancellationToken,
     ) -> Result<(Machine, Connection), String> {
+        if cancel.is_cancelled() {
+            return Err("VM boot cancelled".into());
+        }
         let base = unpack_guest(guest, root)?;
+        // The shares are folders that exist; the profile and the tools
+        // folder are private to the account, as the app makes them.
+        for (folder, private) in [
+            (&cli.harness, false),
+            (&cli.profile, true),
+            (&cli.tools, true),
+        ] {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            if private {
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            }
+            builder
+                .create(folder)
+                .map_err(|e| format!("{}: {e}", folder.display()))?;
+        }
         let vm_dir = root.join(".vm");
         std::fs::create_dir_all(&vm_dir).map_err(|e| format!("{}: {e}", vm_dir.display()))?;
         let (n, lock) = take_disk(&vm_dir)?;
@@ -659,13 +858,14 @@ impl Machine {
             command_line,
             sandbox: root,
             rootfs_folder,
+            cli,
             disk: &disk,
             console: &console,
             cpus: CPUS,
             memory: MEMORY,
         })?;
         let started = Instant::now();
-        match vm.connect(PORT, Duration::from_secs(60)) {
+        match vm.connect(PORT, Duration::from_secs(60), cancel) {
             Ok(connection) => Ok((Machine { vm, disk, lock }, connection)),
             Err(error) => {
                 let ended = vm.ended();
@@ -774,6 +974,8 @@ impl Machine {
         _: &Path,
         _: &(PathBuf, String),
         _: &GuestBase,
+        _: &CliFolders,
+        _: &CancellationToken,
     ) -> Result<(Machine, Connection), String> {
         Err("the Virtualization framework is macOS's".to_string())
     }

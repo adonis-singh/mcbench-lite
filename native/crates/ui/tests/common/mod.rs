@@ -225,17 +225,23 @@ pub fn open_shell<'a>(
     let dir = TempDir::new(test);
     let picture = dir.0.join("lamp.png");
     std::fs::write(&picture, fixtures::PICTURE).expect("the picture");
-    let texts = fixtures::Texts::new(&picture);
+    let files = dir.0.join("files");
+    std::fs::create_dir_all(files.join("images/chat-gate")).expect("images dir");
+    std::fs::write(files.join("images/chat-gate/lamp.png"), fixtures::PICTURE)
+        .expect("the picture");
+    let texts = fixtures::Texts::new(std::path::Path::new("/api/images/chat-gate/lamp.png"));
     let chats = match fixture {
         Fixture::Gate => fixtures::gate(&texts),
         Fixture::Long => fixtures::long(),
     };
-    let core: std::sync::Arc<dyn mcbench_ui::Core> = std::sync::Arc::new(StandIn::new(
+    let standin = StandIn::new(
         chats,
         texts.streamed.clone(),
         std::time::Duration::ZERO,
         None,
-    ));
+    );
+    standin.keep_files(&files, &picture);
+    let core: std::sync::Arc<dyn mcbench_ui::Core> = std::sync::Arc::new(standin);
     let log_path = dir.0.join("actions.jsonl");
     let log = mcbench_ui::ActionLog::create(&log_path);
     cx.update(mcbench_ui::view::setup);

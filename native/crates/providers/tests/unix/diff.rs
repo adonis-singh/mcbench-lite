@@ -106,7 +106,16 @@ async fn run_case(case: &Value, dir: &Path, login: &Path, sandbox: Option<Sandbo
         .unwrap();
         fake
     } else {
-        Fake::new(dir, cli, &case["script"])
+        let fake = Fake::new(dir, cli, &case["script"]);
+        // The host turn runs the install's program (`launch_host`).
+        if cli == "codex" {
+            std::fs::write(
+                dir.join("codex-package.json"),
+                r#"{"layoutVersion":1,"version":"0.169.0","variant":"codex","entrypoint":"bin/codex"}"#,
+            )
+            .unwrap();
+        }
+        fake
     };
     let records = match &sandbox {
         Some(_) => dir.join("data/harness/c1/codex-home/fake-record/record.jsonl"),

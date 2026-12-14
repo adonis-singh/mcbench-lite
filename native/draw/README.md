@@ -117,7 +117,7 @@ freed memory back once no request waits, and no reply waits for memory.
 Until 2026-11-18 it chose what to keep by the process's resident memory
 read after the trim, which on Linux held up to about 260 MB of free
 memory at the top of the meshing threads' glibc arenas, more or less by
-which threads ran when: on adipc at load 21 to 99 a small world's scene
+which threads ran when: on linux-host at load 21 to 99 a small world's scene
 was let go after a large world in 7 of 415 runs, and the scene-count test
 of `tests/serve.rs` failed so. A
 world's quads go to the GPU a buffer (at most 128 MB) at a time as its
@@ -150,7 +150,7 @@ MB after the checkerboard):
 
 Measured 2026-11-17 with each quad corner's sky and block light added to
 the quad (100 to 108 bytes, for the live view's night; the 100-byte rows
-are the same steps with the helper of 62075aa3, alternated): adipc with
+are the same steps with the helper of 62075aa3, alternated): linux-host with
 the helper on 4 of its cores (load 12.7 to 15.8, other sessions' builds
 running), SwiftShader built from the commit the release pins; the Mac on
 AC (load 2.4 to 3.8). Between runs the peaks and what is held after a
@@ -159,7 +159,7 @@ and the 0.1 s and 2 s waits catch it at different points), so a row's
 difference from the row under it is the quads' 8% only in the peaks of
 the checkerboards (1,498 against 1,404 MB on the 5090, 1,909 against
 1,731 on SwiftShader, 2,837 against 2,547 on the M3). The table before
-these quads (the same steps, other four worlds; adipc at load 6 to 9, the
+these quads (the same steps, other four worlds; linux-host at load 6 to 9, the
 Mac at 4.6 to 6) had 213 (232), 657 (657), 680 (680), 863 (901), 854
 (1,222), 905 (1,226), 905 on the 5090; 65 (78), 388 (930), 387 (930), 339
 (1,279), 278 (1,753), 241 (1,753), 241 on SwiftShader; 111 (111), 722

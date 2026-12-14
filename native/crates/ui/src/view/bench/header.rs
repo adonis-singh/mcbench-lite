@@ -6,8 +6,8 @@
 //! confirm, `Fork and reveal models`, while hidden); on the prompt library
 //! its breadcrumb and `Run bench`.
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
 
 use super::BenchPane;
 use crate::state::bench as rules;
@@ -211,6 +211,6 @@ fn reveal(pane: &Entity<BenchPane>, bench: &str) -> AnyElement {
         "Reveal for good",
         move |_, cx| pane.update(cx, |p, _| p.reveal(&id)),
     )
-    .title("Show which model made each build. Voting ends here: the votes cast stay as they are.")
+    .title("Voting ends here; the votes cast stay.")
     .into_any_element()
 }

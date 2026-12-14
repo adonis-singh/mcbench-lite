@@ -36,7 +36,7 @@
 # in the overlay (HKLM, set as bench), so the download is the first thing a
 # person sees; no other Edge setting is changed.
 #
-# Results go to ~/mcbench-native-scratch/s5/win/results/vm-first-<time>/.
+# Results go to ~/mcbench-scratch/s5/win/results/vm-first-<time>/.
 set -euo pipefail
 
 fail() { echo "vm-first.sh: $*" >&2; exit 1; }

@@ -581,12 +581,25 @@ impl Turns {
         busy: &str,
         work: impl std::future::Future<Output = Result<T, Refusal>>,
     ) -> Result<T, Refusal> {
-        let holds = self.take(&keys, false, busy)?;
-        let result = work.await;
-        for (key, hold) in keys.iter().zip(&holds) {
-            self.release(key, hold);
+        struct HoldsGuard<'a> {
+            turns: &'a Turns,
+            keys: Vec<String>,
+            holds: Vec<Hold>,
         }
-        result
+        impl Drop for HoldsGuard<'_> {
+            fn drop(&mut self) {
+                for (key, hold) in self.keys.iter().zip(&self.holds) {
+                    self.turns.release(key, hold);
+                }
+            }
+        }
+        let holds = self.take(&keys, false, busy)?;
+        let _guard = HoldsGuard {
+            turns: self,
+            keys,
+            holds,
+        };
+        work.await
     }
 
     // ----- Titles -----
@@ -911,20 +924,32 @@ impl Turns {
                 "A turn is already running for this conversation",
             )?
             .remove(0);
-        let Hold::Turn(stream) = &hold else {
+        struct TurnHoldGuard<'a> {
+            turns: &'a Turns,
+            id: &'a str,
+            hold: Option<Hold>,
+        }
+        impl Drop for TurnHoldGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(hold) = self.hold.take() {
+                    self.turns.release_turn(self.id, &hold);
+                }
+            }
+        }
+        let mut hold_guard = TurnHoldGuard {
+            turns: self,
+            id,
+            hold: Some(hold),
+        };
+        let Hold::Turn(stream) = hold_guard.hold.as_ref().expect("hold") else {
             unreachable!("a turn's hold")
         };
         let stream = Arc::clone(stream);
-        let prepared = self.prepare_chat(id, &live, body).await;
-        let title = match prepared {
-            Ok(title) => title,
-            Err(error) => {
-                self.release_turn(id, &hold);
-                return Err(error);
-            }
-        };
+        let title = self.prepare_chat(id, &live, body).await?;
         self.0.services.conversations_changed();
         stream.attach(listener)?;
+        let hold = hold_guard.hold.take().expect("hold");
+        drop(hold_guard);
         let turns = self.clone();
         let chat = id.to_string();
         let task = tokio::spawn(async move {
@@ -1308,13 +1333,7 @@ impl Turns {
     }
 
     fn member_ids(&self, bench: &str) -> Result<Vec<String>, Refusal> {
-        Ok(self
-            .0
-            .store
-            .bench_members(bench)?
-            .iter()
-            .map(|m| m.lock().expect("a chat's lock").id.0.clone())
-            .collect())
+        Ok(self.0.store.bench_member_ids(bench)?)
     }
 
     /// `POST /api/benches/:id/rounds`: the next round, or with `edit_of` a
@@ -1494,29 +1513,55 @@ impl Turns {
         self.0.services.conversations_changed();
     }
 
-    fn start_rounds(&self, id: &str) -> Result<(), Refusal> {
+    fn start_rounds(&self, id: &str) -> Result<bool, Refusal> {
         let store = &self.0.store;
         let Some(bench) = store.bench(id)? else {
-            return Ok(());
+            return Ok(false);
         };
-        for member in store.bench_members(id)? {
-            let member_id = member.lock().expect("a chat's lock").id.0.clone();
-            if self.held(&member_id) {
+        let mut changed = false;
+        for (member_id, progress, unfinished) in store.bench_members_progress(id)? {
+            if !unfinished
+                && (progress.round as usize >= bench.rounds.len() || progress.halted.is_some())
+            {
                 continue;
             }
-            let result = (|| -> Result<(), Refusal> {
-                store.end_unfinished_turn(&mut member.lock().expect("a chat's lock"), UNSAVED)?;
+            let hold = match self.take(
+                std::slice::from_ref(&member_id),
+                true,
+                "This model is already running",
+            ) {
+                Ok(mut holds) => holds.remove(0),
+                Err(ref error) if error.status == 409 => continue,
+                Err(ref error) if error.status == 503 => break,
+                Err(error) => return Err(error),
+            };
+            let mut guard = Unfinished {
+                turns: self.clone(),
+                key: member_id.clone(),
+                hold: Some(hold),
+            };
+            let result = (|| -> Result<bool, Refusal> {
+                let member = store
+                    .conversation(&member_id)?
+                    .ok_or_else(|| Error::plain(format!("Conversation {member_id} not found")))?;
+                let ended = store
+                    .end_unfinished_turn(&mut member.lock().expect("a chat's lock"), UNSAVED)?;
                 let progress = store.bench_progress(&member_id)?;
                 if progress.round as usize >= bench.rounds.len() || progress.halted.is_some() {
-                    return Ok(());
+                    if let Some(hold) = guard.hold.take() {
+                        self.release(&member_id, &hold);
+                    }
+                    return Ok(ended);
                 }
-                self.start_round(&bench, &member, progress.round as usize)
+                self.start_round(&bench, &member, progress.round as usize, guard)?;
+                Ok(true)
             })();
-            if let Err(error) = result {
-                eprintln!("[bench] {member_id} could not be advanced: {error}");
+            match result {
+                Ok(did) => changed |= did,
+                Err(error) => eprintln!("[bench] {member_id} could not be advanced: {error}"),
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// `startRound(bench, member, index)`: a round that cannot start is
@@ -1526,16 +1571,10 @@ impl Turns {
         bench: &mcbench_store::Bench,
         member: &LiveConversation,
         index: usize,
+        mut guard: Unfinished,
     ) -> Result<(), Refusal> {
         let store = &self.0.store;
         let member_id = member.lock().expect("a chat's lock").id.0.clone();
-        let hold = self
-            .take(
-                std::slice::from_ref(&member_id),
-                true,
-                "This model is already running",
-            )?
-            .remove(0);
         let round = bench.round_id(index).unwrap_or_default().to_string();
         let prompts = bench.round_prompts(index)?;
         let mut content = bench.round_content(index)?;
@@ -1581,9 +1620,9 @@ impl Turns {
                 store.end_turn(&mut conversation, NewMessage::error(&error.message, None))?;
                 store.mark_finished(&member_id)
             })();
-            self.release_turn(&member_id, &hold);
             return stored.map_err(Refusal::from);
         }
+        let hold = guard.hold.take().expect("hold active");
         let turns = self.clone();
         let task = tokio::spawn(async move {
             turns.execute_turn(&member_id, hold, &mut || {}).await;
@@ -1597,10 +1636,25 @@ impl Turns {
     /// What `startHttpServer` does first: the turns the last run stopped in
     /// the middle of end as errors, and every bench carries on.
     pub async fn start(&self) -> Result<Vec<String>, Refusal> {
-        let store = Arc::clone(&self.0.store);
-        let ended = blocking(move || store.interrupt_unfinished()).await?;
-        for bench in self.on_store(|t| t.0.store.list_benches()).await? {
-            self.advance_bench(&bench.id).await;
+        let (ended, any_changed) = self
+            .on_store(|t| -> Result<(Vec<String>, bool), Refusal> {
+                let ended = t.0.store.interrupt_unfinished()?;
+                let mut any_changed = !ended.is_empty();
+                if !t.closed() {
+                    for bench in t.0.store.list_benches()? {
+                        match t.start_rounds(&bench.id) {
+                            Ok(did) => any_changed |= did,
+                            Err(error) => {
+                                eprintln!("[bench] {} could not be advanced: {error}", bench.id)
+                            }
+                        }
+                    }
+                }
+                Ok((ended, any_changed))
+            })
+            .await?;
+        if any_changed {
+            self.0.services.conversations_changed();
         }
         Ok(ended)
     }

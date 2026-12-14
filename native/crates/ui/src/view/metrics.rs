@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 /// The measurements of one run.
 pub struct Metrics {
+    enabled: bool,
     started: Instant,
     first_frame: Option<Duration>,
     frames: Vec<Instant>,
@@ -36,7 +37,14 @@ pub struct Metrics {
 impl Metrics {
     /// Measurements from `started`, the process's start.
     pub fn new(started: Instant) -> Self {
+        Self::with_recording(started, true)
+    }
+
+    /// Measurements from `started`; when `enabled` is false, only `first_frame`
+    /// is recorded so long sessions without an action log do not grow unbounded.
+    pub fn with_recording(started: Instant, enabled: bool) -> Self {
         Metrics {
+            enabled,
             started,
             first_frame: None,
             frames: Vec::new(),
@@ -61,6 +69,9 @@ impl Metrics {
 
     /// A key reached the window.
     pub fn key(&mut self) {
+        if !self.enabled {
+            return;
+        }
         let now = Instant::now();
         self.keys.push(now);
         self.pending_key.get_or_insert(now);
@@ -68,11 +79,17 @@ impl Metrics {
 
     /// An update from the core was applied (`kind` is its variant's name).
     pub fn update(&mut self, kind: &'static str) {
+        if !self.enabled {
+            return;
+        }
         self.pending_updates.push((kind, Instant::now()));
     }
 
     /// A wheel event reached the window.
     pub fn scroll(&mut self) {
+        if !self.enabled {
+            return;
+        }
         let now = Instant::now();
         self.scrolls.push(now);
         self.pending_scroll.get_or_insert(now);
@@ -80,17 +97,23 @@ impl Metrics {
 
     /// The screen began rendering a frame.
     pub fn rendering(&mut self) {
+        if !self.enabled {
+            return;
+        }
         self.render_started = Some(Instant::now());
     }
 
     /// The screen finished painting a frame; whether it was the first.
     pub fn painted(&mut self) -> bool {
         let now = Instant::now();
+        let first = self.first_frame.is_none();
+        self.first_frame.get_or_insert(now - self.started);
+        if !self.enabled {
+            return first;
+        }
         if let Some(started) = self.render_started.take() {
             self.frame_work.push(now - started);
         }
-        let first = self.first_frame.is_none();
-        self.first_frame.get_or_insert(now - self.started);
         self.frames.push(now);
         if let Some(key) = self.pending_key.take() {
             self.key_to_paint.push(now - key);
@@ -202,6 +225,8 @@ pub fn kind(update: &crate::Update) -> &'static str {
         Update::Generated { .. } => "Generated",
         // par-chat
         Update::ChatCreated(..) => "ChatCreated",
+        // extras
+        Update::CliExtras { .. } => "CliExtras",
         // share agent
         Update::ShareRead { .. } => "ShareRead",
         Update::PublishStep { .. } => "PublishStep",

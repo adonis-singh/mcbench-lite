@@ -21,19 +21,26 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use mcbench_providers::api::{self, Api, Endpoints};
-use mcbench_providers::harness::claude_code::{ClaudeCode, ClaudeConfig, Models};
+use mcbench_providers::harness::antigravity::{self, AgyConfig};
+use mcbench_providers::harness::claude_code::{ClaudeCode, ClaudeConfig};
 use mcbench_providers::harness::codex_cli::{
     self, CodexCli, CodexConfig, Launch, SandboxFiles, SandboxSource, WslBox,
 };
+use mcbench_providers::harness::extras::CliExtras;
 use mcbench_providers::harness::install::{self, Lookup, Pin};
 use mcbench_providers::harness::{BridgeCommand, Logins};
 use mcbench_providers::{CliRuntime, Provider, ProviderConfig, ProviderId};
-use mcbench_sandbox::wsl_codex;
+use mcbench_sandbox::{Sandbox, wsl_codex};
 use mcbench_store::{PROVIDERS, ProviderInfo, Settings, SettingsFile};
+use tokio::sync::watch;
 
 /// The sentence a chat whose provider is Cursor is refused with: Cursor is
 /// left out of the native app (`native/README.md`, Decisions of stage three).
 pub const CURSOR_LEFT_OUT: &str = "Cursor is not in the native app";
+
+/// The sentence a legacy chat whose provider is `codex` (the removed direct
+/// ChatGPT API) is refused with.
+pub const CODEX_DIRECT_REMOVED: &str = "ChatGPT direct API was removed; use Codex CLI instead";
 
 /// The static relay agent's program, `mcbench-sandbox-agent`: Codex's box
 /// on Linux runs it as its network relay and tool bridge.
@@ -81,24 +88,33 @@ pub enum ShellRootfs {
 /// writes it.
 pub type RootfsSlot = Arc<Mutex<ShellRootfs>>;
 
-/// Codex's box on Linux, asked at each launch: the root filesystem `shell`
-/// holds (its file and sha256), as the sandbox unpacked it under `root`
+/// The model's shell's sandbox, which the Antigravity CLI's box in the VM
+/// waits for: the platform's sandbox once the app's core (or a headless
+/// request) has made it ([`Providers::use_sandbox`]).
+pub type ShellSandbox = Arc<watch::Sender<Option<Arc<dyn Sandbox>>>>;
+
+/// The box of the CLI `cli` (`Codex CLI`, `Antigravity CLI`) on Linux,
+/// asked at each launch: the root filesystem `shell` holds (its file and
+/// sha256), as the sandbox unpacked it under `root`
 /// (`mcbench_sandbox::linux::rootfs::unpack`'s `.rootfs-<sha256>`), and the
 /// static agent.
-fn codex_box(root: PathBuf, shell: RootfsSlot) -> SandboxSource {
+fn cli_box(root: PathBuf, shell: RootfsSlot, cli: &'static str) -> SandboxSource {
     Arc::new(move || {
-        let not_yet =
-            "The Codex CLI runs in the model's shell on Linux, which setup has not prepared yet";
+        let not_yet = format!(
+            "The {cli} runs in the model's shell on Linux, which setup has not prepared yet"
+        );
         let sha256 = match &*shell.lock().expect("the shell's slot") {
-            ShellRootfs::Waiting => return Err(not_yet.into()),
-            ShellRootfs::Missing => return Err(
-                "The Codex CLI runs in the model's shell on Linux, and no root filesystem is named (MCBENCH_SANDBOX_ROOTFS and MCBENCH_SANDBOX_ROOTFS_SHA256)".into(),
-            ),
+            ShellRootfs::Waiting => return Err(not_yet),
+            ShellRootfs::Missing => {
+                return Err(format!(
+                    "The {cli} runs in the model's shell on Linux, and no root filesystem is named (MCBENCH_SANDBOX_ROOTFS and MCBENCH_SANDBOX_ROOTFS_SHA256)"
+                ));
+            }
             ShellRootfs::File(_, sha256) => sha256.clone(),
         };
         let dir = root.join(format!(".rootfs-{sha256}"));
         if !dir.join(".complete").is_file() {
-            return Err(not_yet.into());
+            return Err(not_yet);
         }
         let unpacked = mcbench_sandbox::linux::rootfs::check(&dir)?;
         Ok(SandboxFiles {
@@ -178,6 +194,67 @@ fn codex_wsl(
     }
 }
 
+/// What a person reads when the VM's agent answered but this process's
+/// socket for the Antigravity CLI's streams did not open
+/// (`mcbench_sandbox::macos::gateway`).
+pub const AGY_NO_GATEWAY: &str =
+    "The Antigravity CLI cannot reach the model's shell's virtual machine: its socket did not open";
+
+/// The Antigravity CLI's box in the app's VM (macOS): the guest agent
+/// reached through this process's VM's socket (`gateway`), with `program
+/// sandbox-agent` as the stream's program, the data folder's `harness` and
+/// the tools folder as the VM's shares, and the root filesystem the agent
+/// unpacked (`mcbench_sandbox::vm_cli::rootfs`). A turn or sign-in waits,
+/// as `bash`'s calls do, until the `sandbox` is made and prepared (the VM's
+/// agent answered, the root filesystem unpacked); it is refused with what
+/// `bash` answers when the shell cannot be had (no files, or a VM that did
+/// not boot).
+fn agy_vm(
+    data: &std::path::Path,
+    tools: &std::path::Path,
+    program: &std::path::Path,
+    shell: RootfsSlot,
+    sandbox: ShellSandbox,
+    gateway: fn() -> Option<PathBuf>,
+) -> antigravity::VmBox {
+    antigravity::VmBox {
+        helper: vec![program.as_os_str().to_owned(), "sandbox-agent".into()],
+        harness: data.join("harness"),
+        tools: tools.to_path_buf(),
+        ready: Arc::new(move || {
+            let (mut made, shell) = (sandbox.subscribe(), Arc::clone(&shell));
+            Box::pin(async move {
+                let sandbox = Arc::clone(
+                    made.wait_for(Option::is_some)
+                        .await
+                        .expect("the providers hold the sender")
+                        .as_ref()
+                        .expect("waited for it"),
+                );
+                sandbox.prepare().await.map_err(|e| e.to_string())?;
+                let gateway = gateway().ok_or_else(|| AGY_NO_GATEWAY.to_owned())?;
+                let sha256 = match &*shell.lock().expect("the shell's slot") {
+                    ShellRootfs::File(_, sha256) => sha256.clone(),
+                    other => panic!("a made sandbox is made of the shell's files, not {other:?}"),
+                };
+                Ok((gateway, mcbench_sandbox::vm_cli::rootfs(&sha256)))
+            })
+        }),
+    }
+}
+
+/// This process's VM's socket.
+#[cfg(target_os = "macos")]
+fn vm_gateway() -> Option<PathBuf> {
+    mcbench_sandbox::macos::gateway()
+}
+
+/// The VM is macOS's.
+#[cfg(not(target_os = "macos"))]
+fn vm_gateway() -> Option<PathBuf> {
+    None
+}
+
 /// The distro's name.
 #[cfg(windows)]
 fn codex_distro() -> String {
@@ -220,8 +297,9 @@ fn codex_wsl_ready() -> Result<(), String> {
 /// `cli-login` provider uses.
 fn login_cli(id: &str) -> Option<&'static str> {
     match id {
-        "codex" | "codex-cli" => Some("codex-cli"),
+        "codex-cli" => Some("codex-cli"),
         "claude-code" => Some("claude-code"),
+        "antigravity" => Some("antigravity"),
         _ => None,
     }
 }
@@ -243,9 +321,11 @@ pub struct Providers {
     lookup: Lookup,
     bridge: BridgeCommand,
     shell: RootfsSlot,
+    sandbox: ShellSandbox,
     api: Arc<Api>,
     claude: OnceLock<Arc<ClaudeCode>>,
     codex: OnceLock<Arc<CodexCli>>,
+    antigravity: OnceLock<Arc<antigravity::AgyCli>>,
 }
 
 impl Providers {
@@ -268,15 +348,23 @@ impl Providers {
             lookup: Lookup::from_env(),
             bridge: BridgeCommand { program },
             shell,
+            sandbox: Arc::new(watch::channel(None).0),
             api: Api::new(Endpoints::today()),
             claude: OnceLock::new(),
             codex: OnceLock::new(),
+            antigravity: OnceLock::new(),
         }
     }
 
     /// The model's shell's root filesystem as Codex's box reads it.
     pub fn shell(&self) -> &RootfsSlot {
         &self.shell
+    }
+
+    /// The model's shell's sandbox, which the Antigravity CLI's box in the
+    /// VM waits for: the app's, or a headless request's.
+    pub fn use_sandbox(&self, sandbox: Arc<dyn Sandbox>) {
+        self.sandbox.send_replace(Some(sandbox));
     }
 
     /// What the API providers share (the catalog, the HTTP client).
@@ -347,14 +435,14 @@ impl Providers {
 
     /// Codex's configuration as `codex-cli.js` `configure` leaves it, with
     /// this platform's launch (`Launch::for_this_platform`): in its box on
-    /// Linux (`codex_box`: today's server runs it in a Docker container
+    /// Linux (`cli_box`: today's server runs it in a Docker container
     /// there), on the host in Codex's read-only sandbox on macOS, in the same
     /// box in the app's WSL distro on Windows (`codex_wsl`), where every
     /// Codex command runs through `wsl.exe` and the program is the tools
     /// folder's Linux install.
     pub fn codex_config(&self) -> CodexConfig {
         let launch = Launch::for_this_platform(
-            codex_box(self.data.join("sandbox"), self.shell.clone()),
+            cli_box(self.data.join("sandbox"), self.shell.clone(), "Codex CLI"),
             || self.codex_wsl().0,
         );
         let (binary, prefix) = if cfg!(windows) {
@@ -394,11 +482,47 @@ impl Providers {
         (wsl, format!("{folder}/{bin}"))
     }
 
+    /// The Antigravity CLI's configuration: the tools folder's install (the
+    /// Linux build of this processor, `install::platform_of`), run in the
+    /// model's box on Linux, the box Codex's is (`cli_box`), and in the same
+    /// box in the model's shell's VM on macOS (`agy_vm`); Windows has it
+    /// not yet.
+    pub fn antigravity_config(&self) -> AgyConfig {
+        let (install, _) = Self::pin("agy").installed(
+            &self.tools_dir,
+            &install::platform_of("agy", &install::platform()),
+        );
+        let launch = if cfg!(target_os = "linux") {
+            Some(antigravity::Launch::Sandboxed(cli_box(
+                self.data.join("sandbox"),
+                self.shell.clone(),
+                "Antigravity CLI",
+            )))
+        } else if cfg!(target_os = "macos") {
+            Some(antigravity::Launch::Vm(agy_vm(
+                &self.data,
+                &self.tools_dir,
+                &self.bridge.program,
+                self.shell.clone(),
+                Arc::clone(&self.sandbox),
+                vm_gateway,
+            )))
+        } else {
+            None
+        };
+        AgyConfig {
+            data_dir: self.data.clone(),
+            install,
+            launch,
+        }
+    }
+
     /// The CLIs' sign-in commands (`provider-login.js`).
     pub fn logins(&self) -> Logins {
         Logins {
             claude: self.claude_config(),
             codex: self.codex_config(),
+            antigravity: self.antigravity_config(),
         }
     }
 
@@ -406,8 +530,9 @@ impl Providers {
     /// has none in the native app.
     pub fn stored_login(&self, id: &str) -> Result<bool, String> {
         match id {
-            "codex" | "codex-cli" => Ok(self.codex_config().stored_login()),
+            "codex-cli" => Ok(self.codex_config().stored_login()),
             "claude-code" => self.claude_config().stored_login(),
+            "antigravity" => Ok(self.antigravity_config().stored_login()),
             _ => Ok(false),
         }
     }
@@ -430,7 +555,12 @@ impl Providers {
         let info = info(id).ok_or_else(|| format!("Unknown provider: {id}"))?;
         if info.auth == Some("cli-login") {
             let cli = login_cli(id).expect("a cli-login provider has a CLI");
-            let binary = info_runtime(cli).0;
+            // The Antigravity CLI has no host runtime: only its pinned
+            // install in the tools folder counts.
+            let binary = match cli {
+                "antigravity" => "agy",
+                cli => info_runtime(cli).0,
+            };
             return Ok(self.stored_login(id)? && self.cli_installed(binary));
         }
         Ok(self.key_source(settings, id).is_some()
@@ -450,7 +580,7 @@ impl Providers {
                 .collect()
         };
         match id {
-            ProviderId::Codex | ProviderId::CodexCli => {
+            ProviderId::CodexCli => {
                 let config = self.codex_config();
                 Some(CliRuntime {
                     program: config.binary.to_string_lossy().into_owned(),
@@ -498,17 +628,40 @@ impl Providers {
 
     /// The process's Claude Code provider.
     pub fn claude(&self) -> Result<Arc<ClaudeCode>, String> {
-        if let Some(claude) = self.claude.get() {
-            return Ok(Arc::clone(claude));
-        }
-        let models = Models {
-            catalog: Arc::clone(&self.api.catalog),
-            api: Arc::clone(&self.api),
-            config: self.config("claude-code")?,
-        };
         Ok(Arc::clone(self.claude.get_or_init(|| {
-            Arc::new(ClaudeCode::new(self.claude_config(), Some(models)))
+            Arc::new(ClaudeCode::new(self.claude_config()))
         })))
+    }
+
+    /// Clears Claude Code's cached model list so the next read re-probes the CLI.
+    pub fn forget_claude_models(&self) {
+        if let Some(claude) = self.claude.get() {
+            claude.forget_models();
+        }
+    }
+
+    /// Clears Antigravity's cached model list so the next read re-probes the CLI.
+    pub fn forget_antigravity_models(&self) {
+        if let Some(agy) = self.antigravity.get() {
+            agy.forget_models();
+        }
+    }
+
+    /// Clears all cached provider and harness model lists so subsequent reads
+    /// fetch fresh models and per-model capabilities.
+    pub fn forget_models(&self) {
+        self.api.catalog.forget_lists();
+        self.api.catalog.codex.forget();
+        self.forget_claude_models();
+        self.forget_antigravity_models();
+    }
+
+    /// The process's Antigravity CLI provider.
+    pub fn antigravity(&self) -> Arc<antigravity::AgyCli> {
+        Arc::clone(
+            self.antigravity
+                .get_or_init(|| Arc::new(antigravity::AgyCli::new(self.antigravity_config()))),
+        )
     }
 
     /// The process's Codex CLI provider.
@@ -521,9 +674,25 @@ impl Providers {
         }))
     }
 
+    /// A CLI provider's own commands and skills for the chat `chat`
+    /// (`Command::ReadCliExtras`); a provider that is no CLI is refused.
+    pub async fn extras(&self, key: &str, chat: Option<&str>) -> Result<CliExtras, String> {
+        match provider_id(key).ok_or_else(|| format!("Unknown provider: {key}"))? {
+            ProviderId::ClaudeCode => self.claude()?.extras().await,
+            ProviderId::CodexCli => self.codex().extras(chat),
+            ProviderId::Antigravity => self.antigravity().extras(chat).await,
+            _ => Err(format!(
+                "{key} is not a CLI, so it has no commands or skills of its own"
+            )),
+        }
+    }
+
     /// `resolveProvider(key)` and the provider it resolves to: refused when
     /// unknown, off in Settings or not connected, with today's sentences.
     pub fn provider(&self, key: &str) -> Result<Arc<dyn Provider>, String> {
+        if key == "codex" {
+            return Err(CODEX_DIRECT_REMOVED.into());
+        }
         let config = self.config(key)?;
         if config.id == ProviderId::Cursor {
             return Err(CURSOR_LEFT_OUT.into());
@@ -532,16 +701,29 @@ impl Providers {
         Ok(match config.id {
             ProviderId::ClaudeCode => self.claude()?,
             ProviderId::CodexCli => self.codex(),
+            ProviderId::Antigravity => self.antigravity(),
             _ => self.api.provider(config),
         })
     }
 
     /// `listModels(provider)`: resolved first, as today; Claude Code's from
-    /// the catalogue, the Codex CLI's from `codex debug models`.
+    /// its `initialize` probe, Antigravity's from ACP, the Codex CLI's from
+    /// `codex debug models`.
     pub async fn models(&self, key: &str) -> Result<Vec<mcbench_providers::ModelInfo>, String> {
+        if key == "codex" {
+            return Err(CODEX_DIRECT_REMOVED.into());
+        }
         let config = self.config(key)?;
         match config.id {
             ProviderId::Cursor => Err(CURSOR_LEFT_OUT.into()),
+            ProviderId::ClaudeCode => {
+                api::resolve(&config).map_err(|e| e.message)?;
+                self.claude()?.list_models().await
+            }
+            ProviderId::Antigravity => {
+                api::resolve(&config).map_err(|e| e.message)?;
+                self.antigravity().list_models().await
+            }
             ProviderId::CodexCli => {
                 api::resolve(&config).map_err(|e| e.message)?;
                 self.api
@@ -566,15 +748,29 @@ impl Providers {
         key: &str,
         model: &str,
     ) -> Result<mcbench_providers::ModelFacts, String> {
-        let config = self.config(key)?;
-        if config.id == ProviderId::Cursor {
-            return Err(CURSOR_LEFT_OUT.into());
+        if key == "codex" {
+            return Err(CODEX_DIRECT_REMOVED.into());
         }
-        self.api
-            .catalog
-            .model_info(&self.api, &config, model)
-            .await
-            .map_err(|e| e.message)
+        let config = self.config(key)?;
+        match config.id {
+            ProviderId::Cursor => Err(CURSOR_LEFT_OUT.into()),
+            ProviderId::ClaudeCode => self
+                .claude()?
+                .model_info(model)
+                .await
+                .map_err(|e| e.message),
+            ProviderId::Antigravity => self
+                .antigravity()
+                .model_info(model)
+                .await
+                .map_err(|e| e.message),
+            _ => self
+                .api
+                .catalog
+                .model_info(&self.api, &config, model)
+                .await
+                .map_err(|e| e.message),
+        }
     }
 
     /// `harness.shutdownHarnesses()`: every CLI process ends.
@@ -627,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_box_is_refused_until_the_shell_is_unpacked_then_names_its_files() {
+    fn the_cli_box_is_refused_until_the_shell_is_unpacked_then_names_its_files() {
         let root = std::env::temp_dir().join(format!("mcbench-codex-box-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let agent = root.join("agent");
@@ -636,7 +832,7 @@ mod tests {
         // SAFETY: no other test of this crate reads or sets this variable.
         unsafe { std::env::set_var(SANDBOX_AGENT_VAR, &agent) };
         let slot = RootfsSlot::default();
-        let source = codex_box(root.clone(), Arc::clone(&slot));
+        let source = cli_box(root.clone(), Arc::clone(&slot), "Codex CLI");
         let not_yet =
             "The Codex CLI runs in the model's shell on Linux, which setup has not prepared yet";
         assert_eq!(source().unwrap_err(), not_yet);
@@ -652,6 +848,322 @@ mod tests {
         assert_eq!(files.rootfs, root.join(".rootfs-ab12").join("rootfs"));
         assert_eq!(files.image_env, ["PATH=/usr/bin", "LANG=C.UTF-8"]);
         assert_eq!(files.relay, agent);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A sandbox that is being made: its `prepare` (the VM's agent
+    /// answering) waits until `booted` is true.
+    #[cfg(unix)]
+    struct Booting(watch::Receiver<bool>);
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Sandbox for Booting {
+        async fn prepare(&self) -> Result<(), mcbench_sandbox::SandboxError> {
+            let mut booted = self.0.clone();
+            booted
+                .wait_for(|b| *b)
+                .await
+                .expect("the test holds the sender");
+            Ok(())
+        }
+        async fn exec(
+            &self,
+            _: &mcbench_sandbox::Workspace,
+            _: &mcbench_sandbox::BashCommand,
+            _: &tokio_util::sync::CancellationToken,
+        ) -> Result<mcbench_sandbox::BashRun, mcbench_sandbox::SandboxError> {
+            unreachable!("agy's box only waits for the sandbox")
+        }
+        async fn view_image(
+            &self,
+            _: &mcbench_sandbox::Workspace,
+            _: &str,
+        ) -> Result<Vec<u8>, mcbench_sandbox::SandboxError> {
+            unreachable!("agy's box only waits for the sandbox")
+        }
+        async fn remove_work_files(
+            &self,
+            _: &mcbench_sandbox::Workspace,
+            _: &[String],
+        ) -> Result<(), mcbench_sandbox::SandboxError> {
+            unreachable!("agy's box only waits for the sandbox")
+        }
+        async fn reset(&self, _: &str) {
+            unreachable!("agy's box only waits for the sandbox")
+        }
+        async fn destroy(
+            &self,
+            _: &mcbench_sandbox::Workspace,
+        ) -> Result<(), mcbench_sandbox::SandboxError> {
+            unreachable!("agy's box only waits for the sandbox")
+        }
+        async fn shutdown(&self) {
+            unreachable!("agy's box only waits for the sandbox")
+        }
+        fn network_access(&self) -> bool {
+            unreachable!("agy's box only waits for the sandbox")
+        }
+        fn disable_network(&self) {
+            unreachable!("agy's box only waits for the sandbox")
+        }
+    }
+
+    /// The VM's socket in these tests.
+    #[cfg(unix)]
+    fn test_gateway() -> Option<PathBuf> {
+        Some(PathBuf::from("/vm/gateway.sock"))
+    }
+
+    /// The Antigravity CLI's VM route of a data folder under `root`: its
+    /// sign-ins, its configuration, the shell's slot and sandbox, and the
+    /// file where the stand-in for the VM's stream program writes its
+    /// arguments. The stand-in signs in as agy does (the profile's mark)
+    /// and ends well.
+    #[cfg(unix)]
+    struct AgyVm {
+        sign_ins: mcbench_providers::login::SignIns,
+        config: AgyConfig,
+        slot: RootfsSlot,
+        sandbox: ShellSandbox,
+        args: PathBuf,
+    }
+
+    #[cfg(unix)]
+    fn agy_vm_route(root: &std::path::Path) -> AgyVm {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::remove_dir_all(root);
+        let (data, tools) = (root.join("data"), root.join("tools"));
+        let install = tools.join("agy-1.5.17");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join("antigravity"), "").unwrap();
+        let args = root.join("stream-args");
+        let stream = root.join("mcbench-lite");
+        std::fs::write(
+            &stream,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n: > '{}'\n",
+                args.display(),
+                data.join(antigravity::NAME)
+                    .join(antigravity::SIGNED_IN)
+                    .display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stream, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join("settings.json");
+        std::fs::write(&file, "{}").unwrap();
+        let settings = Arc::new(SettingsFile::open(file).unwrap());
+        let providers = Providers::new(
+            data.clone(),
+            settings,
+            tools.clone(),
+            stream.clone(),
+            RootfsSlot::default(),
+        );
+        let (slot, sandbox) = (RootfsSlot::default(), Arc::new(watch::channel(None).0));
+        let config = AgyConfig {
+            data_dir: data.clone(),
+            install,
+            launch: Some(antigravity::Launch::Vm(agy_vm(
+                &data,
+                &tools,
+                &stream,
+                Arc::clone(&slot),
+                Arc::clone(&sandbox),
+                test_gateway,
+            ))),
+        };
+        let mut logins = providers.logins();
+        logins.antigravity = config.clone();
+        AgyVm {
+            sign_ins: mcbench_providers::login::SignIns::new(Arc::new(logins)),
+            config,
+            slot,
+            sandbox,
+            args,
+        }
+    }
+
+    /// The sign-in's view once it has ended.
+    #[cfg(unix)]
+    async fn ended(
+        sign_ins: &mcbench_providers::login::SignIns,
+    ) -> mcbench_providers::login::SignInView {
+        for _ in 0..3000 {
+            let view = sign_ins.state(ProviderId::Antigravity).unwrap().unwrap();
+            if !matches!(
+                view.state,
+                mcbench_providers::login::State::Starting
+                    | mcbench_providers::login::State::Waiting
+            ) {
+                return view;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the sign-in did not end")
+    }
+
+    // On macOS a sign-in and a turn started while setup's shell step still
+    // fetches the files or boots the VM wait for the shell, as `bash` does,
+    // and go on once its sandbox is made and its agent answers: the sign-in
+    // runs the VM's stream of agy's box through the VM's socket, on the
+    // root filesystem the shell step named, and ends signed in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agy_sign_in_and_turn_started_while_the_vm_is_made_go_on_once_it_answers() {
+        let root = std::env::temp_dir().join(format!("mcbench-agy-vm-wait-{}", std::process::id()));
+        let route = agy_vm_route(&root);
+        let view = route.sign_ins.start(ProviderId::Antigravity, None).unwrap();
+        assert_eq!(view.state, mcbench_providers::login::State::Starting);
+        let Some(antigravity::Launch::Vm(vm)) = &route.config.launch else {
+            unreachable!("the VM's route")
+        };
+        // A turn's launch waits on the same readiness first.
+        let turn = tokio::spawn((vm.ready)());
+        let still = || async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let view = route
+                .sign_ins
+                .state(ProviderId::Antigravity)
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.state, mcbench_providers::login::State::Starting);
+            assert!(!turn.is_finished());
+            assert!(!route.args.exists());
+        };
+        // The files are fetched: no sandbox yet.
+        still().await;
+        // The sandbox is made and its VM boots.
+        *route.slot.lock().unwrap() = ShellRootfs::File(root.join("r.tar.zst"), "ab12".into());
+        let (booted, booting) = watch::channel(false);
+        route.sandbox.send_replace(Some(Arc::new(Booting(booting))));
+        still().await;
+        // The VM's agent answers.
+        booted.send_replace(true);
+        let view = ended(&route.sign_ins).await;
+        assert_eq!(
+            view.state,
+            mcbench_providers::login::State::Done,
+            "{view:?}"
+        );
+        let args = std::fs::read_to_string(&route.args).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(
+            args[..5],
+            [
+                "sandbox-agent",
+                "vm-stream",
+                "/vm/gateway.sock",
+                "agy",
+                "box"
+            ]
+        );
+        assert!(
+            args.contains(&"/var/mcbench/.rootfs-ab12/rootfs"),
+            "{args:?}"
+        );
+        assert_eq!(
+            turn.await.unwrap().unwrap(),
+            (
+                PathBuf::from("/vm/gateway.sock"),
+                "/var/mcbench/.rootfs-ab12/rootfs".to_owned()
+            )
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // With no shell files (a build without the model's shell) an agy
+    // sign-in started while setup runs fails, once the shell step has
+    // found none, with the sentence a model's `bash` reads then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_no_shell_files_an_agy_sign_in_fails_with_the_shells_own_sentence() {
+        let root = std::env::temp_dir().join(format!("mcbench-agy-vm-none-{}", std::process::id()));
+        let route = agy_vm_route(&root);
+        let view = route.sign_ins.start(ProviderId::Antigravity, None).unwrap();
+        assert_eq!(view.state, mcbench_providers::login::State::Starting);
+        let folder = root.join("data/sandbox");
+        let sandbox = Arc::new(crate::shell::PlatformSandbox::new(
+            folder.clone(),
+            &root.join("mcbench-lite"),
+            Arc::new(mcbench_sandbox::testing::TestBudget::new(folder, 1 << 30)),
+        ));
+        route
+            .sandbox
+            .send_replace(Some(Arc::clone(&sandbox) as Arc<dyn Sandbox>));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            route
+                .sign_ins
+                .state(ProviderId::Antigravity)
+                .unwrap()
+                .unwrap()
+                .state,
+            mcbench_providers::login::State::Starting
+        );
+        let none = || {
+            Err(mcbench_setup::StepError::Unavailable(
+                mcbench_setup::shell::NOT_INCLUDED.into(),
+            ))
+        };
+        crate::shell::write_rootfs(&route.slot, &none());
+        assert!(sandbox.make(none()).is_err());
+        let view = ended(&route.sign_ins).await;
+        assert_eq!(view.state, mcbench_providers::login::State::Failed);
+        let bash_reads = if cfg!(target_os = "macos") {
+            format!(
+                "{}: {}",
+                mcbench_sandbox::macos::VM_UNAVAILABLE,
+                mcbench_setup::shell::NOT_INCLUDED
+            )
+        } else {
+            mcbench_setup::shell::NOT_INCLUDED.to_owned()
+        };
+        assert_eq!(view.error.as_deref(), Some(bash_reads.as_str()));
+        assert!(!route.args.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // An Antigravity turn and its models go to the harness, not to the API
+    // factory, which refuses every harness: unsigned it answers the sign-in
+    // sentence, signed in and installed it is the harness itself. Linux only:
+    // its pin and its box are Linux's until the macOS and WSL routes land.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_antigravity_cli_is_its_harness_once_signed_in() {
+        let root = std::env::temp_dir().join(format!("mcbench-agy-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        let tools = root.join("tools");
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join("settings.json");
+        std::fs::write(&file, r#"{"providers":{"antigravity":{"enabled":true}}}"#).unwrap();
+        let settings = Arc::new(SettingsFile::open(file).unwrap());
+        let providers = Providers::new(
+            data.clone(),
+            settings,
+            tools.clone(),
+            root.join("mcbench-lite"),
+            RootfsSlot::default(),
+        );
+        let refused = match providers.provider("antigravity") {
+            Err(message) => message,
+            Ok(_) => panic!("an Antigravity CLI that is not signed in was given a provider"),
+        };
+        assert_eq!(
+            refused,
+            "Antigravity CLI is not signed in: sign in to it in Settings"
+        );
+        let profile = providers.antigravity_config().profile();
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join(antigravity::SIGNED_IN), "").unwrap();
+        let (_, program) = Providers::pin("agy").installed(&tools, &install::platform());
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "").unwrap();
+        let provider = providers.provider("antigravity").unwrap();
+        assert_eq!(provider.id(), ProviderId::Antigravity);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

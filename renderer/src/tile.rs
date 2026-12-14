@@ -86,7 +86,31 @@ impl Tile {
     // ArrayTileModel.transform with a 4x4 matrix: each sum left to right,
     // no fused multiply-add.
     pub fn transform(&mut self, start: usize, m: &[f32; 12]) {
-        for p in self.position[start * 9..self.size * 9].chunks_exact_mut(3) {
+        if start == self.size {
+            return;
+        }
+        let slice = &mut self.position[start * 9..self.size * 9];
+        if m[1] == 0.0 && m[2] == 0.0 && m[4] == 0.0 && m[6] == 0.0 && m[8] == 0.0 && m[9] == 0.0 {
+            let (sx, tx, sy, ty, sz, tz) = (m[0], m[3], m[5], m[7], m[10], m[11]);
+            if sx == 1.0 && sy == 1.0 && sz == 1.0 && tx == 0.0 && ty == 0.0 && tz == 0.0 {
+                return;
+            }
+            if tx == 0.0 && ty == 0.0 && tz == 0.0 {
+                for p in slice.chunks_exact_mut(3) {
+                    p[0] *= sx;
+                    p[1] *= sy;
+                    p[2] *= sz;
+                }
+            } else {
+                for p in slice.chunks_exact_mut(3) {
+                    p[0] = sx * p[0] + tx;
+                    p[1] = sy * p[1] + ty;
+                    p[2] = sz * p[2] + tz;
+                }
+            }
+            return;
+        }
+        for p in slice.chunks_exact_mut(3) {
             let (x, y, z) = (p[0], p[1], p[2]);
             p[0] = m[0] * x + m[1] * y + m[2] * z + m[3];
             p[1] = m[4] * x + m[5] * y + m[6] * z + m[7];

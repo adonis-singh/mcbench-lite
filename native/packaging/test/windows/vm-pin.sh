@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vm-pin.sh <tree> <data bundle> <update key file> <linux files folder> <private folder> <out folder> [<pinned program>]
 #
-# On adipc: records the engine's pinned profile for x86_64-pc-windows-msvc in
+# On linux-host: records the engine's pinned profile for x86_64-pc-windows-msvc in
 # the Windows VM's hold slot (pgo.md, Recording the engine's profile), then
 # times what the profile is worth on Windows, as bench:
 #

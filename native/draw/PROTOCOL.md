@@ -206,10 +206,11 @@ Needs no `hello`.
 ## What is kept
 
 `hello` takes an optional `memoryLimit`: the bytes of memory the helper's
-process may hold between requests. The default is 1,073,741,824 (1 GiB) on
-a hardware adapter and 805,306,368 (768 MiB) on a software one, whose
-"GPU" memory is the process's own. The helper keeps at most 4 worlds and 6
-scenes on a hardware adapter, 2 and 3 on a software one. `hello`'s
+process may hold between requests. The default is 25% of host physical RAM,
+clamped to [1 GiB, 4 GiB] on a hardware adapter and [768 MiB, 2 GiB] on a
+software one, whose "GPU" memory is the process's own (falling back to the
+lower bound when host RAM cannot be read). The helper keeps at most 4 worlds
+and 6 scenes on a hardware adapter, 2 and 3 on a software one. `hello`'s
 `limits` give `worldsKept`, `scenesKept` and `memoryLimit`.
 
 What the bound counts (src/store.rs, `Store::counted`): the bytes of what
@@ -258,9 +259,9 @@ entities, small) are bounded by their count. It does so before it
 allocates: as a `world` request's scene grows (after each buffer of its
 quads, counting the scene so far), and when a `shots` request starts,
 counting the picture targets the shots will make; and after every reply
-(counts only: 0.1 to 3 µs on adipc). Freed memory is given back once no
+(counts only: 0.1 to 3 µs on linux-host). Freed memory is given back once no
 request waits: no reply waits for memory to be given back, and no request
-for the giving back after the one before (16 to 80 µs on adipc, a
+for the giving back after the one before (16 to 80 µs on linux-host, a
 malloc_trim of about 10 ms where the process is over the limit). A `world` request's own scene
 is kept for the shots that follow even when it alone passes the limit.
 

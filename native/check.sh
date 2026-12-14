@@ -5,15 +5,15 @@
 #                                     cargo doc (warnings are errors) for the workspace in native/,
 #                                     and fmt, clippy and test of the build child's own workspace
 #                                     (native/build-child, built first), with the pinned toolchain, here
-#   native/check.sh --jobs N --remote adipc --slice mcbench-build-<session>.slice
-#                                    the same here and on adipc, and both results printed
+#   native/check.sh --jobs N --remote linux-host --slice mcbench-build-<session>.slice
+#                                    the same here and on linux-host, and both results printed
 #   native/check.sh --windows --slice mcbench-build-<session>.slice
 #                                     also cargo clippy -D warnings and cargo test for
-#                                     x86_64-pc-windows-msvc in the Windows 11 VM on adipc,
+#                                     x86_64-pc-windows-msvc in the Windows 11 VM on linux-host,
 #                                     with real MSVC, and the WSL tests (see "The Windows
 #                                     check" and "The WSL tests" below)
 #   native/check.sh --windows-only --slice mcbench-build-<session>.slice
-#                                     the Windows half alone, from the Mac or adipc: the tree as git
+#                                     the Windows half alone, from the Mac or linux-host: the tree as git
 #                                     lists it goes to the VM's check slot, and nothing runs here
 #                                     (no local half, so the Mac's turn is never taken)
 #   native/check.sh --node            also npm test in this checkout (the Node app keeps passing)
@@ -21,8 +21,8 @@
 #                                     VM tests" below)
 #
 # The flags combine. It exits non-zero when any check fails on any machine.
-# With --remote adipc --windows the Windows part runs once, after both
-# machines' checks, so the VM's build never runs beside adipc's.
+# With --remote linux-host --windows the Windows part runs once, after both
+# machines' checks, so the VM's build never runs beside linux-host's.
 #
 # Where it builds. Nothing goes inside the repository, and nothing into
 # ~/.mcbench-lite/tools (the app's live tools folder): the script refuses both.
@@ -40,11 +40,11 @@
 # be read. It cannot be set from outside: the script deletes it, and a folder
 # named by a variable could be anyone's.
 #   --jobs N                  required, 1 to 8: CARGO_BUILD_JOBS and RUST_TEST_THREADS,
-#                              on every machine (adipc's pool allows at most -j 8 for
+#                              on every machine (linux-host's pool allows at most -j 8 for
 #                              one build; native/README.md).
 #   --slice NAME               required with --remote, --windows and --windows-only (the
-#                              WSL tests' Linux files are built on adipc): the caller's session's slice on
-#                              adipc, mcbench-build-<session>.slice (mcbench-build-s2.slice
+#                              WSL tests' Linux files are built on linux-host): the caller's session's slice on
+#                              linux-host, mcbench-build-<session>.slice (mcbench-build-s2.slice
 #                              and so on). It is a child of mcbench-build.slice, whose
 #                              MemoryHigh and MemoryMax bound every session's builds and
 #                              tests together, inside mcbench.slice, whose CPUQuota bounds
@@ -59,28 +59,28 @@
 # against the sha256 server/tools.js pins) the first time, and the pinned
 # toolchain into RUSTUP_HOME; later runs reuse both.
 #
-# On adipc everything is under ~/mcbench-native-scratch: the tree is brought
+# On linux-host everything is under ~/mcbench-scratch: the tree is brought
 # by content (see "Why the trees are synced by content") to check-<branch>/tree
 # (git's tracked and untracked-but-not-ignored files of native/, core/,
 # renderer/, server/ and README.md), built into check-<branch>/target, with the
 # toolchain and registry shared by every branch in check-toolchain/. Remove a
-# branch's folder with rm -rf ~/mcbench-native-scratch/check-<branch> when it
-# is merged. adipc's kiosk session is not touched; the remote run is a
+# branch's folder with rm -rf ~/mcbench-scratch/check-<branch> when it
+# is merged. linux-host's kiosk session is not touched; the remote run is a
 # transient systemd user scope in the caller's --slice, under mcbench-build.slice.
 #
 # The Windows check. The workspace has C code (the bundled SQLite of
 # rusqlite, ring, V8's prebuilt static library), so it is built where MSVC
-# is: the Windows 11 VM on adipc (native/spikes/winvm on the spikes branch,
-# installed in ~/mcbench-native-scratch/winvm). From the machine it is
-# started on (the Mac or adipc, a git checkout) the tree (the files of
+# is: the Windows 11 VM on linux-host (native/spikes/winvm on the spikes branch,
+# installed in ~/mcbench-scratch/winvm). From the machine it is
+# started on (the Mac or linux-host, a git checkout) the tree (the files of
 # native/, core/, renderer/, server/ and README.md as git lists them) goes by rsync to
-# adipc:~/mcbench-native-scratch/check-<branch>/windows-tree, and
+# linux-host:~/mcbench-scratch/check-<branch>/windows-tree, and
 # native/check.sh --windows-vm runs there from that copy. It
 #   runs in the VM's check slot (WINVM_SLOT=check: check.sh uses the check
 #   slot; everything else takes the hold slot; each slot has its own LOCK;
 #   the slots' table is in native/tools/winvm/env.sh) and takes that slot's
-#   LOCK (~/mcbench-native-scratch/winvm/LOCK-check; one user at a time) with
-#   ~/mcbench-native-scratch/winvm/scripts/lock.sh, which every use of the
+#   LOCK (~/mcbench-scratch/winvm/LOCK-check; one user at a time) with
+#   ~/mcbench-scratch/winvm/scripts/lock.sh, which every use of the
 #   VM goes through, waiting up to an hour with a line each time
 #   the holder changes, then fails quoting the holder's line and saying how
 #   to clear a stale LOCK, and exports WINVM_LOCK_LINE, without which the
@@ -88,7 +88,7 @@
 #   env.sh, start.sh, stop.sh, reset.sh and snapshot.sh must be the
 #   repository's native/tools/winvm/ copies, or the check fails saying so;
 #   makes a fresh overlay of the base win11-tools for this run alone
-#   (~/mcbench-native-scratch/check-windows/run: disk, OVMF vars, TPM
+#   (~/mcbench-scratch/check-windows/run: disk, OVMF vars, TPM
 #   state; the base is never written) and starts the VM on it, headless,
 #   with the check's cache disk as a second drive;
 #   brings the tree kept on the cache disk (mcbcache's \tree) to the run's
@@ -102,18 +102,18 @@
 #   stops the VM, deletes the run's overlay and the tree's .tar and .ps1 and
 #   releases the LOCK on every exit, failed or interrupted (one trap).
 # What is kept between runs, and why: the cache disk
-# ~/mcbench-native-scratch/check-windows/cache.qcow2 (a sparse 40 GiB qcow2,
+# ~/mcbench-scratch/check-windows/cache.qcow2 (a sparse 40 GiB qcow2,
 # an NTFS volume labelled mcbcache, made and formatted when missing), shared
 # by every session's checks as check-toolchain is, holds only cargo's
 # registry (CARGO_HOME) and the target folder, which keeps V8's downloaded
 # static library (about 200 MB) and the built dependencies: with it a run is
-# incremental, as the target folder is kept on the Mac and on adipc; without
+# incremental, as the target folder is kept on the Mac and on linux-host; without
 # it every run downloads and builds all again. Deleting it is always safe.
 # Windows itself starts clean every run. It is bounded: when a run starts
-# and the disk takes more than MCBENCH_WINDOWS_CACHE_MAX_GB on adipc
+# and the disk takes more than MCBENCH_WINDOWS_CACHE_MAX_GB on linux-host
 # (qemu-img's "disk size"; default 20, decimals allowed), the run deletes it
 # and says so, and that run is cold.
-# Measured on adipc at bb59785b with 4 cores: a cold cache 1,064 s and 13 GB
+# Measured on linux-host at bb59785b with 4 cores: a cold cache 1,064 s and 13 GB
 # on disk afterwards (sparse, so it takes only what was written); a warm one
 # 510 s after edits to two crates. A tree with the interface's GPUI adds
 # about 800 crates to a cold build. Nothing bounds the build's own time:
@@ -130,11 +130,11 @@
 # windows.rs), so the guest needs WSL and three Linux files. The check slot's
 # overlay is made of win11-tools-wsl (win11-tools with WSL installed once and
 # Windows restarted, a qcow2 beside it whose backing file is win11-tools;
-# neither is ever written). Before the LOCK is taken, adipc makes them
+# neither is ever written). Before the LOCK is taken, linux-host makes them
 # (check.sh --wsl-assets, in a scope of the caller's --slice, from
-# check-<branch>/tree brought by content as the adipc half's, with the
+# check-<branch>/tree brought by content as the linux-host half's, with the
 # scratch's toolchain and the branch's target check-<branch>/target), into
-# ~/mcbench-native-scratch/check-<branch>/wsl-assets/run: the x86_64 guest
+# ~/mcbench-scratch/check-<branch>/wsl-assets/run: the x86_64 guest
 # base (crates/sandbox/guest/build.sh, its packages kept in wsl-assets/guest),
 # the Linux x86_64 build child (native/build-child, into
 # <target>-build-child) and the Linux build of mcbench-build's child test
@@ -157,7 +157,7 @@
 # with that build's, so a tree copied with its own (older) times over a
 # target that another branch or a later commit built would be compiled
 # against that other build's crates. Both kept targets are therefore fed by
-# content, never by times: on adipc (--remote) the run's files go to
+# content, never by times: on linux-host (--remote) the run's files go to
 # check-<branch>/stage and `rsync -rlp --checksum --delete` without -t
 # brings check-<branch>/tree to it; in the Windows guest the run's tar is
 # unpacked to the cache disk's \stage and, for every file of the tar's own
@@ -172,14 +172,20 @@
 # so) also runs the integration tests of the bash sandbox against the app's
 # Linux VM (crates/sandbox/src/lib.rs): cargo test -p mcbench-sandbox --test
 # macos_vm --test linux_box --test network --test native_diff -- --ignored
-# --test-threads 1, with crates/sandbox/macos/run-signed.sh as cargo's runner
-# (it signs the test binary ad hoc with the virtualization entitlement, which
-# shows nothing and asks nothing; the VM has no display device). It needs
+# --test-threads 1, then the Antigravity CLI's box in that VM
+# (crates/providers/tests/unix/agy_vm_tests.rs): cargo test -p
+# mcbench-providers --test cli -- --ignored, with
+# crates/sandbox/macos/run-signed.sh as cargo's runner (it signs the test
+# binary ad hoc with the virtualization entitlement, which shows nothing and
+# asks nothing; the VM has no display device). It needs
 #   MCBENCH_SANDBOX_GUEST, MCBENCH_SANDBOX_GUEST_SHA256
 #                              the guest base's tar.zst (crates/sandbox/guest/build.sh)
 #                              and its sha256
 #   MCBENCH_SANDBOX_ROOTFS, MCBENCH_SANDBOX_ROOTFS_SHA256
 #                              the aarch64 root filesystem's tar.zst and its sha256
+#   MCBENCH_AGY_PACKAGE        the pinned Antigravity CLI for Linux arm64
+#                              (cli_linux_arm64.tar.gz; its tests install it
+#                              through its pin, which checks its sha512 and sha256)
 # and fails at once naming the one that is not set. It sets
 # MCBENCH_SANDBOX_NETWORK=1 (the network test reaches the internet) and
 # MCBENCH_SANDBOX_SCRATCH, default $MCBENCH_NATIVE_CHECK_HOME/sandbox-vm, kept
@@ -234,9 +240,9 @@ if [ "$MACOS_VM" = 1 ]; then
     echo "native/check.sh: --macos-vm runs the bash sandbox's tests against the macOS VM and so only on a Mac; this machine runs $(uname -s)" >&2
     exit 2
   fi
-  for var in MCBENCH_SANDBOX_GUEST MCBENCH_SANDBOX_GUEST_SHA256 MCBENCH_SANDBOX_ROOTFS MCBENCH_SANDBOX_ROOTFS_SHA256; do
+  for var in MCBENCH_SANDBOX_GUEST MCBENCH_SANDBOX_GUEST_SHA256 MCBENCH_SANDBOX_ROOTFS MCBENCH_SANDBOX_ROOTFS_SHA256 MCBENCH_AGY_PACKAGE; do
     if [ -z "${!var:-}" ]; then
-      echo "native/check.sh: --macos-vm needs $var (the guest base's tar.zst and the aarch64 root filesystem's, each with its sha256; see \"The macOS VM tests\" in this script's header)" >&2
+      echo "native/check.sh: --macos-vm needs $var (the guest base's tar.zst and the aarch64 root filesystem's, each with its sha256, and the Linux arm64 Antigravity CLI package; see \"The macOS VM tests\" in this script's header)" >&2
       exit 2
     fi
   done
@@ -245,6 +251,7 @@ fi
 CHANNEL="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$HERE/rust-toolchain.toml")"
 [ -n "$CHANNEL" ] || { echo "native/check.sh: no channel in native/rust-toolchain.toml" >&2; exit 2; }
 BRANCH="${MCBENCH_NATIVE_CHECK_BRANCH:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD | tr '/' '-')}"
+[[ $BRANCH =~ ^[A-Za-z0-9._-]+$ ]] || { echo "native/check.sh: invalid branch name for remote paths: $BRANCH" >&2; exit 2; }
 
 CHECK_HOME="${MCBENCH_NATIVE_CHECK_HOME:-$HOME/.cache/mcbench-native-check}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$CHECK_HOME/rustup}"
@@ -260,7 +267,7 @@ fi
 case "$JOBS" in
   [1-8]) ;;
   "") echo "native/check.sh: --jobs N is required, 1 to 8 (native/README.md)" >&2; exit 2 ;;
-  *) echo "native/check.sh: --jobs $JOBS is outside 1 to 8 (adipc's pool allows at most -j 8 for one build)" >&2; exit 2 ;;
+  *) echo "native/check.sh: --jobs $JOBS is outside 1 to 8 (linux-host's pool allows at most -j 8 for one build)" >&2; exit 2 ;;
 esac
 LOCAL_JOBS="$JOBS"
 # The Mac half (native/README.md, the Mac rule): one at a time across every
@@ -306,9 +313,14 @@ if [ "$(uname -s)" = Darwin ] && [ "$WINDOWS_ONLY" = 0 ]; then
   batt="$(pmset -g batt)"
   # No pipe that stops reading early (head, grep -q, awk exit): with
   # pipefail its writer's SIGPIPE would end the script.
-  [[ $batt =~ ([0-9]+)% ]] || { echo "native/check.sh: pmset -g batt gave no battery percentage: $batt" >&2; exit 2; }
-  percent="${BASH_REMATCH[1]}"
-  case "$batt" in *"'AC Power'"*) mains=1 ;; *) mains=0 ;; esac
+  if [[ $batt =~ ([0-9]+)% ]]; then
+    percent="${BASH_REMATCH[1]}"
+    case "$batt" in *"'AC Power'"*) mains=1 ;; *) mains=0 ;; esac
+  else
+    # Desktop Mac with no internal battery: always on mains power.
+    percent=100
+    mains=1
+  fi
   if [ "$mains" = 0 ] && [ "$percent" -lt 30 ]; then
     echo "native/check.sh: the Mac is on battery at $percent%: no builds on it under 30% until it is on mains (native/README.md)" >&2
     exit 2
@@ -369,14 +381,14 @@ if [ "$(uname -s)" = Darwin ] && [ "$WINDOWS_ONLY" = 0 ]; then
 fi
 export CARGO_BUILD_JOBS="$LOCAL_JOBS"
 # A check needs neither incremental compilation nor full debug information,
-# and with cargo's defaults one cold target folder takes about 54 GB on adipc
+# and with cargo's defaults one cold target folder takes about 54 GB on linux-host
 # (16 GB without); line tables keep file and line in a failing test's backtrace.
 export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_DEV_DEBUG=line-tables-only
 export RUST_TEST_THREADS="$LOCAL_JOBS"
 
 # The Windows VM's host, and how long --windows waits for its LOCK.
-WINVM_HOST=adipc
+WINVM_HOST="${MCBENCH_WINVM_HOST:-linux-host}"
 WINVM_LOCK_WAIT=3600
 
 # The build child's workspace (native/build-child: its own [workspace] and
@@ -451,7 +463,7 @@ toolchain() {
   fi
 }
 
-# --windows-vm: run on adipc from the copied tree ($ROOT); see "The Windows
+# --windows-vm: run on linux-host from the copied tree ($ROOT); see "The Windows
 # check" above. Exits with the result.
 # The cache disk's bound (see "The Windows check" above): before a run, a
 # cache disk $CACHE that takes more than MCBENCH_WINDOWS_CACHE_MAX_GB
@@ -479,16 +491,55 @@ codex_package() {
   mv "$CODEX_PACKAGE.part" "$CODEX_PACKAGE"
 }
 
+# The pinned Linux x86_64 Claude Code program (mcbench-providers' install.rs
+# pins it, 2.1.311), fetched once into
+# $CHECK_HOME/claude-code-2.1.311-linux-x64/claude, execute-only, its sha256
+# checked again at every run before it is started.
+claude_program() {
+  local sha=86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada
+  CLAUDE_PROGRAM="$CHECK_HOME/claude-code-2.1.311-linux-x64/claude"
+  if [ ! -f "$CLAUDE_PROGRAM" ]; then
+    mkdir -p "$(dirname "$CLAUDE_PROGRAM")"
+    curl -fsSL -o "$CLAUDE_PROGRAM.part" https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.311/linux-x64/claude || return 1
+    chmod 0555 "$CLAUDE_PROGRAM.part"
+    mv "$CLAUDE_PROGRAM.part" "$CLAUDE_PROGRAM"
+  fi
+  [ "$(sha256_of "$CLAUDE_PROGRAM")" = "$sha" ] || { echo "native/check.sh: $CLAUDE_PROGRAM's sha256 is not the pinned $sha (crates/providers/src/harness/install.rs pins it)" >&2; return 1; }
+}
+
+# The guard on the pinned Claude Code, against a fake Anthropic API on the
+# loopback (crates/providers/tests/unix/extras_tests.rs,
+# the_pinned_claude_code_sends_a_guarded_slash_to_the_model_as_text), one of
+# the cli tests' --ignored ones; this step sets MCBENCH_CLAUDE_PROGRAM.
+pinned_claude_tests() {
+  claude_program || return 1
+  MCBENCH_CLAUDE_PROGRAM="$CLAUDE_PROGRAM" cargo test -p mcbench-providers --test cli --locked -- --ignored the_pinned_claude_code
+}
+
+# The pinned Linux x86_64 Antigravity CLI package (mcbench-providers'
+# install.rs pins it with Google's sha512 and its sha256; its tests install
+# it through the pin, which checks both again), fetched once into
+# $CHECK_HOME/agy-package.
+agy_package() {
+  local sha=6304b4f592ae97e59231cfb1b365ee29c155750c9a881f0cc8efe5f5281077cf
+  AGY_PACKAGE="$CHECK_HOME/agy-package/cli_linux_x64-1.5.17.tar.gz"
+  [ -f "$AGY_PACKAGE" ] && return 0
+  mkdir -p "$CHECK_HOME/agy-package"
+  curl -fsSL -o "$AGY_PACKAGE.part" https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.17-4823843970351104/linux-x64/cli_linux_x64.tar.gz || return 1
+  [ "$(sha256_of "$AGY_PACKAGE.part")" = "$sha" ] || { echo "native/check.sh: the Antigravity CLI package's sha256 is not the pinned $sha (crates/providers/src/harness/install.rs pins it)" >&2; return 1; }
+  mv "$AGY_PACKAGE.part" "$AGY_PACKAGE"
+}
+
 # --wsl-assets: the Linux files of the guest's WSL tests (see "The WSL tests"
-# above), made on adipc from check-<branch>/tree (brought by content, as the
-# adipc half's tree) in a scope of the caller's slice, into
+# above), made on linux-host from check-<branch>/tree (brought by content, as the
+# linux-host half's tree) in a scope of the caller's slice, into
 # check-<branch>/wsl-assets/run: the guest base, the root filesystem installed
 # once in check-windows/assets, the build child and the escape probe. A Linux
 # program is refused when it needs a glibc symbol version that the libc.so.6
 # of the guest base just built does not define. Exits with the result.
 if [ "$WSL_ASSETS" = 1 ]; then
-  installed="$HOME/mcbench-native-scratch/check-windows/assets"
-  assets="$HOME/mcbench-native-scratch/check-$BRANCH/wsl-assets"
+  installed="$HOME/mcbench-scratch/check-windows/assets"
+  assets="$HOME/mcbench-scratch/check-$BRANCH/wsl-assets"
   out="$assets/run"
   rootfs="$installed/mcbench-sandbox-rootfs-amd64.tar.zst"
   if [ ! -f "$rootfs" ] || [ ! -f "$installed/mcbench-sandbox-rootfs-amd64.sha256" ]; then
@@ -549,12 +600,12 @@ if [ "$WINDOWS_VM" = 1 ]; then
   # about 33 s (the main session's ruling, 2026-11-18; env.sh's default is
   # foundations' to change). A run's timings are not compared with runs at 12.
   export WINVM_CPUS="${WINVM_CPUS:-4}"
-  WINVM="$HOME/mcbench-native-scratch/winvm"
+  WINVM="$HOME/mcbench-scratch/winvm"
   LOCKSH="$WINVM/scripts/lock.sh"
-  OVERLAY="$HOME/mcbench-native-scratch/check-windows/run"
-  CACHE="$HOME/mcbench-native-scratch/check-windows/cache.qcow2"
+  OVERLAY="$HOME/mcbench-scratch/check-windows/run"
+  CACHE="$HOME/mcbench-scratch/check-windows/cache.qcow2"
   # The WSL tests' Linux files, made by --wsl-assets before this run.
-  WASSETS="$HOME/mcbench-native-scratch/check-$BRANCH/wsl-assets/run"
+  WASSETS="$HOME/mcbench-scratch/check-$BRANCH/wsl-assets/run"
   WTREE="$ROOT"
   if [ ! -f "$WASSETS/mcbench-build-child" ]; then
     echo "check: FAILED  windows: $WASSETS has no WSL files; native/check.sh --windows makes them (--wsl-assets) before it starts this run" >&2
@@ -570,7 +621,7 @@ if [ "$WINDOWS_VM" = 1 ]; then
     local script
     for script in "$@"; do
       if ! cmp -s "$HERE/tools/winvm/$script" "$WINVM/scripts/$script"; then
-        echo "check: FAILED  windows: $WINVM/scripts/$script is missing or differs from this tree's native/tools/winvm/$script; every use of the Windows VM goes through the repository's scripts, so install it there (cp native/tools/winvm/$script ~/mcbench-native-scratch/winvm/scripts/$script) while you hold the VM's LOCK" >&2
+        echo "check: FAILED  windows: $WINVM/scripts/$script is missing or differs from this tree's native/tools/winvm/$script; every use of the Windows VM goes through the repository's scripts, so install it there (cp native/tools/winvm/$script ~/mcbench-scratch/winvm/scripts/$script) while you hold the VM's LOCK" >&2
         exit 1
       fi
     done
@@ -672,7 +723,7 @@ $env:RUST_TEST_THREADS = $Jobs
 $env:CARGO_INCREMENTAL = '0'
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 $env:CARGO_PROFILE_TEST_DEBUG = '0'
-# The WSL tests' files (C:\mcb\assets, from adipc) and the test distro, whose
+# The WSL tests' files (C:\mcb\assets, from linux-host) and the test distro, whose
 # disk is in a folder of this run's Windows.
 function Set-Wsl {
   $a = 'C:\mcb\assets'
@@ -797,7 +848,7 @@ macos_vm_tests() (
   export MCBENCH_SANDBOX_SCRATCH="${MCBENCH_SANDBOX_SCRATCH:-$CHECK_HOME/sandbox-vm}"
   mkdir -p "$MCBENCH_SANDBOX_SCRATCH"
   cd "$HERE"
-  "$RUSTUP" run "$CHANNEL" cargo test -p mcbench-sandbox --locked --test macos_vm --test linux_box --test network --test native_diff -- --ignored --test-threads 1
+  "$RUSTUP" run "$CHANNEL" cargo test --locked "$@"
 )
 
 # The checks on this machine. Prints one line per check and returns non-zero
@@ -824,25 +875,32 @@ release_shipped_data() {
   MCBENCH_DATA_BUNDLE="$bundle" cargo check -p mcbench-lite --features shipped-data --locked
 }
 
-# Linux: what the Codex box tests need (crates/providers/tests/unix/box_tests.rs,
-# crates/sandbox/tests/codex_box.rs, install.rs's execute_only tests): the
-# static sandbox agent built for x86_64-unknown-linux-musl, the x86_64 root
-# filesystem installed once in check-windows/assets (as --wsl-assets takes
-# it) and the pinned Codex package, as the variables those tests read.
-codex_box_files() {
-  local installed="$HOME/mcbench-native-scratch/check-windows/assets"
+# Linux: what the CLI boxes' tests need (crates/providers/tests/unix/box_tests.rs
+# and agy_box_tests, crates/sandbox/tests/codex_box.rs, install.rs's
+# execute_only tests): the static sandbox agent built for
+# x86_64-unknown-linux-musl, the x86_64 root filesystem installed once in
+# check-windows/assets (as --wsl-assets takes it) and the pinned Codex and
+# Antigravity CLI packages, as the variables those tests read.
+cli_box_files() {
+  local installed="${MCBENCH_SANDBOX_ASSETS:-$HOME/mcbench-scratch/check-windows/assets}"
   if [ ! -f "$installed/mcbench-sandbox-rootfs-amd64.tar.zst" ] || [ ! -f "$installed/mcbench-sandbox-rootfs-amd64.sha256" ]; then
+    if [ -z "${MCBENCH_REQUIRE_SCRATCH_ASSETS:-}" ] && [ ! -d "$HOME/mcbench-scratch" ]; then
+      echo "check: skipping Codex box files (no $installed on this host; set MCBENCH_SANDBOX_ASSETS or MCBENCH_REQUIRE_SCRATCH_ASSETS=1)"
+      return 0
+    fi
     echo "check: the x86_64 root filesystem $installed/mcbench-sandbox-rootfs-amd64.tar.zst and its .sha256 are not there (native/README.md says how it is made there, once)" >&2
     return 1
   fi
   "$RUSTUP" target add --toolchain "$CHANNEL" x86_64-unknown-linux-musl >/dev/null
   cargo build -p mcbench-sandbox --bin mcbench-sandbox-agent --target x86_64-unknown-linux-musl --locked || return 1
   codex_package || return 1
+  agy_package || return 1
   export MCBENCH_SANDBOX_ROOTFS="$installed/mcbench-sandbox-rootfs-amd64.tar.zst"
   MCBENCH_SANDBOX_ROOTFS_SHA256="$(cut -d' ' -f1 "$installed/mcbench-sandbox-rootfs-amd64.sha256")"
   export MCBENCH_SANDBOX_ROOTFS_SHA256
   export MCBENCH_SANDBOX_AGENT_STATIC="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/mcbench-sandbox-agent"
   export MCBENCH_CODEX_PACKAGE="$CODEX_PACKAGE"
+  export MCBENCH_AGY_PACKAGE="$AGY_PACKAGE"
 }
 
 run_checks() {
@@ -859,13 +917,14 @@ run_checks() {
   draw_checks
   step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --workspace --all-targets --locked -- -D warnings
   if [ "$(uname -s)" = Linux ]; then
-    step "Linux: Codex's box's files (the static sandbox agent, the root filesystem, the pinned Codex)" codex_box_files
+    step "Linux: the CLI boxes' files (the static sandbox agent, the root filesystem, the pinned Codex and Antigravity CLI)" cli_box_files
   fi
   step "cargo test --workspace" cargo test --workspace --locked
   if [ "$(uname -s)" = Linux ]; then
     step "Linux: cargo test -p mcbench-sandbox --test codex_box -- --ignored" cargo test -p mcbench-sandbox --test codex_box --locked -- --ignored --test-threads 1
     step "Linux: cargo test -p mcbench-sandbox --test linux_box -- --ignored" cargo test -p mcbench-sandbox --test linux_box --locked -- --ignored
-    step "Linux: cargo test -p mcbench-providers --lib execute_only -- --ignored (the pinned Codex installed execute-only)" cargo test -p mcbench-providers --lib --locked execute_only -- --ignored
+    step "Linux: cargo test -p mcbench-providers --lib execute_only -- --ignored (the pinned Codex and Antigravity CLI installed execute-only)" cargo test -p mcbench-providers --lib --locked execute_only -- --ignored
+    step "Linux: cargo test -p mcbench-providers --test cli -- --ignored the_pinned_claude_code (the pinned Claude Code against a fake Anthropic API)" pinned_claude_tests
   fi
   # The crates' documentation is the description of their seams: it builds
   # without a warning (a broken link names a type that moved).
@@ -881,7 +940,8 @@ run_checks() {
     step "npm test" bash -c "cd '$SRC_ROOT' && npm test -- --test-concurrency=$LOCAL_JOBS"
   fi
   if [ "$MACOS_VM" = 1 ]; then
-    step "macOS VM: cargo test -p mcbench-sandbox --test macos_vm --test linux_box --test network --test native_diff -- --ignored" macos_vm_tests
+    step "macOS VM: cargo test -p mcbench-sandbox --test macos_vm --test linux_box --test network --test native_diff -- --ignored" macos_vm_tests -p mcbench-sandbox --test macos_vm --test linux_box --test network --test native_diff -- --ignored --test-threads 1
+    step "macOS VM: cargo test -p mcbench-providers --test cli -- --ignored (the Antigravity CLI's box in the VM)" macos_vm_tests -p mcbench-providers --test cli -- --ignored
   fi
   # core/ and renderer/ are hashed into the engine's and the mesher's
   # versions (server/engine.js sourcesHash, scripts/build-renderer.js): a
@@ -897,7 +957,7 @@ export ROOT
 
 # On the Mac, one tree builds into the shared target: the tree under check is
 # brought by content into $CHECK_HOME/mac-tree (the same files and the same
-# rsync as adipc's, under the Mac's turn), and the Mac half builds there. A
+# rsync as linux-host's, under the Mac's turn), and the Mac half builds there. A
 # file whose content changed always gets a new time and a file no longer in
 # the tree goes, so cargo never takes another tree's build as fresh (see "Why
 # the trees are synced by content" above), whichever session or branch ran
@@ -970,13 +1030,13 @@ HERE="$SRC_HERE"
 ROOT="$SRC_ROOT"
 export ROOT
 
-# adipc's kept tree check-<branch>/tree brought to this checkout by content.
+# linux-host's kept tree check-<branch>/tree brought to this checkout by content.
 # The run's files go to a staging folder; the kept tree is brought to it by
 # content and without times (no -t): identical files keep their old times,
 # changed and new ones get the current time, files no longer in the run's
 # tree go. See "Why the trees are synced by content" above. `on` runs a
-# command there; `dest` is how rsync names its home ("adipc:" or "$HOME/").
-base="mcbench-native-scratch/check-$BRANCH"
+# command there; `dest` is how rsync names its home ("linux-host:" or "$HOME/").
+base="mcbench-scratch/check-$BRANCH"
 sync_tree() {
   echo "check: copying the tree to ${dest}$base/tree"
   "${on[@]}" "rm -rf ~/$base/stage && mkdir -p ~/$base/stage ~/$base/tree"
@@ -999,9 +1059,9 @@ pool_ready() {
   fi
   echo "check: $WINVM_HOST runs in $SLICE under mcbench-build.slice (the builds' memory at most $memory bytes) in mcbench.slice (CPU quota $pool per second)"
 }
-# The environment of every run on adipc: its toolchain and the branch's target
-# in the scratch (the adipc half's, so the WSL files reuse its warm target).
-adipc_env="MCBENCH_NATIVE_CHECK_BRANCH=$BRANCH MCBENCH_NATIVE_CHECK_HOME=\$HOME/mcbench-native-scratch/check-toolchain CARGO_TARGET_DIR=\$HOME/$base/target"
+# The environment of every run on linux-host: its toolchain and the branch's target
+# in the scratch (the linux-host half's, so the WSL files reuse its warm target).
+remote_env="MCBENCH_NATIVE_CHECK_BRANCH=$BRANCH MCBENCH_NATIVE_CHECK_HOME=\$HOME/mcbench-scratch/check-toolchain CARGO_TARGET_DIR=\$HOME/$base/target"
 scope="systemd-run --user --scope --quiet --collect --slice=$SLICE"
 
 remote_result=0
@@ -1009,14 +1069,14 @@ if [ -n "$REMOTE" ]; then
   on=(ssh "$REMOTE"); dest="$REMOTE:"
   sync_tree
   pool_ready
-  "${on[@]}" "cd ~/$base/tree && $adipc_env $scope bash native/check.sh --jobs $JOBS" || remote_result=1
+  "${on[@]}" "cd ~/$base/tree && $remote_env $scope bash native/check.sh --jobs $JOBS" || remote_result=1
 fi
 
 windows_result=0
 if [ "$WINDOWS" = 1 ]; then
   wtree="$base/windows-tree"
-  # Started on adipc itself, the VM's host is this machine.
-  if [ -f "$HOME/mcbench-native-scratch/winvm/scripts/env.sh" ]; then
+  # Started on linux-host itself, the VM's host is this machine.
+  if [ -f "$HOME/mcbench-scratch/winvm/scripts/env.sh" ]; then
     on=(bash -c); dest="$HOME/"
   else
     on=(ssh "$WINVM_HOST"); dest="$WINVM_HOST:"
@@ -1025,7 +1085,7 @@ if [ "$WINDOWS" = 1 ]; then
   # brought by content (see "The WSL tests" above).
   [ -n "$REMOTE" ] || sync_tree
   pool_ready
-  if ! "${on[@]}" "cd ~/$base/tree && $adipc_env $scope bash native/check.sh --wsl-assets --jobs $JOBS"; then
+  if ! "${on[@]}" "cd ~/$base/tree && $remote_env $scope bash native/check.sh --wsl-assets --jobs $JOBS"; then
     echo "check: FAILED  windows: the WSL tests' Linux files" >&2
     windows_result=1
   else
@@ -1034,7 +1094,7 @@ if [ "$WINDOWS" = 1 ]; then
     "${on[@]}" "rm -rf ~/$wtree && mkdir -p ~/$wtree"
     (cd "$ROOT" && git ls-files -co --exclude-standard -- native core renderer server README.md) \
       | (cd "$ROOT" && rsync -a --files-from=- ./ "${dest}$wtree/")
-    "${on[@]}" "$adipc_env bash ~/$wtree/native/check.sh --windows-vm --jobs $JOBS" || windows_result=1
+    "${on[@]}" "$remote_env bash ~/$wtree/native/check.sh --windows-vm --jobs $JOBS" || windows_result=1
   fi
 fi
 

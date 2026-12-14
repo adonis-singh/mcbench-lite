@@ -6,7 +6,7 @@
 //! Share. Each is added by its milestone in [`actions()`], one line per
 //! control, beside the others.
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::Shell;
 use crate::state::place::{self, Mode, Place};

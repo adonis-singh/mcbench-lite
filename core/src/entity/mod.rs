@@ -841,9 +841,13 @@ pub fn tick_non_passenger(l: &mut Level, e: &mut Entity) {
 
 // The entity list (McbenchEngine.writeEntities).
 pub fn json(l: &Level) -> String {
+    let ids = l.entities.accessible.ids();
+    if ids.is_empty() {
+        return "[]".to_string();
+    }
     use crate::jfmt::{double_to_string as d, float_to_string as f};
     let mut out = String::from("[");
-    for (i, &id) in l.entities.accessible.ids().iter().enumerate() {
+    for (i, &id) in ids.iter().enumerate() {
         let e = &l.entities.all[&id];
         if i > 0 {
             out.push(',');

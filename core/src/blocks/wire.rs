@@ -6,9 +6,7 @@
 use super::{Behaviour, InputPlayer, NONE};
 use crate::dir::{Dir, Pos, ALL, HORIZONTAL};
 use crate::level::{refuse, Level, UPDATE_ALL, UPDATE_CLIENTS};
-use crate::property;
 use crate::registry::{BlockId, State, Support};
-use std::sync::OnceLock;
 
 pub const BEHAVIOUR: Behaviour = Behaviour {
     update_shape: Some(update_shape),
@@ -29,74 +27,73 @@ const SIDE: u16 = 1;
 const NO_SIDE: u16 = 2;
 
 // RedStoneWireBlock.PROPERTY_BY_DIRECTION.
+#[inline(always)]
 fn side_property(l: &Level, dir: Dir) -> u16 {
-    match dir {
-        Dir::North => property!(l, "north", ["up", "side", "none"]),
-        Dir::East => property!(l, "east", ["up", "side", "none"]),
-        Dir::South => property!(l, "south", ["up", "side", "none"]),
-        Dir::West => property!(l, "west", ["up", "side", "none"]),
-        _ => panic!("{dir:?} has no wire side"),
-    }
+    l.blocks.wire_side_props[dir as usize - 2]
 }
 
-// RedStoneWireBlock.POWER.
-fn power_property(l: &Level) -> u16 {
-    property!(l, "power", ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"])
-}
-
+#[inline(always)]
 fn side(l: &Level, state: State, dir: Dir) -> u16 {
-    l.reg.get(state, side_property(l, dir))
+    ((l.blocks.wire_sides[state as usize] >> ((dir as u8 - 2) * 2)) & 3) as u16
 }
 
+#[inline(always)]
 fn with_side(l: &Level, state: State, dir: Dir, value: u16) -> State {
+    if side(l, state, dir) == value {
+        return state;
+    }
     l.reg.with(state, side_property(l, dir), value)
 }
 
+#[inline(always)]
 fn power(l: &Level, state: State) -> i32 {
-    l.reg.get(state, power_property(l)) as i32
+    l.blocks.wire_power[state as usize] as i32
 }
 
+#[inline(always)]
 fn with_power(l: &Level, state: State, value: i32) -> State {
-    l.reg.with(state, power_property(l), value as u16)
+    l.reg.with(state, l.blocks.wire_power_prop, value as u16)
 }
 
 // RedstoneSide.isConnected.
+#[inline(always)]
 fn connected(side: u16) -> bool {
     side != NO_SIDE
 }
 
+#[inline(always)]
 fn is_wire(l: &Level, state: State) -> bool {
     l.block(state) == l.known.redstone_wire
 }
 
+#[inline(always)]
 fn default_state(l: &Level) -> State {
-    l.reg.default_state(l.known.redstone_wire)
+    l.blocks.wire_default_state
 }
 
 // RedStoneWireBlock.crossState.
+#[inline(always)]
 fn cross_state(l: &Level) -> State {
-    HORIZONTAL.iter().fold(default_state(l), |state, &dir| with_side(l, state, dir, SIDE))
+    l.blocks.wire_cross_state
 }
 
 // RedStoneWireBlock.isCross.
+#[inline(always)]
 fn is_cross(l: &Level, state: State) -> bool {
-    HORIZONTAL.iter().all(|&dir| connected(side(l, state, dir)))
+    let s = l.blocks.wire_sides[state as usize];
+    (s & 3) != 2 && ((s >> 2) & 3) != 2 && ((s >> 4) & 3) != 2 && ((s >> 6) & 3) != 2
 }
 
 // RedStoneWireBlock.isDot.
+#[inline(always)]
 fn is_dot(l: &Level, state: State) -> bool {
-    HORIZONTAL.iter().all(|&dir| !connected(side(l, state, dir)))
+    l.blocks.wire_sides[state as usize] == 0b10_10_10_10
 }
 
 // instanceof TrapDoorBlock, by block.
+#[inline(always)]
 fn is_trapdoor(l: &Level, state: State) -> bool {
-    static TRAPDOORS: OnceLock<Vec<bool>> = OnceLock::new();
-    TRAPDOORS.get_or_init(|| l.reg.blocks.iter().map(|block| matches!(block.class.as_str(), "TrapDoorBlock" | "WeatheringCopperTrapDoorBlock")).collect())[l.block(state) as usize]
-}
-
-fn observer(l: &Level) -> BlockId {
-    static OBSERVER: OnceLock<BlockId> = OnceLock::new();
-    *OBSERVER.get_or_init(|| l.reg.block_key("minecraft:observer"))
+    l.blocks.is_trapdoor_block[l.block(state) as usize]
 }
 
 // RedStoneWireBlock.getConnectionState.
@@ -218,17 +215,12 @@ fn get_connecting_side(l: &mut Level, pos: Pos, dir: Dir, non_normal_cube_above:
 }
 
 // RedStoneWireBlock.shouldConnectTo(state, direction).
+#[inline(always)]
 fn should_connect_to(l: &Level, state: State, direction: Option<Dir>) -> bool {
-    let block = l.block(state);
-    if block == l.known.redstone_wire {
-        true
-    } else if block == l.known.repeater {
-        let facing = l.reg.get_dir(state, l.reg.property_of(state, "facing"));
-        direction.is_some_and(|d| facing == d || facing.opposite() == d)
-    } else if block == observer(l) {
-        direction == Some(l.reg.get_dir(state, l.reg.property_of(state, "facing")))
-    } else {
-        l.is_signal_source(state) && direction.is_some()
+    let mask = l.blocks.wire_connects[state as usize];
+    match direction {
+        None => mask & 16 != 0,
+        Some(d) => mask & (1u8 << (d as u8 - 2)) != 0,
     }
 }
 
@@ -453,11 +445,26 @@ fn update_power_strength(l: &mut Level, pos: Pos, state: State) {
 // Iterating a HashSet<BlockPos> filled in this order: Vec3i.hashCode into
 // HashMap's 16 buckets (seven entries never resize or treeify the table),
 // bucket by bucket, insertion order within a bucket.
+#[inline]
 fn hash_set_order(mut set: [Pos; 7]) -> [Pos; 7] {
-    let bucket = |p: Pos| {
+    let mut keys = [0i32; 7];
+    for i in 0..7 {
+        let p = set[i];
         let h = p.y().wrapping_add(p.z().wrapping_mul(31)).wrapping_mul(31).wrapping_add(p.x());
-        (h ^ ((h as u32) >> 16) as i32) & 15
-    };
-    set.sort_by_key(|&p| bucket(p));
+        keys[i] = (h ^ ((h as u32) >> 16) as i32) & 15;
+    }
+    // Stable insertion sort on 7 precomputed buckets.
+    for i in 1..7 {
+        let k = keys[i];
+        let p = set[i];
+        let mut j = i;
+        while j > 0 && keys[j - 1] > k {
+            keys[j] = keys[j - 1];
+            set[j] = set[j - 1];
+            j -= 1;
+        }
+        keys[j] = k;
+        set[j] = p;
+    }
     set
 }

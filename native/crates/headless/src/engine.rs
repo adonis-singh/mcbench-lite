@@ -14,7 +14,7 @@
 //! the same settings as `core/Cargo.toml`'s: `lto = true`, `codegen-units =
 //! 1`), without the released program's profile-guided optimisation
 //! (`core/pgo/`'s profiles match none of this build's functions), so its
-//! speed is not the released program's: on adipc it ticked 10,000 observer
+//! speed is not the released program's: on linux-host it ticked 10,000 observer
 //! clocks at 21.8 ticks a second against the released program's 28.0, and
 //! summed core-bench's 82 builds at 571 / 1,503 / 2,284 ms (place / 1,000
 //! ticks / VERIFY) against 477 / 1,226 / 1,909. Built with a profile
