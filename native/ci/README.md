@@ -1,6 +1,6 @@
 # native/ci
 
-Workflows kept as proposals: nothing runs a file in this folder. Enabling one is the owner's step: he copies it to `.github/workflows/` in the public repository `adonis-singh/mcbench-lite`. Each file opens with a comment saying what copying it does. Day-to-day checks run on the two local machines with `native/check.sh`; these workflows use GitHub's free standard runners, which the public repository has without limit.
+This folder holds the source copies of the workflows. GitHub runs the files under `.github/workflows/` in `adonis-singh/mcbench-lite`. Keep the two copies in sync. Day-to-day checks run locally with `native/check.sh`.
 
 | File | Started by | What it does | Secrets | Enabling it takes |
 |---|---|---|---|---|
@@ -9,7 +9,9 @@ Workflows kept as proposals: nothing runs a file in this folder. Enabling one is
 | `pages.yml` | a release being published, or by hand with a tag | deploys the `site` artifact of the release workflow's successful run for that tag to GitHub Pages | none | Pages set to deploy from GitHub Actions |
 | `publish-aur.yml` | by hand only, with a published release's tag | pushes `PKGBUILD` and `.SRCINFO` from that run's `aur` artifact to `ssh://aur@aur.archlinux.org/mcbench-lite-bin.git`, after checking the AUR's Ed25519 host key against its published fingerprint | `AUR_SSH_KEY` | an AUR account and the secret |
 
-The release workflow checks the version, release notes, public key and published sandbox lock. It then regenerates the Minecraft data bundle, checks the lock and cosine table, and builds SwiftShader and the feed tool independently. The native macOS builds (Apple silicon on `macos-26`, Intel on `macos-15-intel`) and Windows MSVC build start as soon as the data and sandbox checks pass. Linux builds for x86_64 and ARM64 use the same data. The x86_64 build verifies the software driver again. Windows packaging takes its WSL child from this run's x86_64 Linux payload and checks its libraries against the verified guest userland.
+The release workflow checks the version, release notes, public key and published sandbox lock. It then regenerates the Minecraft data bundle, checks the lock and cosine table, and builds SwiftShader and the feed tool independently. The native macOS builds (Apple silicon in a Tahoe VM on the MacBook Air, Intel on `macos-15-intel`) and Windows MSVC build start as soon as the data and sandbox checks pass. Linux builds for x86_64 and ARM64 use the same data. The x86_64 build verifies the software driver again. Windows packaging takes its WSL child from this run's x86_64 Linux payload and checks its libraries against the verified guest userland.
+
+The Mac and workhorse check for queued jobs in the owner's release runs on main or release and trial tags. Each host registers a just-in-time runner with one job-specific label containing the run ID and attempt. Workhorse builds SwiftShader and the x86_64 Linux payload in separate Ubuntu VMs. The Mac builds and tests the Apple silicon archive. Each VM is discarded after one job. Both hosts must be awake and online. While idle they have no registered runners. Linux ARM64, Intel Mac, Windows, repository signing, feed signing and publishing stay on GitHub-hosted runners.
 
 The four Linux formats build concurrently in separate working directories. The two versions used for upgrade tests are still staged in order. Both Mac runners test installation and removal on the archive they build. After assembly, `test-macos` compares the two archives and checksum entries in `release.tar` against those tested on the Macs. That check, the sandbox check, Linux machine tests and Windows install and removal tests must all pass before a draft can be created.
 

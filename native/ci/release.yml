@@ -1,9 +1,7 @@
-# A proposal, not a workflow: nothing runs this file. Copying it to
-# .github/workflows/release.yml in the public repository, which is the
-# owner's step (native/ci/README.md), would build, package, test and
-# assemble a release of the native app on GitHub's free standard runners
+# Kept in sync with .github/workflows/release.yml in the public repository.
+# The workflow builds, packages, tests and assembles the native app
 # whenever a tag v<MAJOR.MINOR.PATCH> is pushed, or when started by hand,
-# and would end with a DRAFT GitHub release holding the assets. It never
+# and ends with a DRAFT GitHub release holding the assets. It never
 # publishes: only the owner publishes the draft. Every job calls the scripts
 # under native/ that are run on the local machines first
 # (native/packaging/README.md).
@@ -41,6 +39,13 @@ jobs:
       only: ${{ steps.targets.outputs.only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check that the release runners accept this event
+        env:
+          OWNER: ${{ github.repository_owner }}
+          TRIGGER: ${{ github.triggering_actor }}
+        run: |
+          [[ "$GITHUB_ACTOR" == "$OWNER" && "$TRIGGER" == "$OWNER" ]]
+          [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" =~ ^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+|trial-[a-zA-Z0-9_.-]+)$ ]]
       - name: The updater's public key is tracked
         run: |
           [ -f native/packaging/update-key.pub ] || { echo "native/packaging/update-key.pub does not exist: the owner generates the updater's key pair once and commits its public key there (native/packaging/README.md)."; exit 1; }
@@ -174,9 +179,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-26, target: aarch64-apple-darwin, arch: aarch64 }
+          - { runner: macos-tahoe, target: aarch64-apple-darwin, arch: aarch64 }
           - { runner: macos-15-intel, target: x86_64-apple-darwin, arch: x86_64 }
-    runs-on: ${{ matrix.runner }}
+    # The Mac starts a disposable VM for this run and attempt only.
+    runs-on: ${{ matrix.arch == 'aarch64' && format('mcbench-mac-{0}-{1}', github.run_id, github.run_attempt) || matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -221,7 +227,7 @@ jobs:
   # linux.sh verifies the driver again when copying it into the x86_64 payload.
   swiftshader:
     needs: version
-    runs-on: ubuntu-24.04
+    runs-on: mcbench-shader-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: |
@@ -239,7 +245,8 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.version.outputs.linux) }}
-    runs-on: ${{ matrix.runner }}
+    # Only the x86_64 build goes to workhorse. The package matrix stays hosted.
+    runs-on: ${{ matrix.arch == 'x86_64' && format('mcbench-linux-{0}-{1}', github.run_id, github.run_attempt) || matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -251,9 +258,8 @@ jobs:
         with:
           name: swiftshader-x86_64
           path: ${{ runner.temp }}/swiftshader/floor
-      # The container gets as many CPUs as the runner has (two on a private
-      # repository's standard runner, four on a public one's) and the
-      # runner's memory less 1 GiB. A target with no pinned profile (ARM)
+      # Use the runner's CPUs and all but 1 GiB of its memory.
+      # A target with no pinned profile (ARM)
       # builds with no profile and no instrumented build
       # (native/packaging/build/pgo.md, The three cases); that build's
       # mcbench-lite rustc peaked at 4.5 GiB on x86_64 (linux-host, 2026-11-20).
